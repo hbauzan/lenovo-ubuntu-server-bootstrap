@@ -1,0 +1,77 @@
+# Stack multimedia base para Lenovo Ideapad 320-15IKB (24 GB RAM + HDD 1 TB)
+# Ubicación objetivo en el servidor: /opt/stacks/media-base/
+#
+# Uso por defecto (Portainer + Jellyfin):
+#   docker compose up -d
+#
+# Si preferís usar Plex en lugar de Jellyfin:
+#   docker compose --profile plex up -d portainer plex
+# (o comentá el servicio jellyfin y quitá `profiles: ["plex"]` del servicio plex)
+#
+# Nota sobre transcodificación en RAM:
+#   En la UI de Jellyfin o Plex configurá el directorio temporal de transcoding
+#   en `/transcode`, el cual está montado directamente sobre `/dev/shm` (tmpfs).
+
+services:
+  portainer:
+    image: portainer/portainer-ce:lts
+    container_name: portainer
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "9443:9443" # Interfaz web HTTPS (primer login crea usuario admin)
+      # - "8000:8000" # Tunnel Edge Agent (opcional)
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /srv/media/config/portainer:/data
+
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+      # - JELLYFIN_PublishedServerUrl=http://192.168.1.50:8096
+    devices:
+      - /dev/dri:/dev/dri # Aceleración por hardware Intel QuickSync (VA-API / QSV)
+    volumes:
+      - /srv/media/config/jellyfin:/config
+      - /srv/media/movies:/data/movies
+      - /srv/media/tv:/data/tvshows
+      - /dev/shm:/transcode # Transcoding en RAM (evita I/O en el HDD mecánico)
+    ports:
+      - "8096:8096" # Web UI HTTP
+      # - "8920:8920"     # HTTPS opcional
+      # - "7359:7359/udp" # Descubrimiento automático en LAN
+      # - "1900:1900/udp" # DLNA
+
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: plex
+    profiles:
+      - plex
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    # Para descubrimiento DLNA/GDM sin fricciones podés usar `network_mode: host`
+    # y comentar la sección `ports:` de abajo.
+    ports:
+      - "32400:32400"
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - TZ=${TZ:-UTC}
+      - VERSION=docker
+      - PLEX_CLAIM=${PLEX_CLAIM:-}
+    devices:
+      - /dev/dri:/dev/dri # Aceleración por hardware Intel QuickSync
+    volumes:
+      - /srv/media/config/plex:/config
+      - /srv/media/movies:/movies
+      - /srv/media/tv:/tv
+      - /dev/shm:/transcode # Transcoding en RAM (evita I/O en el HDD mecánico)

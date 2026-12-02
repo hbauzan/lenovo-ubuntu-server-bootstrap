@@ -1,0 +1,7 @@
+# Local workspace & macOS artifacts
+.DS_Store
+.agents/
+*.swp
+*.swo
+*~
+.env
