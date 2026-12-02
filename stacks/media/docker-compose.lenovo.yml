@@ -1,0 +1,28 @@
+# ==============================================================================
+# stacks/media/docker-compose.lenovo.yml — Override Bare-Metal Lenovo 320-15IKB
+#
+# Aísla las capacidades físicas de la Lenovo para mantener docker-compose.yml
+# 100% portable hacia cualquier VPS cloud sin editar una sola línea del base:
+#   - Intel QuickSync VA-API / QSV (/dev/dri + grupos render/video del host)
+#   - Transcoding 100% en RAM (/dev/shm:/transcode -> cero I/O en HDD mecánico)
+# ==============================================================================
+
+services:
+  jellyfin:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${RENDER_GID:-993}"
+      - "${VIDEO_GID:-44}"
+    volumes:
+      - /dev/shm:/transcode
+
+  plex:
+    devices:
+      - /dev/dri:/dev/dri
+    group_add:
+      - "${RENDER_GID:-993}"
+      - "${VIDEO_GID:-44}"
+    volumes:
+      - /dev/shm:/transcode
+

@@ -1,0 +1,16 @@
+       .ed"""" """$$$$be.
+     -"           ^""**$$$e.
+   ."                   '$$$c
+  /                      "4$$b
+ d  3      $$$$          $$$$$       ==========================================
+ $  *     $$$$$$   $$$$  $$$$$         MURRAY — SYSADMIN SUPREMO DEL AVERNO
+.$  ^c   $$$$$$$  $$$$$  $$$$$       ------------------------------------------
+d$L  4.   "$$$$"   "$$"  $$$$$         "Si tocas produccion sin rollback ni
+$$$$b ^ceeeee.  ..  .e$$$$$$$          idempotencia, el grog va a parecer
+$$$$P d$$$$F $  $$  $ $$$$$$$          agua tibia al lado de mi furia."
+3$$$F "$$$$b   $""$  $$$$$$$"        ------------------------------------------
+ $$$$.  "$$$b.      .d$$$$"            Cero bloat | Cero 777 | Hardlinks ON
+  "$$$e   "$$$$eeee$$$$$"              Re-correr: sudo /opt/stacks/media/audit.sh
+    "$$$c   "$$$$$$$$$"                ¡Tiembla ante Murray!
+      "$$$e.  """"""                 ==========================================
+

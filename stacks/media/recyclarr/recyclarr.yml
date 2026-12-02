@@ -1,0 +1,39 @@
+# yaml-language-server: $schema=https://schemas.recyclarr.dev/v8/config-schema.json
+# ==============================================================================
+# Recyclarr v8 — Perfiles 1080p balanceados para HDD de 1 TB (TRaSH Guides)
+# - Evita Remuxes gigantes (30-60 GB) y prioriza WEB-DL / Bluray encodes 1080p
+# - API keys y URLs provienen de secrets.yml (!secret), nunca commiteadas
+# ==============================================================================
+
+sonarr:
+  series-1080p:
+    base_url: !secret sonarr_url
+    api_key: !secret sonarr_apikey
+
+    delete_old_custom_formats: true
+
+    quality_definition:
+      type: series
+      preferred_ratio: 0.4
+
+    quality_profiles:
+      - trash_id: 72dae194fc92bf828f32cde7744e51a1 # WEB-1080p (TRaSH Guide)
+        reset_unmatched_scores:
+          enabled: true
+
+radarr:
+  movies-1080p:
+    base_url: !secret radarr_url
+    api_key: !secret radarr_apikey
+
+    delete_old_custom_formats: true
+
+    quality_definition:
+      type: movie
+      preferred_ratio: 0.4
+
+    quality_profiles:
+      - trash_id: d1d67249d3890e49bc12e275d989a7e9 # HD Bluray + WEB (1080p, sin Remux)
+        reset_unmatched_scores:
+          enabled: true
+

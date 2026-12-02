@@ -1,0 +1,364 @@
+# ==============================================================================
+# stacks/media/docker-compose.yml — Core Multimedia 100% Portable (Homelab <-> Nube)
+#
+# - Cero dependencias de hardware local (sin /dev/dri ni /dev/shm; van en
+#   docker-compose.lenovo.yml vía COMPOSE_FILE en .env).
+# - Montaje unificado ${MEDIA_ROOT}:/data para hardlinks atómicos garantizados.
+# - Puertos parametrizados vía ${BIND_ADDR:-0.0.0.0} (en VPS cloud usar 127.0.0.1).
+#
+# Uso en Lenovo:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.lenovo.yml (seteado en .env)
+#   docker compose up -d
+#
+# Uso en VPS Cloud:
+#   COMPOSE_FILE=docker-compose.yml + BIND_ADDR=127.0.0.1
+#   docker compose up -d
+#
+# Perfiles opcionales:
+#   Plex:      docker compose --profile plex up -d plex
+#   Recyclarr: docker compose run --rm recyclarr sync
+# ==============================================================================
+
+networks:
+  media_net:
+    name: media_net
+    driver: bridge
+
+services:
+  portainer:
+    image: portainer/portainer-ce:lts
+    container_name: portainer
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    networks:
+      - media_net
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:9443:9443"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/portainer:/data
+    labels:
+      org.murray.role: "orchestrator-ui"
+      org.murray.lore: "Timon del barco desde el puente de Melee Island"
+
+  jellyfin:
+    image: lscr.io/linuxserver/jellyfin:latest
+    container_name: jellyfin
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/jellyfin:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:8096:8096"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8096/health >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    labels:
+      org.murray.role: "media-server"
+      org.murray.lore: "Proyeccion sin peajes ni suscripciones de vendedores de chaquetas"
+
+  plex:
+    image: lscr.io/linuxserver/plex:latest
+    container_name: plex
+    profiles:
+      - plex
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 4g
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+      - VERSION=docker
+      - PLEX_CLAIM=${PLEX_CLAIM:-}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/plex:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:32400:32400"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:32400/identity >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 60s
+    labels:
+      org.murray.role: "media-server-alt"
+      org.murray.lore: "Alternativa opcional para el que extrana a Stan"
+
+  qbittorrent:
+    image: lscr.io/linuxserver/qbittorrent:latest
+    container_name: qbittorrent
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 3g
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+      - WEBUI_PORT=8080
+      - TORRENTING_PORT=${TORRENTING_PORT:-6881}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/qbittorrent:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:8080:8080"
+      - "${TORRENTING_PORT:-6881}:${TORRENTING_PORT:-6881}"
+      - "${TORRENTING_PORT:-6881}:${TORRENTING_PORT:-6881}/udp"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    labels:
+      org.murray.role: "downloader"
+      org.murray.lore: "Carga de bodega con libtorrent v2 domado para HDD mecanico"
+
+  byparr:
+    image: ghcr.io/thephaseless/byparr:latest
+    container_name: byparr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    shm_size: "1gb"
+    mem_limit: 1536m
+    networks:
+      - media_net
+    environment:
+      - TZ=${TZ:-America/Montevideo}
+      - PORT=8191
+      - LOG_LEVEL=info
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS http://127.0.0.1:8191/health >/dev/null 2>&1 || python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/health')\" >/dev/null 2>&1 || exit 1"
+        ]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 60s
+    labels:
+      org.murray.role: "cf-solver"
+      org.murray.lore: "Cruza el puente del Troll sin caer en el arenque rojo"
+
+  prowlarr:
+    image: lscr.io/linuxserver/prowlarr:latest
+    container_name: prowlarr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/prowlarr:/config
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:9696:9696"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9696/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    labels:
+      org.murray.role: "indexer-hub"
+      org.murray.lore: "La Cabeza del Navegante apuntando hacia cada tracker"
+
+  sonarr:
+    image: lscr.io/linuxserver/sonarr:latest
+    container_name: sonarr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/sonarr:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:8989:8989"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8989/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    labels:
+      org.murray.role: "tv-manager"
+      org.murray.lore: "Orquestacion de series con hardlinks sin sangrar el disco"
+
+  radarr:
+    image: lscr.io/linuxserver/radarr:latest
+    container_name: radarr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/radarr:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:7878:7878"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:7878/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    labels:
+      org.murray.role: "movie-manager"
+      org.murray.lore: "Peliculas 1080p balanceadas sin Remuxes obesos"
+
+  lidarr:
+    image: lscr.io/linuxserver/lidarr:latest
+    container_name: lidarr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/lidarr:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:8686:8686"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8686/ping >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    labels:
+      org.murray.role: "music-manager"
+      org.murray.lore: "Banda sonora de la SCUMM Bar en orden"
+
+  bazarr:
+    image: lscr.io/linuxserver/bazarr:latest
+    container_name: bazarr
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 512m
+    networks:
+      - media_net
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - UMASK=002
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/bazarr:/config
+      - ${MEDIA_ROOT:-/srv/media}:/data
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:6767:6767"
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:6767/ >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 45s
+    labels:
+      org.murray.role: "subtitles"
+      org.murray.lore: "Subtitulos EN+ES listos para que ningun pirata quede colgado"
+
+  recyclarr:
+    image: ghcr.io/recyclarr/recyclarr:8
+    container_name: recyclarr
+    profiles:
+      - tools
+    restart: "no"
+    user: "${PUID:-1000}:${PGID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    networks:
+      - media_net
+    environment:
+      - TZ=${TZ:-America/Montevideo}
+    volumes:
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/recyclarr:/config
+    labels:
+      org.murray.role: "trash-sync"
+      org.murray.lore: "Sincronia TRaSH v8 bajo demanda con 0 MB de RAM en reposo"
+
+  samba:
+    image: ghcr.io/servercontainers/samba:latest
+    container_name: samba
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256m
+    networks:
+      - media_net
+    env_file:
+      - path: ${CONFIG_ROOT:-/opt/stacks/media/config}/samba/samba.env
+        required: false
+    environment:
+      - TZ=${TZ:-America/Montevideo}
+      - AVAHI_DISABLE=1
+      - WSDD2_DISABLE=1
+      - SAMBA_GLOBAL_STANZA=fruit:metadata = stream; fruit:model = RackMac; fruit:posix_rename = yes; fruit:veto_appledouble = no; fruit:nfs_aces = no; fruit:wipe_intentionally_left_blank_rfork = yes; fruit:delete_empty_adfiles = yes
+      - SAMBA_VOLUME_CONFIG_media=[media]; path=/shares/media; valid users = ${MEDIA_USER:-murray}; guest ok = no; read only = no; browseable = yes; create mask = 0664; directory mask = 0775; vfs objects = fruit streams_xattr
+    volumes:
+      - ${MEDIA_ROOT:-/srv/media}:/shares/media
+    ports:
+      - "${BIND_ADDR:-0.0.0.0}:445:445"
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -x smbd >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    labels:
+      org.murray.role: "smb-share"
+      org.murray.lore: "Tan hermetico como el ataud de segunda mano de Stan, listo para macOS Finder"
+

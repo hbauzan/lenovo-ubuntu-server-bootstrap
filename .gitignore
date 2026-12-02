@@ -1,7 +1,20 @@
 # Local workspace & macOS artifacts
 .DS_Store
 .agents/
+roadmap/
 *.swp
 *.swo
 *~
+
+# Secrets & runtime environment files (NEVER commit)
 .env
+.env.*
+!.env.example
+*.env
+!*.env.example
+media-backup.env
+samba.env
+secrets.yml
+*.key
+*.pem
+*.enc

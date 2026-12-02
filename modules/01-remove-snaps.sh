@@ -1,12 +1,19 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Módulo 01: Eliminación total y bloqueo permanente de Snap / snapd
+# "Los caníbales vegetarianos de Monkey Island exigen cero colesterol y cero Snap."
 # Idempotente: puede ejecutarse múltiples veces sin errores.
 # ==============================================================================
 set -euo pipefail
+IFS=$'\n\t'
 
 export DEBIAN_FRONTEND=noninteractive
 export NEEDRESTART_MODE=a
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${BOOTSTRAP_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+# shellcheck source=../lib/murray-ui.sh
+source "${REPO_ROOT}/lib/murray-ui.sh"
 
 readonly NOSNAP_PREF_FILE="/etc/apt/preferences.d/nosnap.pref"
 readonly SNAP_UNITS=(
@@ -20,27 +27,6 @@ readonly SNAP_UNITS=(
   "snapd.recovery-chooser-trigger.service"
   "snapd.snap-repair.timer"
 )
-
-log_info() {
-  printf '[INFO]  %s\n' "$*"
-}
-
-require_root() {
-  if [[ "${EUID}" -ne 0 ]]; then
-    printf '[ERROR] Este módulo debe ejecutarse como root.\n' >&2
-    exit 1
-  fi
-}
-
-is_pkg_installed() {
-  local pkg="$1"
-  dpkg-query -W -f='${Status}' "${pkg}" 2>/dev/null | grep -Fxq "install ok installed"
-}
-
-unit_exists() {
-  local unit="$1"
-  systemctl list-unit-files --no-legend -- "${unit}" 2>/dev/null | awk '{print $1}' | grep -Fxq "${unit}"
-}
 
 remove_installed_snaps() {
   if ! command -v snap >/dev/null 2>&1; then
@@ -58,6 +44,11 @@ remove_installed_snaps() {
       break
     fi
 
+    if is_dry_run; then
+      log_dry "Eliminaría snaps instalados: ${snaps[*]}"
+      return 0
+    fi
+
     log_info "Eliminando snaps instalados (pasada ${pass}): ${snaps[*]}"
     for snap_name in "${snaps[@]}"; do
       snap remove --purge "${snap_name}" >/dev/null 2>&1 || true
@@ -69,11 +60,15 @@ stop_and_disable_snapd_units() {
   local unit
   for unit in "${SNAP_UNITS[@]}"; do
     if unit_exists "${unit}"; then
+      if is_dry_run; then
+        log_dry "Detendría y deshabilitaría ${unit}"
+        continue
+      fi
       if systemctl is-active --quiet "${unit}"; then
         systemctl stop "${unit}" || true
       fi
       if systemctl is-enabled --quiet "${unit}" 2>/dev/null; then
-        systemctl disable "${unit}" || true
+        systemctl disable "${unit}" >/dev/null 2>&1 || true
       fi
     fi
   done
@@ -83,6 +78,10 @@ unmount_snap_mounts() {
   local mnt
   while IFS= read -r mnt; do
     if [[ -n "${mnt}" ]]; then
+      if is_dry_run; then
+        log_dry "Desmontaría punto residual: ${mnt}"
+        continue
+      fi
       log_info "Desmontando punto de montaje residual: ${mnt}"
       umount -lf "${mnt}" || true
     fi
@@ -99,11 +98,16 @@ purge_snap_packages() {
   done
 
   if [[ "${#to_purge[@]}" -gt 0 ]]; then
+    if is_dry_run; then
+      log_dry "Purgaría paquetes: ${to_purge[*]}"
+      return 0
+    fi
+    ensure_apt_healthy
     log_info "Purgando paquetes Snap: ${to_purge[*]}"
     apt-get purge -y "${to_purge[@]}"
     apt-get autoremove -y --purge
   else
-    log_info "snapd ya no está instalado."
+    log_ok "snapd ya no está instalado."
   fi
 }
 
@@ -119,16 +123,24 @@ clean_snap_directories() {
 
   for dir in "${static_dirs[@]}"; do
     if [[ -e "${dir}" ]]; then
-      log_info "Eliminando residuos en disco: ${dir}"
-      rm -rf "${dir}"
+      if is_dry_run; then
+        log_dry "Borraría directorio residual: ${dir}"
+      else
+        log_info "Eliminando residuos en disco: ${dir}"
+        rm -rf "${dir}"
+      fi
     fi
   done
 
   shopt -s nullglob
   for dir in /home/*/snap; do
     if [[ -e "${dir}" ]]; then
-      log_info "Eliminando residuos de usuario: ${dir}"
-      rm -rf "${dir}"
+      if is_dry_run; then
+        log_dry "Borraría directorio residual de usuario: ${dir}"
+      else
+        log_info "Eliminando residuos de usuario: ${dir}"
+        rm -rf "${dir}"
+      fi
     fi
   done
   shopt -u nullglob
@@ -145,18 +157,23 @@ EOF
 
   if [[ -f "${NOSNAP_PREF_FILE}" ]] && cmp -s "${tmp_pref}" "${NOSNAP_PREF_FILE}"; then
     rm -f "${tmp_pref}"
-    log_info "Bloqueo APT (${NOSNAP_PREF_FILE}) ya está configurado."
+    log_ok "Bloqueo APT (${NOSNAP_PREF_FILE}) ya está configurado."
   else
+    if is_dry_run; then
+      rm -f "${tmp_pref}"
+      log_dry "Escribiría pin negativo en ${NOSNAP_PREF_FILE}."
+      return 0
+    fi
     install -d -m 0755 /etc/apt/preferences.d
     install -m 0644 "${tmp_pref}" "${NOSNAP_PREF_FILE}"
     rm -f "${tmp_pref}"
-    log_info "Bloqueo APT creado en ${NOSNAP_PREF_FILE} (Pin-Priority: -10)."
+    log_ok "Bloqueo APT creado en ${NOSNAP_PREF_FILE} (Pin-Priority: -10)."
   fi
 }
 
 main() {
   require_root
-  log_info "Iniciando limpieza y bloqueo de Snap..."
+  log_info "Iniciando exterminio y bloqueo permanente de Snap..."
 
   remove_installed_snaps
   stop_and_disable_snapd_units
@@ -165,7 +182,7 @@ main() {
   clean_snap_directories
   write_nosnap_pin
 
-  log_info "Módulo 01 (Snap removal & pin) finalizado."
+  log_ok "Módulo 01 (Snap removal & pin) finalizado."
 }
 
 main "$@"

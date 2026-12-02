@@ -1,0 +1,352 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# scripts/audit.sh — Auditoría read-only de salud del host, hardware y media stack
+# - 100% solo lectura: no modifica ni reinicia nada
+# - Verifica almacenamiento, /dev/shm, S.M.A.R.T., Wi-Fi Ideapad, /dev/dri,
+#   ausencia de bloat, systemd, UFW, Cockpit, Docker health, backups y APIs *arr
+# "El Vigía Ciego saludaba barcos vacíos; esta auditoría verifica cada señal."
+# ==============================================================================
+set -euo pipefail
+IFS=$'\n\t'
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../lib/murray-ui.sh" ]]; then
+  # shellcheck source=../lib/murray-ui.sh
+  source "${SCRIPT_DIR}/../lib/murray-ui.sh"
+elif [[ -f "${SCRIPT_DIR}/lib/murray-ui.sh" ]]; then
+  # shellcheck source=/dev/null
+  source "${SCRIPT_DIR}/lib/murray-ui.sh"
+else
+  C_RESET="" C_BOLD="" C_GREEN="" C_YELLOW="" C_RED="" C_CYAN="" C_MAGENTA=""
+  read_env_var() {
+    awk -F= -v k="$2" '$1==k {sub(/^[^=]*=/,""); gsub(/^["'\'']|["'\'']$/,""); v=$0} END{print (v==""?"'"${3:-}"'":v)}' "$1" 2>/dev/null
+  }
+fi
+
+STACK_DIR="${STACK_DIR:-/opt/stacks/media}"
+ENV_FILE="${STACK_DIR}/.env"
+
+PASS_COUNT=0
+WARN_COUNT=0
+FAIL_COUNT=0
+
+emit_check() {
+  local status="$1"
+  local area="$2"
+  local detail="$3"
+  local color=""
+  case "${status}" in
+    PASS) color="${C_GREEN}";  PASS_COUNT=$(( PASS_COUNT + 1 )) ;;
+    WARN) color="${C_YELLOW}"; WARN_COUNT=$(( WARN_COUNT + 1 )) ;;
+    FAIL) color="${C_RED}";    FAIL_COUNT=$(( FAIL_COUNT + 1 )) ;;
+  esac
+  printf ' %s[%-4s]%s %-24s %s\n' "${color}${C_BOLD}" "${status}" "${C_RESET}" "${area}" "${detail}"
+}
+
+extract_xml_key() {
+  [[ -r "$1" ]] || return 0
+  sed -n 's:.*<ApiKey>\([^<]*\)</ApiKey>.*:\1:p' "$1" 2>/dev/null | head -n 1 | tr -d '[:space:]'
+}
+
+check_storage_and_memory() {
+  local root_line root_size root_used
+  root_line="$(df -h / | awk 'NR==2 {print $2 " total, " $4 " libres (" $5 " usado)"}')"
+  root_used="$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}')"
+  if [[ "${root_used:-0}" -ge 90 ]]; then
+    emit_check "WARN" "Filesystem /" "${root_line}"
+  else
+    emit_check "PASS" "Filesystem /" "${root_line}"
+  fi
+
+  if command -v vgs >/dev/null 2>&1 && [[ "${EUID}" -eq 0 ]]; then
+    local free_ext
+    free_ext="$(vgs --noheadings -o vg_free_count 2>/dev/null | awk '{s+=$1} END{print s+0}')"
+    if [[ "${free_ext}" -gt 0 ]]; then
+      emit_check "WARN" "LVM VG extents" "Quedan ${free_ext} extents sin asignar (correr módulo 00)"
+    else
+      emit_check "PASS" "LVM VG extents" "0 extents sin asignar (100% aprovechado)"
+    fi
+  fi
+
+  local shm_line shm_gb
+  shm_line="$(df -h /dev/shm | awk 'NR==2 {print $2 " efectivo (" $3 " usado)"}')"
+  shm_gb="$(df -BG /dev/shm | awk 'NR==2 {gsub(/G/,"",$2); print $2}')"
+  if [[ "${shm_gb:-0}" -ge 4 ]] && grep -Eq '^[^#].*[[:space:]]/dev/shm[[:space:]]' /etc/fstab 2>/dev/null; then
+    emit_check "PASS" "/dev/shm tmpfs" "${shm_line} + persistido en /etc/fstab"
+  else
+    emit_check "WARN" "/dev/shm tmpfs" "${shm_line} (verificar tamaño/fstab)"
+  fi
+
+  if command -v smartctl >/dev/null 2>&1 && [[ -b /dev/sda ]]; then
+    if [[ "${EUID}" -ne 0 ]]; then
+      emit_check "WARN" "SMART /dev/sda" "Ejecutá audit.sh con sudo para leer atributos SMART"
+    else
+      local smart_health smart_attrs temp realloc pending
+      smart_health="$(smartctl -H /dev/sda 2>/dev/null | awk -F: '/overall-health|SMART Health/ {gsub(/^[[:space:]]+/,"",$2); print $2; exit}' || true)"
+      smart_attrs="$(smartctl -A /dev/sda 2>/dev/null || true)"
+      temp="$(printf '%s\n' "${smart_attrs}" | awk '/Temperature_Celsius|Airflow_Temperature/ {print $10 "C"; exit}')"
+      realloc="$(printf '%s\n' "${smart_attrs}" | awk '/Reallocated_Sector_Ct/ {print $10; exit}')"
+      pending="$(printf '%s\n' "${smart_attrs}" | awk '/Current_Pending_Sector/ {print $10; exit}')"
+      if [[ "${smart_health}" == "PASSED" && "${realloc:-0}" -eq 0 && "${pending:-0}" -eq 0 ]]; then
+        emit_check "PASS" "SMART /dev/sda" "PASSED | temp=${temp:-n/a} | reallocated=${realloc:-0} | pending=${pending:-0}"
+      elif [[ "${smart_health}" == "PASSED" ]]; then
+        emit_check "WARN" "SMART /dev/sda" "PASSED con sectores sospechosos (realloc=${realloc:-?}, pending=${pending:-?}, temp=${temp:-n/a})"
+      else
+        emit_check "FAIL" "SMART /dev/sda" "Estado='${smart_health:-desconocido}' | temp=${temp:-n/a} | realloc=${realloc:-?}"
+      fi
+    fi
+  else
+    emit_check "WARN" "SMART /dev/sda" "/dev/sda no presente o smartctl ausente (¿VPS?)"
+  fi
+}
+
+check_hardware_and_os() {
+  # ideapad_laptop
+  if lsmod 2>/dev/null | awk '{print $1}' | grep -Fxq "ideapad_laptop"; then
+    emit_check "WARN" "ideapad_laptop" "Módulo aún cargado en memoria (requiere reboot o modprobe -r)"
+  elif [[ -f /etc/modprobe.d/blacklist-ideapad.conf ]]; then
+    emit_check "PASS" "ideapad_laptop" "Blacklisted y no cargado"
+  else
+    emit_check "WARN" "ideapad_laptop" "No cargado, pero falta /etc/modprobe.d/blacklist-ideapad.conf"
+  fi
+
+  # rfkill sysfs
+  shopt -s nullglob
+  local -a rf_dirs=(/sys/class/rfkill/rfkill*)
+  shopt -u nullglob
+  if [[ "${#rf_dirs[@]}" -gt 0 ]]; then
+    local blocked=0 d s h
+    for d in "${rf_dirs[@]}"; do
+      s="$(cat "${d}/soft" 2>/dev/null || printf '0')"
+      h="$(cat "${d}/hard" 2>/dev/null || printf '0')"
+      if [[ "${s}" != "0" || "${h}" != "0" ]]; then
+        blocked=$(( blocked + 1 ))
+      fi
+    done
+    if [[ "${blocked}" -eq 0 ]]; then
+      emit_check "PASS" "rfkill sysfs" "${#rf_dirs[@]} radio(s) sin bloqueo soft/hard"
+    else
+      emit_check "FAIL" "rfkill sysfs" "${blocked} radio(s) bloqueada(s)"
+    fi
+  else
+    emit_check "PASS" "rfkill sysfs" "Sin radios inalámbricas (host cableado/VPS)"
+  fi
+
+  # Wi-Fi power_save
+  if command -v iw >/dev/null 2>&1; then
+    local wl_iface
+    wl_iface="$(iw dev 2>/dev/null | awk '$1=="Interface" {print $2; exit}' || true)"
+    if [[ -n "${wl_iface}" ]]; then
+      local ps_state
+      ps_state="$(iw dev "${wl_iface}" get power_save 2>/dev/null | awk '{print $NF}' || true)"
+      if [[ "${ps_state}" == "off" ]]; then
+        emit_check "PASS" "Wi-Fi power_save" "${wl_iface}: off"
+      else
+        emit_check "WARN" "Wi-Fi power_save" "${wl_iface}: ${ps_state:-desconocido} (esperado: off)"
+      fi
+    fi
+  fi
+
+  # Intel QuickSync /dev/dri/renderD128
+  if [[ -e /dev/dri/renderD128 ]]; then
+    local dri_perm
+    dri_perm="$(stat -c '%A %G(%g)' /dev/dri/renderD128 2>/dev/null || true)"
+    emit_check "PASS" "Intel QuickSync" "/dev/dri/renderD128 presente (${dri_perm})"
+  else
+    emit_check "WARN" "Intel QuickSync" "/dev/dri/renderD128 ausente (normal en VPS sin iGPU)"
+  fi
+
+  # Ausencia de Snap, NetworkManager, cockpit-pcp
+  if dpkg-query -W -f='${Status}' snapd 2>/dev/null | grep -Fxq "install ok installed"; then
+    emit_check "FAIL" "Snap / snapd" "snapd sigue instalado"
+  else
+    emit_check "PASS" "Snap / snapd" "Ausente + pin APT: $([[ -f /etc/apt/preferences.d/nosnap.pref ]] && printf 'activo' || printf 'faltante')"
+  fi
+
+  if dpkg-query -W -f='${Status}' network-manager 2>/dev/null | grep -Fxq "install ok installed"; then
+    emit_check "WARN" "NetworkManager" "Instalado (verificar que no interfiera con systemd-networkd)"
+  else
+    emit_check "PASS" "NetworkManager" "Ausente (Netplan/systemd-networkd intacto)"
+  fi
+
+  if dpkg-query -W -f='${Status}' cockpit-pcp 2>/dev/null | grep -Fxq "install ok installed"; then
+    emit_check "WARN" "cockpit-pcp" "Instalado (escribe métricas continuas al HDD)"
+  else
+    emit_check "PASS" "cockpit-pcp" "Ausente (cero escrituras de telemetría)"
+  fi
+
+  # systemd failed units
+  local failed_units
+  failed_units="$(systemctl --failed --no-legend 2>/dev/null | awk '{print $1}' | paste -sd ',' - || true)"
+  if [[ -z "${failed_units}" ]]; then
+    emit_check "PASS" "systemctl --failed" "0 unidades fallidas"
+  else
+    emit_check "FAIL" "systemctl --failed" "Fallidas: ${failed_units}"
+  fi
+
+  # UFW, Cockpit, Avahi
+  if command -v ufw >/dev/null 2>&1 && [[ "${EUID}" -eq 0 ]]; then
+    local ufw_state
+    ufw_state="$(ufw status 2>/dev/null | head -n 1 || true)"
+    if [[ "${ufw_state}" == *"active"* ]]; then
+      emit_check "PASS" "UFW Firewall" "${ufw_state}"
+    else
+      emit_check "WARN" "UFW Firewall" "${ufw_state:-inactivo}"
+    fi
+  else
+    emit_check "WARN" "UFW Firewall" "Ejecutá con sudo para inspeccionar estado UFW"
+  fi
+
+  if systemctl is-active --quiet cockpit.socket 2>/dev/null; then
+    emit_check "PASS" "Cockpit socket" "active (puerto 9090, 0 MB idle)"
+  else
+    emit_check "WARN" "Cockpit socket" "inactivo o no instalado"
+  fi
+
+  if systemctl is-active --quiet avahi-daemon.service 2>/dev/null; then
+    emit_check "PASS" "Avahi mDNS" "active ($(hostname -s).local)"
+  else
+    emit_check "WARN" "Avahi mDNS" "inactivo"
+  fi
+}
+
+check_docker_and_apis() {
+  if ! command -v docker >/dev/null 2>&1; then
+    emit_check "FAIL" "Docker Engine" "Binario docker no encontrado"
+    return 0
+  fi
+
+  local -a expected_containers=(
+    portainer
+    jellyfin
+    qbittorrent
+    byparr
+    prowlarr
+    sonarr
+    radarr
+    lidarr
+    bazarr
+    samba
+  )
+
+  local c state health
+  for c in "${expected_containers[@]}"; do
+    state="$(docker inspect -f '{{.State.Status}}' "${c}" 2>/dev/null || printf 'missing')"
+    health="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "${c}" 2>/dev/null || printf 'none')"
+    if [[ "${state}" == "running" && ( "${health}" == "healthy" || "${health}" == "none" ) ]]; then
+      emit_check "PASS" "Container ${c}" "running (health=${health})"
+    elif [[ "${state}" == "running" && "${health}" == "starting" ]]; then
+      emit_check "WARN" "Container ${c}" "running (health=starting)"
+    else
+      emit_check "FAIL" "Container ${c}" "state=${state}, health=${health}"
+    fi
+  done
+
+  # Conectividad API interna
+  local config_root bind_addr api_host
+  config_root="$(read_env_var "${ENV_FILE}" "CONFIG_ROOT" "${STACK_DIR}/config")"
+  bind_addr="$(read_env_var "${ENV_FILE}" "BIND_ADDR" "0.0.0.0")"
+  api_host="$([[ "${bind_addr}" == "0.0.0.0" || -z "${bind_addr}" ]] && printf '127.0.0.1' || printf '%s' "${bind_addr}")"
+
+  local prowlarr_key sonarr_key radarr_key lidarr_key
+  prowlarr_key="$(extract_xml_key "${config_root}/prowlarr/config.xml")"
+  sonarr_key="$(extract_xml_key "${config_root}/sonarr/config.xml")"
+  radarr_key="$(extract_xml_key "${config_root}/radarr/config.xml")"
+  lidarr_key="$(extract_xml_key "${config_root}/lidarr/config.xml")"
+
+  if [[ -n "${prowlarr_key}" ]] && command -v jq >/dev/null 2>&1; then
+    local p_proxies p_apps p_idx
+    p_proxies="$(curl -fsS --max-time 4 -H "X-Api-Key: ${prowlarr_key}" "http://${api_host}:9696/api/v1/indexerproxy" 2>/dev/null | jq 'length' || printf 'err')"
+    p_apps="$(curl -fsS --max-time 4 -H "X-Api-Key: ${prowlarr_key}" "http://${api_host}:9696/api/v1/applications" 2>/dev/null | jq 'length' || printf 'err')"
+    p_idx="$(curl -fsS --max-time 4 -H "X-Api-Key: ${prowlarr_key}" "http://${api_host}:9696/api/v1/indexer" 2>/dev/null | jq 'length' || printf 'err')"
+    if [[ "${p_proxies}" != "err" && "${p_apps}" -ge 3 ]]; then
+      emit_check "PASS" "API Prowlarr" "proxies=${p_proxies} (Byparr) | apps=${p_apps} | indexers=${p_idx}"
+    else
+      emit_check "WARN" "API Prowlarr" "proxies=${p_proxies} | apps=${p_apps} | indexers=${p_idx} (correr wire-arr-stack.sh)"
+    fi
+  else
+    emit_check "WARN" "API Prowlarr" "Sin ApiKey legible o falta jq"
+  fi
+
+  check_arr_api() {
+    local name="$1" port="$2" ver="$3" key="$4"
+    if [[ -z "${key}" ]] || ! command -v jq >/dev/null 2>&1; then
+      emit_check "WARN" "API ${name}" "Sin ApiKey legible"
+      return 0
+    fi
+    local dc rf hl
+    dc="$(curl -fsS --max-time 4 -H "X-Api-Key: ${key}" "http://${api_host}:${port}/api/${ver}/downloadclient" 2>/dev/null | jq 'length' || printf 'err')"
+    rf="$(curl -fsS --max-time 4 -H "X-Api-Key: ${key}" "http://${api_host}:${port}/api/${ver}/rootfolder" 2>/dev/null | jq 'length' || printf 'err')"
+    hl="$(curl -fsS --max-time 4 -H "X-Api-Key: ${key}" "http://${api_host}:${port}/api/${ver}/config/mediamanagement" 2>/dev/null | jq -r '.copyUsingHardlinks' || printf 'err')"
+    if [[ "${dc}" != "err" && "${dc}" -ge 1 && "${rf}" -ge 1 && "${hl}" == "true" ]]; then
+      emit_check "PASS" "API ${name}" "clients=${dc} | rootFolders=${rf} | hardlinks=${hl}"
+    else
+      emit_check "WARN" "API ${name}" "clients=${dc} | rootFolders=${rf} | hardlinks=${hl}"
+    fi
+  }
+
+  check_arr_api "Sonarr" "8989" "v3" "${sonarr_key}"
+  check_arr_api "Radarr" "7878" "v3" "${radarr_key}"
+  check_arr_api "Lidarr" "8686" "v1" "${lidarr_key}"
+
+  if curl -fsS --max-time 4 "http://${api_host}:8080/" >/dev/null 2>&1; then
+    emit_check "PASS" "API qBittorrent" "WebUI respondiendo en :8080"
+  else
+    emit_check "FAIL" "API qBittorrent" "Sin respuesta en http://${api_host}:8080/"
+  fi
+
+  if curl -fsS --max-time 4 "http://${api_host}:6767/" >/dev/null 2>&1; then
+    emit_check "PASS" "API Bazarr" "WebUI respondiendo en :6767"
+  else
+    emit_check "FAIL" "API Bazarr" "Sin respuesta en http://${api_host}:6767/"
+  fi
+}
+
+check_backups() {
+  if systemctl is-active --quiet media-config-backup.timer 2>/dev/null; then
+    emit_check "PASS" "Backup timer" "media-config-backup.timer activo"
+  else
+    emit_check "WARN" "Backup timer" "media-config-backup.timer inactivo"
+  fi
+
+  local state_file="/var/lib/murray-bootstrap/last-backup.status"
+  if [[ -r "${state_file}" ]]; then
+    local last_utc size remote
+    last_utc="$(read_env_var "${state_file}" "LAST_BACKUP_UTC" "n/a")"
+    size="$(read_env_var "${state_file}" "SIZE" "n/a")"
+    remote="$(read_env_var "${state_file}" "REMOTE_STATUS" "disabled")"
+    emit_check "PASS" "Último backup" "${last_utc} | tamaño=${size} | remote=${remote}"
+  else
+    emit_check "WARN" "Último backup" "Todavía no corrió el primer backup (probá: sudo systemctl start media-config-backup.service)"
+  fi
+}
+
+main() {
+  printf '\n%s==============================================================================%s\n' "${C_MAGENTA}${C_BOLD}" "${C_RESET}"
+  printf '%s  MURRAY AUDIT — Diagnóstico Read-Only (%s)%s\n' "${C_CYAN}${C_BOLD}" "$(hostname -f 2>/dev/null || hostname)" "${C_RESET}"
+  printf '%s==============================================================================%s\n' "${C_MAGENTA}${C_BOLD}" "${C_RESET}"
+
+  printf '\n%s-- Host, Almacenamiento & Hardware --%s\n' "${C_BOLD}" "${C_RESET}"
+  check_storage_and_memory
+  check_hardware_and_os
+
+  printf '\n%s-- Contenedores & Conectividad API --%s\n' "${C_BOLD}" "${C_RESET}"
+  check_docker_and_apis
+
+  printf '\n%s-- Backups (BigWhoop) --%s\n' "${C_BOLD}" "${C_RESET}"
+  check_backups
+
+  printf '\n%s------------------------------------------------------------------------------%s\n' "${C_MAGENTA}" "${C_RESET}"
+  printf '  Resultado: %s%d PASS%s | %s%d WARN%s | %s%d FAIL%s\n' \
+    "${C_GREEN}${C_BOLD}" "${PASS_COUNT}" "${C_RESET}" \
+    "${C_YELLOW}${C_BOLD}" "${WARN_COUNT}" "${C_RESET}" \
+    "${C_RED}${C_BOLD}" "${FAIL_COUNT}" "${C_RESET}"
+  printf '%s------------------------------------------------------------------------------%s\n\n' "${C_MAGENTA}" "${C_RESET}"
+
+  if [[ "${FAIL_COUNT}" -gt 0 ]]; then
+    exit 1
+  fi
+}
+
+main "$@"
+

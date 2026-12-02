@@ -1,108 +1,226 @@
-# Lenovo Ideapad 320-15IKB — Ubuntu Server LTS Headless Bootstrap
+# Lenovo Ideapad 320-15IKB — Zero-to-One Reproducible Home Server (Murray Edition)
 
-Automatización modular e **idempotente** (`set -euo pipefail`) para convertir una instalación limpia de **Ubuntu Server LTS (minimized)** en un servidor casero *headless* liviano para Docker y streaming multimedia, optimizado para **24 GB de RAM** y un **HDD mecánico de 1 TB** (priorizando cero escrituras innecesarias en disco).
+> *«Un servidor sin idempotencia dura menos que una jarra de peltre con grog.»*
+
+Bootstrap modular, **idempotente**, **auto-reparable** y **cloud-portable** (`set -euo pipefail`) para transformar una instalación limpia de **Ubuntu Server LTS (`minimized`)** en un servidor casero *headless* completo: **LVM al 100%**, cero Snap, hardware Lenovo endurecido, **Cockpit modular** sin `NetworkManager`, stack multimedia completo con **hardlinks atómicos**, cableado API automático (`*arr` + qBittorrent v5 + Byparr + Recyclarr v8 + Bazarr), **Samba optimizado para macOS Finder** y backups diarios SQLite online hacia local + Google Drive (`rclone`).
 
 ---
 
-## Ejecución rápida (One-liner)
+## 1. Ejecución rápida (One-liner re-entrante y auto-reparable)
 
-En una terminal SSH del servidor recién instalado (como usuario con `sudo`):
+Corrés esta línea desde SSH en la Lenovo (sirve tanto para **empezar de cero** como para **reparar si se colgó algo, se cortó la luz o faltó configurar un servicio**):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash
+```
+
+*(El alias clásico `install.sh` sigue funcionando y delega directo a `murrayplagaimortal.sh`)*:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/install.sh | sudo bash
 ```
 
-> Al finalizar, reiniciá la sesión SSH (o ejecutá `newgrp docker`) para operar `docker` sin `sudo`.
+### Qué hace al arrancar
+1. **Autocuración previa:** adquiere lock exclusivo (`flock`) y repara cualquier `dpkg`/`apt` cortado (`dpkg --configure -a` + `apt-get install -f -y`).
+2. **Tablero "Dónde Estamos":** inspecciona el estado real de los 8 bloques (`[HECHO]`, `[PENDIENTE]`, `[REPARAR]`, `[LEGACY]`).
+3. **Selector de modo (si detecta instalación previa):**
+   * **`[1] Modo Plaga Inmortal` (Recomendado / default):** repara lo que falte, retira el viejo `media-base`, migra pelis/series viejas por rename atómico y **conserva tu `.env` y configs**.
+   * **`[2] Modo Caldero Vudú` (`--fresh-configs`):** wipea contenedores, configs y `.env` viejos y re-arma/re-cablea todo de cero **conservando intactas tus pelis/series en `/srv/media`**.
+   * **`[3] Modo Pollo Diablo` (`--wipe-all --confirm-bigwhoop`):** wipea TODO (configs + `/srv/media`) previa confirmación explícita `BIGWHOOP`.
+4. **Todo en uno:** si no existe `/opt/stacks/media/.env`, auto-genera credenciales fuertes con `openssl rand`, levanta todos los contenedores, ejecuta `wire-arr-stack.sh`, corre `audit.sh` y te muestra las URLs + credenciales recién generadas.
+
+### Flags útiles vía pipe
+
+```bash
+# Simular sin tocar el sistema
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --dry-run
+
+# Reinstalar configs y stack de cero conservando pelis/series en /srv/media
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --fresh-configs
+
+# Solo correr la auditoría read-only
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --audit-only
+
+# Correr únicamente un módulo puntual (ej: hardware + Cockpit + UFW)
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --only 05
+```
 
 ---
 
-## Qué hace cada componente
+## 2. Recuperación de Wi-Fi tras instalación offline (Ideapad 320-15IKB)
 
-| Archivo | Responsabilidad | Idempotencia / Detalles |
-| :--- | :--- | :--- |
-| `install.sh` | Orquestador principal | Verifica `root` + Ubuntu, actualiza `apt`, instala base mínima (`curl`, `ca-certificates`, `gnupg`, `git`, `htop`, `iotop`, `ncdu`, `smartmontools`, `ufw`) con `--no-install-recommends`, clona el repo en `/tmp` si corrió por pipe y ejecuta los 4 módulos en orden. |
-| `modules/01-remove-snaps.sh` | Eliminación total y bloqueo de Snap | Remueve snaps instalados, detiene/deshabilita unidades `snapd`, desmonta `/snap/*`, purga `snapd`, borra residuos (`/snap`, `/var/snap`, `/var/lib/snapd`, `/var/cache/snapd`, `/root/snap`, `/home/*/snap`) y fija `/etc/apt/preferences.d/nosnap.pref` con `Pin-Priority: -10`. |
-| `modules/02-disable-bloat.sh` | Limpieza de servicios en segundo plano | Crea `/etc/cloud/cloud-init.disabled` y detiene/deshabilita `multipathd.socket`, `multipathd.service` y `apport.service` para ahorrar I/O y acelerar el arranque. |
-| `modules/03-tune-memory-io.sh` | Tuning de RAM, `/dev/shm` y S.M.A.R.T. | Escribe `/etc/sysctl.d/99-homeserver.conf`, configura `/dev/shm` en `/etc/fstab` (por defecto `10G` en equipos con ≥20 GiB RAM) y habilita `smartd`/`smartmontools` para vigilar la salud del HDD. |
-| `modules/04-setup-docker.sh` | Docker Engine oficial y layout | Instala `docker-ce`, `docker-ce-cli`, `containerd.io`, `docker-buildx-plugin` y `docker-compose-plugin` desde el repo oficial de Docker, activa rotación de logs (`10m` x `3`), agrega `$SUDO_USER` al grupo `docker`, crea `/opt/stacks` y `/srv/media/{downloads,movies,tv,config}` y despliega `stacks/media-base`. |
-| `stacks/media-base/docker-compose.yml` | Stack base Portainer + Jellyfin / Plex | Configurado con `PUID`/`PGID`/`TZ`, `/dev/shm:/transcode` para transcodificación en RAM y `/dev/dri:/dev/dri` para aceleración Intel QuickSync. |
+En el Ideapad 320-15IKB el módulo `ideapad_laptop` suele disparar un falso *hard-block* de `rfkill` sobre la placa Intel Wireless-AC 3165 (`wlp3s0`). Si instalaste Ubuntu Server `minimized` offline y todavía no tenés internet para correr el one-liner:
+
+```bash
+# 1. Descargar el culpable y desbloquear radios vía sysfs (no requiere binario rfkill)
+sudo modprobe -r ideapad_laptop
+for f in /sys/class/rfkill/rfkill*/soft; do echo 0 | sudo tee "$f"; done
+
+# 2. Configurar Netplan con permisos 0600 (ajustá SSID y clave)
+sudo tee /etc/netplan/50-wifi.yaml >/dev/null <<'EOF'
+network:
+  version: 2
+  renderer: networkd
+  wifis:
+    wlp3s0:
+      dhcp4: true
+      access-points:
+        "TU_SSID_WIFI":
+          password: "TU_PASSWORD_WIFI"
+EOF
+sudo chmod 600 /etc/netplan/50-wifi.yaml
+sudo netplan apply
+
+# 3. Confirmar salida a internet y disparar murrayplagaimortal.sh
+ip -4 a show wlp3s0 && ping -c 2 1.1.1.1
+```
+
+Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permanente en `/etc/modprobe.d/blacklist-ideapad.conf`, reconstruye `initramfs` y activa `wifi-hardening.service` (`power_save off` en cada arranque).
 
 ---
 
-## Parámetros ajustables
+## 3. Arquitectura y componentes
 
-### 1. Variables en tiempo de ejecución del bootstrap
+| Componente | Responsabilidad |
+| :--- | :--- |
+| `murrayplagaimortal.sh` / `install.sh` | Orquestador principal re-entrante, tablero pre-flight, lock + reparación `dpkg`/`apt`, 3 modos de reinstalación, arranque del stack, cableado API y auditoría final. |
+| `modules/00-storage-lvm.sh` | Detecta extents libres en el Volume Group raíz de Ubuntu (~830 GB sin asignar por defecto) y expande con `lvextend -l +100%FREE -r` en vivo. |
+| `modules/01-remove-snaps.sh` | Purga completa de `snapd`, desmonta `/snap/*`, limpia residuos y crea `/etc/apt/preferences.d/nosnap.pref` (`Pin-Priority: -10`). |
+| `modules/02-disable-bloat.sh` | Crea `/etc/cloud/cloud-init.disabled`, enmascara dinámicamente las units `cloud-init*`, detiene `multipathd` y `apport`, y ejecuta `systemctl reset-failed`. |
+| `modules/03-tune-memory-io.sh` | Aplica `/etc/sysctl.d/99-homeserver.conf`, dimensiona `/dev/shm` de forma segura (50% de RAM usable con tope `10G` → `9G` en `18Gi` reales; overridable con `SHM_SIZE`), remonta en caliente y activa `smartd`. |
+| `modules/04-setup-docker.sh` | Instala Docker CE oficial, rotación de logs (`10m` x `3`), layout unificado `/srv/media/{torrents,library}/{movies,tv,music}` (hardlinks), migración de `media-base`, `.env` + `samba.env` y MOTD zero-cost de Murray. |
+| `modules/05-hardware-cockpit.sh` | Blacklist `ideapad_laptop` + `update-initramfs`, `wifi-hardening.service`, tapa cerrada sin suspensión, `avahi-daemon` + `/etc/avahi/services/smb.service`, **Cockpit modular** (`cockpit-ws`, `cockpit-bridge`, `cockpit-system`, `cockpit-storaged`, `cockpit-files` sin `NetworkManager` ni `cockpit-pcp`) y **UFW** anti-lockout. |
+| `modules/06-config-backups.sh` | Instala `/usr/local/sbin/murray-backup-configs.sh`, `/etc/media-backup.env` (`0600`) y el timer diario `media-config-backup.timer` (04:15 + jitter 20m). |
+| `stacks/media/` | Core 100% cloud-portable (`docker-compose.yml`) + override bare-metal Lenovo (`docker-compose.lenovo.yml` con `/dev/dri`, `RENDER_GID`/`VIDEO_GID` y `/dev/shm:/transcode`) + Recyclarr v8 (`recyclarr/recyclarr.yml`). |
+| `scripts/wire-arr-stack.sh` | Cableado API idempotente: qBittorrent v5 (PBKDF2 + tuning libtorrent v2 HDD + categorías), Prowlarr → Byparr (`cloudflare`) + `*arr` (`fullSync`) + trackers públicos, `*arr` → qBittorrent + root folders + hardlinks, Bazarr (EN+ES + proveedores gratis), Recyclarr v8 `sync`. |
+| `scripts/backup-configs.sh` | Snapshots seguros SQLite online (`sqlite3 .backup`), exclusión de cachés/portadas pesadas, cifrado simétrico OpenSSL opcional, rotación local 7d y sync/poda `rclone`. |
+| `scripts/audit.sh` | Auditoría read-only de disco, LVM, `/dev/shm`, S.M.A.R.T., Wi-Fi/rfkill, QuickSync, ausencia de bloat, UFW, Cockpit, salud de contenedores, backups y APIs internas. |
 
-| Variable | Default | Descripción |
-| :--- | :--- | :--- |
-| `SHM_SIZE` | `10G` (si RAM ≥ 20 GiB) | Tamaño máximo del `tmpfs` en `/dev/shm` (ej: `8G`, `12G`). |
-| `REPO_BRANCH` | `main` | Rama del repositorio al ejecutar vía `curl \| sudo bash`. |
-| `TARGET_USER` | `$SUDO_USER` | Usuario agregado al grupo `docker` y dueño de `/opt/stacks` y `/srv/media`. |
+### Servicios y puertos del stack (`media_net`)
 
-Ejemplo ajustando `/dev/shm` a 12 GB durante la ejecución:
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/install.sh | sudo SHM_SIZE=12G bash
-```
-
-### 2. Parámetros en `/etc/sysctl.d/99-homeserver.conf`
-
-* `vm.swappiness = 10` — Evita enviar páginas a swap en el HDD mecánico mientras haya RAM disponible.
-* `vm.vfs_cache_pressure = 50` — Retiene cachés de inodos y directorios en RAM para acelerar escaneos de biblioteca sin leer constantemente el disco.
-* `vm.dirty_background_ratio = 5` / `vm.dirty_ratio = 10` — Evita acumulaciones gigantes de escritura sucia que bloquean el HDD mecánico al volcar varios GB de golpe.
-* `fs.inotify.max_user_watches = 524288` — Soporta monitoreo en tiempo real de bibliotecas grandes en Plex/Jellyfin.
-
-### 3. Variables del stack Docker (`/opt/stacks/media-base/.env`)
-
-El módulo `04-setup-docker.sh` genera `/opt/stacks/media-base/.env` automáticamente en la primera corrida con tu `PUID` y `PGID` reales (preservándolo en corridas posteriores). Editá `TZ` o `PLEX_CLAIM` antes de levantar el stack:
-
-```bash
-nano /opt/stacks/media-base/.env
-cd /opt/stacks/media-base
-docker compose up -d
-```
-
-* **Jellyfin (default):** `docker compose up -d` levanta `portainer` (`https://<IP>:9443`) y `jellyfin` (`http://<IP>:8096`).
-* **Plex (opcional):** `docker compose --profile plex up -d portainer plex` (`http://<IP>:32400/web`).
-* **Transcodificación en RAM:** Dentro del panel de Jellyfin (*Dashboard → Playback → Transcoding*) o Plex (*Settings → Transcoder*), verificá que la ruta temporal sea `/transcode`.
+| Servicio | Puerto | Notas |
+| :--- | :---: | :--- |
+| **Jellyfin** | `8096` | Streaming default con QuickSync + `/transcode` en RAM (`/dev/shm`) |
+| **Plex** *(perfil `plex`)* | `32400` | Opcional: `docker compose --profile plex up -d plex` |
+| **Portainer CE LTS** | `9443` | Gestión visual Docker HTTPS |
+| **Cockpit** *(host socket)* | `9090` | 0 MB RAM idle; Storage (`udisks2`) + Files (`cockpit-files`) |
+| **qBittorrent v5** | `8080` | Libtorrent v2 `SimplePreadPwrite`, `MemoryWorkingSetLimit=2048`, categorías `movies`/`tv`/`music` |
+| **Prowlarr** | `9696` | Hub de indexers conectado a Byparr + Sonarr/Radarr/Lidarr |
+| **Byparr** | *(interno `8191`)* | Drop-in FlareSolverr para Cloudflare Turnstile (`shm_size: 1gb`) |
+| **Sonarr / Radarr / Lidarr** | `8989` / `7878` / `8686` | Hardlinks forzados (`copyUsingHardlinks: true`) sobre `/data` |
+| **Bazarr** | `6767` | Perfil `English + Spanish` + `gestdown`, `podnapisi`, `yifysubtitles`, `tvsubtitles` |
+| **Recyclarr v8** *(perfil `tools`)* | *(on-demand)* | TRaSH Guides v8 1080p sin Remuxes (`docker compose run --rm recyclarr sync`) |
+| **Samba** | `445` | `ghcr.io/servercontainers/samba` con `vfs_fruit` + `streams_xattr` para macOS Finder |
 
 ---
 
-## Recomendaciones post-instalación (Lenovo Ideapad 320-15IKB)
-
-### Verificar Intel QuickSync (`/dev/dri`)
+## 4. Operación diaria (Wiring, Auditoría y Recyclarr)
 
 ```bash
-ls -la /dev/dri
-# Deberías ver renderD128 y card0 (o card1)
+# Re-ejecutar cableado API completo (idempotente)
+sudo /opt/stacks/media/wire-arr-stack.sh
+
+# Correr auditoría read-only de salud del host + stack
+sudo /opt/stacks/media/audit.sh
+
+# Re-sincronizar perfiles TRaSH Guides v8 manualmente
+cd /opt/stacks/media && docker compose run --rm recyclarr sync
 ```
 
-### Evitar suspensión al cerrar la tapa de la laptop
+> **Tip Bazarr (opcional):** Para cobertura máxima en español latino/castellano, creá una cuenta gratuita en [opensubtitles.com](https://www.opensubtitles.com) y agregala en `Bazarr → Settings → Providers → OpenSubtitles.com`.
 
-Este script no modifica `systemd-logind` por defecto. Si vas a dejar la Lenovo funcionando con la tapa cerrada en un estante:
+---
 
+## 5. Montar `/srv/media` en macOS Finder
+
+1. En **macOS Finder**, presioná **`Cmd + K`** (*Conectarse al servidor*).
+2. Ingresá:
+   ```text
+   smb://<hostname>.local/media
+   ```
+   *(o usá la IP LAN de la Lenovo si tu router bloquea mDNS).*
+3. Iniciá sesión con **`MEDIA_USER`** y **`MEDIA_PASS`** definidos en `/opt/stacks/media/.env`.
+4. La carpeta ya está optimizada con `vfs_fruit` + `streams_xattr` y permisos `PUID/PGID` alineados con `*arr` y qBittorrent.
+
+---
+
+## 6. Discos USB externos y Caddy SATA en Cockpit
+
+Cockpit corre activado por socket (`cockpit.socket` = **0 MB RAM en reposo**):
+1. Abrí `https://<hostname>.local:9090` e iniciá sesión con tu usuario Linux (`sudo`).
+2. En **Storage** (`cockpit-storaged`) podés inspeccionar, formatear y montar discos externos USB o un segundo disco en el *optical-bay SATA caddy* (con soporte `ext4`, `ntfs-3g` y `exfatprogs` ya instalados).
+3. En **Files** (`cockpit-files`) podés explorar, mover o copiar archivos localmente en el disco sin cuellos de botella por red ni problemas de *mount propagation* de Docker.
+
+---
+
+## 7. Backups diarios a Google Drive (`rclone` headless desde macOS)
+
+El timer `media-config-backup.timer` ya genera backups diarios locales en `/srv/backups/configs/` con rotación de 7 días y snapshots SQLite seguros. Para sumar subida automática a Google Drive desde un servidor *headless*:
+
+### Paso 1 — Obtener token OAuth en tu Mac (con navegador)
 ```bash
-sudo mkdir -p /etc/systemd/logind.conf.d
-printf '[Login]\nHandleLidSwitch=ignore\nHandleLidSwitchExternalPower=ignore\nHandleLidSwitchDocked=ignore\n' | sudo tee /etc/systemd/logind.conf.d/99-headless-lid.conf
-sudo systemctl restart systemd-logind
+# En macOS (si no tenés rclone: brew install rclone)
+rclone authorize "drive"
 ```
+Logueate con tu cuenta de Google en el navegador y copiá el bloque JSON completo que imprime la terminal (`{"access_token":...}`).
 
-### Habilitar firewall básico (`ufw`)
-
-El paquete `ufw` ya queda instalado. Antes de activarlo, asegurate de permitir SSH y los puertos de tus servicios:
-
+### Paso 2 — Configurar el remote en la Lenovo por SSH
 ```bash
-sudo ufw allow OpenSSH
-sudo ufw allow 9443/tcp comment 'Portainer HTTPS'
-sudo ufw allow 8096/tcp comment 'Jellyfin Web UI'
-# sudo ufw allow 32400/tcp comment 'Plex Media Server'
-sudo ufw enable
-sudo ufw status verbose
+rclone config
+# n) New remote -> name: gdrive
+# Storage -> drive (Google Drive)
+# client_id / client_secret -> Enter (vacío)
+# scope -> 1 (Full access) o 3 (drive.file)
+# service_account_file -> Enter
+# Edit advanced config? -> n
+# Use web browser to automatically authenticate? -> n   <-- CLAVE EN HEADLESS
+# Pegá el JSON de 'rclone authorize "drive"' de tu Mac
+# Configure as Shared Drive? -> n -> y -> q
+
+# Probar conectividad
+rclone mkdir gdrive:fandango-backups
+rclone lsd gdrive:
 ```
 
-### Revisar salud del HDD mecánico (S.M.A.R.T.)
-
+### Paso 3 — Activar sync off-site (y cifrado opcional)
+Editá `/etc/media-backup.env`:
 ```bash
-sudo smartctl -H /dev/sda
-sudo smartctl -A /dev/sda
+sudo nano /etc/media-backup.env
 ```
+Definí:
+```dotenv
+RCLONE_REMOTE=gdrive:fandango-backups
+# Opcional: cifrado AES-256-CBC (PBKDF2) antes de subir a Drive
+BACKUP_ENCRYPTION_KEY=tu_clave_maestra_larga_y_segura
+```
+
+Dispará una prueba inmediata y verificá:
+```bash
+sudo systemctl start media-config-backup.service
+sudo journalctl -u media-config-backup.service -n 30 --no-pager
+```
+
+### Cómo restaurar un backup cifrado (`.tar.gz.enc`)
+```bash
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 100000 \
+  -in /srv/backups/configs/<archivo>.tar.gz.enc \
+  -out /tmp/restore.tar.gz
+tar -xzf /tmp/restore.tar.gz -C /tmp/restore-staging
+```
+
+---
+
+## 8. Migración de `stacks/media/` a un VPS en la Nube
+
+El archivo `stacks/media/docker-compose.yml` no contiene ni una sola referencia al hardware de la Lenovo (`/dev/dri`, `/dev/shm` o Wi-Fi). Para migrar el stack entero a un VPS (Hetzner, AWS, GCP, etc.):
+
+1. Copiá `stacks/media/` (sin `docker-compose.lenovo.yml`) y tu último backup de configs al VPS.
+2. En el `.env` del VPS cambiá únicamente estas dos líneas:
+   ```dotenv
+   COMPOSE_FILE=docker-compose.yml
+   BIND_ADDR=127.0.0.1
+   ```
+3. Exponé los servicios que necesites vía reverse proxy (Caddy/Traefik) o túnel privado (WireGuard/Tailscale).
+4. Levantá con `docker compose up -d` y corré `wire-arr-stack.sh`. Cero cambios al Compose base.
+
+*(Si corrés `murrayplagaimortal.sh` en un VPS Ubuntu, podés pasar `KEEP_CLOUD_INIT=1 SKIP_BARE_METAL_HW=1 ENABLE_LENOVO_OVERRIDE=0` para respetar `cloud-init` y omitir el hardening físico de la laptop).*
