@@ -71,6 +71,9 @@ NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 SKIP_STACK="${SKIP_STACK:-0}"
 SKIP_WIRE="${SKIP_WIRE:-0}"
 AUDIT_ONLY=0
+INFO_ONLY=0
+declare -a INFO_ARGS=()
+PREFLIGHT_ALL_DONE=0
 ONLY_MODULE=""
 FROM_MODULE=""
 TMP_WORKDIR=""
@@ -98,6 +101,9 @@ Modos de reinstalación:
   --confirm-bigwhoop         Confirmación obligatoria para --wipe-all
 
 Control de ejecución:
+  --info, --status           Reconstruye y muestra la ficha completa de accesos, puertos y credenciales (read-only)
+  --no-secrets               Usado con --info: oculta contraseñas y API keys (seguro para compartir)
+  --show-api-keys            Usado con --info: muestra las API keys *arr completas
   --dry-run                  Simula cambios sin mutar el sistema
   --only <NN>                Ejecuta únicamente el módulo que empieza con NN (ej: --only 05)
   --from <NN>                Reanuda desde el módulo NN en adelante (ej: --from 04)
@@ -146,6 +152,15 @@ parse_args() {
       --audit-only)
         AUDIT_ONLY=1
         ;;
+      --info|--status)
+        INFO_ONLY=1
+        ;;
+      --no-secrets|--hide-secrets)
+        INFO_ARGS+=("--no-secrets")
+        ;;
+      --show-api-keys)
+        INFO_ARGS+=("--show-api-keys")
+        ;;
       --non-interactive)
         NON_INTERACTIVE=1
         ;;
@@ -180,7 +195,7 @@ pre_require_root_and_ubuntu() {
 }
 
 acquire_lock() {
-  if [[ "${DRY_RUN}" == "1" ]]; then
+  if [[ "${DRY_RUN}" == "1" || "${INFO_ONLY}" == "1" || "${AUDIT_ONLY}" == "1" ]]; then
     return 0
   fi
   install -d -m 0755 /var/lock "${STATE_DIR}"
@@ -202,8 +217,8 @@ bootstrap_git_and_repo() {
     fi
   fi
 
-  # Ejecución vía pipe (curl | sudo bash): asegurar dpkg sano y git+ca-certificates para clonar
-  if [[ "${DRY_RUN}" != "1" ]]; then
+  # Ejecución vía pipe (curl | sudo bash): asegurar dpkg sano (solo si vamos a mutar) y git+ca-certificates para clonar
+  if [[ "${DRY_RUN}" != "1" && "${INFO_ONLY}" != "1" && "${AUDIT_ONLY}" != "1" ]]; then
     if dpkg --audit 2>/dev/null | grep -q .; then
       _boot_log "WARN" "Reparando estado dpkg pendiente tras corte previo..."
       dpkg --configure -a
@@ -214,6 +229,9 @@ bootstrap_git_and_repo() {
       apt-get update -qq
       apt-get install -y --no-install-recommends git curl ca-certificates
     fi
+  elif ! command -v git >/dev/null 2>&1; then
+    _boot_log "ERROR" "Se requiere 'git' instalado para ejecutar --info/--audit-only/--dry-run vía pipe."
+    exit 1
   fi
 
   TMP_WORKDIR="$(mktemp -d /tmp/murray-plaga.XXXXXX)"
@@ -343,6 +361,7 @@ print_preflight_dashboard() {
     "07:07-media-stack-up  "
   )
 
+  PREFLIGHT_ALL_DONE=1
   local row code label res state detail color
   for row in "${rows[@]}"; do
     code="${row%%:*}"
@@ -350,6 +369,9 @@ print_preflight_dashboard() {
     res="$(probe_status "${code}")"
     state="${res%%|*}"
     detail="${res#*|}"
+    if [[ "${state}" != "HECHO" ]]; then
+      PREFLIGHT_ALL_DONE=0
+    fi
     case "${state}" in
       HECHO)     color="${C_GREEN}" ;;
       PENDIENTE) color="${C_CYAN}" ;;
@@ -381,12 +403,26 @@ choose_reinstall_mode() {
     return 0
   fi
 
-  log_section "INSTALACIÓN PREVIA DETECTADA — ELEGÍ TU DESTINO" \
-    "Se hallaron rastros previos en /opt/stacks y/o /srv/media. Elegí cómo querés proceder:"
+  local default_choice="1"
+  local tag_0="" tag_1=" (Recomendado)"
+  if [[ "${PREFLIGHT_ALL_DONE}" -eq 1 ]]; then
+    default_choice="0"
+    tag_0=" (Recomendado — todo 8/8 HECHO)"
+    tag_1=""
+    log_section "SISTEMA OPERATIVO (8/8 HECHO) — ELEGÍ QUÉ QUERÉS HACER" \
+      "Todo figura instalado y corriendo. Enter muestra la ficha completa sin modificar nada:"
+  else
+    log_section "INSTALACIÓN PREVIA DETECTADA — ELEGÍ TU DESTINO" \
+      "Se hallaron rastros previos en /opt/stacks y/o /srv/media. Elegí cómo querés proceder:"
+  fi
 
   cat <<EOF >&2
-  ${C_GREEN}${C_BOLD}[1] Modo Plaga Inmortal (Recomendado)${C_RESET}
-      Repara/reinstala lo que falte o se haya colgado, retira el viejo media-base,
+  ${C_CYAN}${C_BOLD}[0] Modo Catalejo — Ver ficha completa (Solo lectura)${tag_0}${C_RESET}
+      Reconstruye y muestra en vivo todos los accesos, puertos, credenciales (.env),
+      estado del cableado *arr, hardware y backups ${C_BOLD}sin modificar nada${C_RESET}.
+
+  ${C_GREEN}${C_BOLD}[1] Modo Plaga Inmortal${tag_1}${C_RESET}
+      Repara/actualiza lo que falte o se haya colgado, retira el viejo media-base,
       migra pelis/series viejas si quedaron sueltas y ${C_BOLD}CONSERVA tu .env y configs${C_RESET}.
 
   ${C_YELLOW}${C_BOLD}[2] Modo Caldero Vudú (Configs de cero, pelis a salvo)${C_RESET}
@@ -399,11 +435,15 @@ choose_reinstall_mode() {
 EOF
 
   local choice=""
-  printf '%sElegí opción [1/2/3] (Enter = 1): %s' "${C_BOLD}${C_CYAN}" "${C_RESET}" >/dev/tty
-  read -r choice </dev/tty || choice="1"
-  choice="${choice:-1}"
+  printf '%sElegí opción [0/1/2/3] (Enter = %s): %s' "${C_BOLD}${C_CYAN}" "${default_choice}" "${C_RESET}" >/dev/tty
+  read -r choice </dev/tty || choice="${default_choice}"
+  choice="${choice:-${default_choice}}"
 
   case "${choice}" in
+    0)
+      MURRAY_REINSTALL_MODE="info"
+      log_ok "Elegido [0] Modo Catalejo (solo lectura)."
+      ;;
     1)
       MURRAY_REINSTALL_MODE="preserve"
       log_ok "Elegido [1] Modo Plaga Inmortal (preserve)."
@@ -575,6 +615,7 @@ EOF
 
   cat <<EOF >&2
   ${C_BOLD}Comandos útiles post-instalación:${C_RESET}
+    • Ver puertos y credenciales: murray-info  (o murray-info --no-secrets)
     • Operar docker sin sudo:     newgrp docker  (o reconectar SSH)
     • Auditar salud del sistema:  sudo ${STACK_DIR}/audit.sh
     • Re-cablear stack *arr:      sudo ${STACK_DIR}/wire-arr-stack.sh
@@ -601,6 +642,11 @@ main() {
 
   print_murray_banner
 
+  if [[ "${INFO_ONLY}" -eq 1 ]]; then
+    bash "${BOOTSTRAP_ROOT}/scripts/murray-info.sh" ${INFO_ARGS[@]+"${INFO_ARGS[@]}"}
+    exit $?
+  fi
+
   if [[ "${AUDIT_ONLY}" -eq 1 ]]; then
     bash "${BOOTSTRAP_ROOT}/scripts/audit.sh"
     exit $?
@@ -608,6 +654,12 @@ main() {
 
   print_preflight_dashboard
   choose_reinstall_mode
+
+  if [[ "${MURRAY_REINSTALL_MODE}" == "info" ]]; then
+    bash "${BOOTSTRAP_ROOT}/scripts/murray-info.sh" ${INFO_ARGS[@]+"${INFO_ARGS[@]}"}
+    exit $?
+  fi
+
   export MURRAY_REINSTALL_MODE
   export MURRAY_WIPE_CONFIRMED
 

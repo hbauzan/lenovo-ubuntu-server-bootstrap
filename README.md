@@ -24,7 +24,8 @@ curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootst
 1. **Autocuración previa:** adquiere lock exclusivo (`flock`) y repara cualquier `dpkg`/`apt` cortado (`dpkg --configure -a` + `apt-get install -f -y`).
 2. **Tablero "Dónde Estamos":** inspecciona el estado real de los 8 bloques (`[HECHO]`, `[PENDIENTE]`, `[REPARAR]`, `[LEGACY]`).
 3. **Selector de modo (si detecta instalación previa):**
-   * **`[1] Modo Plaga Inmortal` (Recomendado / default):** repara lo que falte, retira el viejo `media-base`, migra pelis/series viejas por rename atómico y **conserva tu `.env` y configs**.
+   * **`[0] Modo Catalejo` (`--info` / default si los 8/8 módulos están en `HECHO`):** solo lectura; reconstruye y muestra en vivo todos los accesos, puertos, credenciales (`.env`), estado del cableado `*arr`, hardware y backups sin modificar nada.
+   * **`[1] Modo Plaga Inmortal` (default si falta algo por instalar/reparar):** repara/actualiza lo que falte, retira el viejo `media-base`, migra pelis/series viejas por rename atómico y **conserva tu `.env` y configs**.
    * **`[2] Modo Caldero Vudú` (`--fresh-configs`):** wipea contenedores, configs y `.env` viejos y re-arma/re-cablea todo de cero **conservando intactas tus pelis/series en `/srv/media`**.
    * **`[3] Modo Pollo Diablo` (`--wipe-all --confirm-bigwhoop`):** wipea TODO (configs + `/srv/media`) previa confirmación explícita `BIGWHOOP`.
 4. **Todo en uno:** si no existe `/opt/stacks/media/.env`, auto-genera credenciales fuertes con `openssl rand`, levanta todos los contenedores, ejecuta `wire-arr-stack.sh`, corre `audit.sh` y te muestra las URLs + credenciales recién generadas.
@@ -32,6 +33,12 @@ curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootst
 ### Flags útiles vía pipe
 
 ```bash
+# Ver ficha completa de accesos, puertos y credenciales (read-only)
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --info
+
+# Igual pero ocultando contraseñas y API keys (seguro para compartir)
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --info --no-secrets
+
 # Simular sin tocar el sistema
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --dry-run
 
@@ -95,6 +102,7 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 | `scripts/wire-arr-stack.sh` | Cableado API idempotente: qBittorrent v5 (PBKDF2 + tuning libtorrent v2 HDD + categorías), Prowlarr → Byparr (`cloudflare`) + `*arr` (`fullSync`) + trackers públicos, `*arr` → qBittorrent + root folders + hardlinks, Bazarr (EN+ES + proveedores gratis), Recyclarr v8 `sync`. |
 | `scripts/backup-configs.sh` | Snapshots seguros SQLite online (`sqlite3 .backup`), exclusión de cachés/portadas pesadas, cifrado simétrico OpenSSL opcional, rotación local 7d y sync/poda `rclone`. |
 | `scripts/audit.sh` | Auditoría read-only de disco, LVM, `/dev/shm`, S.M.A.R.T., Wi-Fi/rfkill, QuickSync, ausencia de bloat, UFW, Cockpit, salud de contenedores, backups y APIs internas. |
+| `scripts/murray-info.sh` | Comando global `murray-info` (`/usr/local/bin/murray-info`): ficha técnica 100% read-only que reconstruye accesos, puertos, credenciales (`.env`), API keys, cableado `*arr` y estado de backups (soporta `--no-secrets` y `--show-api-keys`). |
 
 ### Servicios y puertos del stack (`media_net`)
 
@@ -117,6 +125,10 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 ## 4. Operación diaria (Wiring, Auditoría y Recyclarr)
 
 ```bash
+# Ver ficha completa de URLs, puertos y credenciales (sin sudo ni curl)
+murray-info
+murray-info --no-secrets
+
 # Re-ejecutar cableado API completo (idempotente)
 sudo /opt/stacks/media/wire-arr-stack.sh
 
@@ -124,7 +136,7 @@ sudo /opt/stacks/media/wire-arr-stack.sh
 sudo /opt/stacks/media/audit.sh
 
 # Re-sincronizar perfiles TRaSH Guides v8 manualmente
-cd /opt/stacks/media && docker compose run --rm recyclarr sync
+cd /opt/stacks/media && docker compose --profile tools run --rm recyclarr sync
 ```
 
 > **Tip Bazarr (opcional):** Para cobertura máxima en español latino/castellano, creá una cuenta gratuita en [opensubtitles.com](https://www.opensubtitles.com) y agregala en `Bazarr → Settings → Providers → OpenSubtitles.com`.

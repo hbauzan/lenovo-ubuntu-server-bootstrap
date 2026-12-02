@@ -428,7 +428,7 @@ deploy_media_stack_files() {
 
   # Copiar scripts de operación junto al stack para acceso cómodo post-bootstrap
   local script_name
-  for script_name in wire-arr-stack.sh audit.sh; do
+  for script_name in wire-arr-stack.sh audit.sh murray-info.sh; do
     if [[ -f "${REPO_ROOT}/scripts/${script_name}" ]]; then
       install -m 0755 -o "${uid}" -g "${gid}" \
         "${REPO_ROOT}/scripts/${script_name}" \
@@ -437,6 +437,12 @@ deploy_media_stack_files() {
   done
   install -d -m 0755 -o "${uid}" -g "${gid}" "${STACK_DIR}/lib"
   install -m 0644 -o "${uid}" -g "${gid}" "${REPO_ROOT}/lib/murray-ui.sh" "${STACK_DIR}/lib/murray-ui.sh"
+
+  if [[ -x "${STACK_DIR}/murray-info.sh" ]]; then
+    install -d -m 0755 /usr/local/bin
+    ln -sfn "${STACK_DIR}/murray-info.sh" /usr/local/bin/murray-info
+    log_ok "Comando 'murray-info' instalado en /usr/local/bin/murray-info."
+  fi
 
   # Generar .env solo si no existe (idempotencia estricta + cero secretos en git)
   if [[ ! -f "${STACK_DIR}/.env" ]]; then
