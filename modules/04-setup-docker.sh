@@ -48,6 +48,7 @@ readonly GENERATED_ENV_MARKER="/run/murray-generated-env"
 
 MURRAY_REINSTALL_MODE="${MURRAY_REINSTALL_MODE:-preserve}"
 MURRAY_WIPE_CONFIRMED="${MURRAY_WIPE_CONFIRMED:-}"
+FORCE_UPDATE_CREDENTIALS="${FORCE_UPDATE_CREDENTIALS:-0}"
 
 remove_conflicting_packages() {
   local -a to_remove=()
@@ -457,20 +458,31 @@ deploy_media_stack_files() {
       compose_file="docker-compose.yml"
     fi
 
-    media_user="${MEDIA_USER:-${target_user:-murray}}"
+    # Usuario dedicado del stack (separado del usuario Linux/sudo por seguridad y claridad)
+    media_user="${MEDIA_USER:-murray}"
     media_pass="${MEDIA_PASS:-$(generate_strong_password)}"
 
-    sed \
-      -e "s|^COMPOSE_FILE=.*|COMPOSE_FILE=${compose_file}|" \
-      -e "s|^PUID=.*|PUID=${uid}|" \
-      -e "s|^PGID=.*|PGID=${gid}|" \
-      -e "s|^RENDER_GID=.*|RENDER_GID=${render_gid}|" \
-      -e "s|^VIDEO_GID=.*|VIDEO_GID=${video_gid}|" \
-      -e "s|^MEDIA_ROOT=.*|MEDIA_ROOT=${MEDIA_ROOT}|" \
-      -e "s|^CONFIG_ROOT=.*|CONFIG_ROOT=${STACK_DIR}/config|" \
-      -e "s|^MEDIA_USER=.*|MEDIA_USER=${media_user}|" \
-      -e "s|^MEDIA_PASS=.*|MEDIA_PASS=${media_pass}|" \
-      "${src_stack}/.env.example" > "${STACK_DIR}/.env"
+    ENV_COMPOSE_FILE="${compose_file}" \
+    ENV_PUID="${uid}" \
+    ENV_PGID="${gid}" \
+    ENV_RENDER_GID="${render_gid}" \
+    ENV_VIDEO_GID="${video_gid}" \
+    ENV_MEDIA_ROOT="${MEDIA_ROOT}" \
+    ENV_CONFIG_ROOT="${STACK_DIR}/config" \
+    ENV_MEDIA_USER="${media_user}" \
+    ENV_MEDIA_PASS="${media_pass}" \
+    awk '
+      /^COMPOSE_FILE=/ { print "COMPOSE_FILE=" ENVIRON["ENV_COMPOSE_FILE"]; next }
+      /^PUID=/         { print "PUID="         ENVIRON["ENV_PUID"];         next }
+      /^PGID=/         { print "PGID="         ENVIRON["ENV_PGID"];         next }
+      /^RENDER_GID=/   { print "RENDER_GID="   ENVIRON["ENV_RENDER_GID"];   next }
+      /^VIDEO_GID=/    { print "VIDEO_GID="    ENVIRON["ENV_VIDEO_GID"];    next }
+      /^MEDIA_ROOT=/   { print "MEDIA_ROOT="   ENVIRON["ENV_MEDIA_ROOT"];   next }
+      /^CONFIG_ROOT=/  { print "CONFIG_ROOT="  ENVIRON["ENV_CONFIG_ROOT"];  next }
+      /^MEDIA_USER=/   { print "MEDIA_USER="   ENVIRON["ENV_MEDIA_USER"];   next }
+      /^MEDIA_PASS=/   { print "MEDIA_PASS="   ENVIRON["ENV_MEDIA_PASS"];   next }
+      { print }
+    ' "${src_stack}/.env.example" > "${STACK_DIR}/.env"
 
     chown "${uid}:${gid}" "${STACK_DIR}/.env"
     chmod 0640 "${STACK_DIR}/.env"
@@ -479,7 +491,28 @@ deploy_media_stack_files() {
     install -m 0600 /dev/null "${GENERATED_ENV_MARKER}"
     printf 'MEDIA_USER=%s\nMEDIA_PASS=%s\n' "${media_user}" "${media_pass}" > "${GENERATED_ENV_MARKER}"
 
-    log_ok "Archivo ${STACK_DIR}/.env generado automáticamente (PUID=${uid}, PGID=${gid}, RENDER_GID=${render_gid})."
+    log_ok "Archivo ${STACK_DIR}/.env generado automáticamente (MEDIA_USER=${media_user}, PUID=${uid}, PGID=${gid}, RENDER_GID=${render_gid})."
+  elif [[ "${FORCE_UPDATE_CREDENTIALS}" == "1" ]]; then
+    local media_user media_pass tmp_env
+    media_user="${MEDIA_USER:-$(read_env_var "${STACK_DIR}/.env" "MEDIA_USER" "murray")}"
+    media_pass="${MEDIA_PASS:-$(generate_strong_password)}"
+    tmp_env="$(mktemp)"
+    ENV_MEDIA_USER="${media_user}" ENV_MEDIA_PASS="${media_pass}" awk '
+      BEGIN { hu=0; hp=0 }
+      /^MEDIA_USER=/ { print "MEDIA_USER=" ENVIRON["ENV_MEDIA_USER"]; hu=1; next }
+      /^MEDIA_PASS=/ { print "MEDIA_PASS=" ENVIRON["ENV_MEDIA_PASS"]; hp=1; next }
+      { print }
+      END {
+        if (!hu) print "MEDIA_USER=" ENVIRON["ENV_MEDIA_USER"]
+        if (!hp) print "MEDIA_PASS=" ENVIRON["ENV_MEDIA_PASS"]
+      }
+    ' "${STACK_DIR}/.env" > "${tmp_env}"
+    install -m 0640 -o "${uid}" -g "${gid}" "${tmp_env}" "${STACK_DIR}/.env"
+    rm -f "${tmp_env}"
+
+    install -m 0600 /dev/null "${GENERATED_ENV_MARKER}"
+    printf 'MEDIA_USER=%s\nMEDIA_PASS=%s\n' "${media_user}" "${media_pass}" > "${GENERATED_ENV_MARKER}"
+    log_ok "Credenciales actualizadas en ${STACK_DIR}/.env (MEDIA_USER=${media_user})."
   else
     log_ok "${STACK_DIR}/.env ya existe (preservado sin tocar credenciales)."
   fi

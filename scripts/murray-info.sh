@@ -453,17 +453,18 @@ print_services_section() {
 print_credentials_section() {
   section_hdr "Credenciales & API Keys (solo pantalla, nunca en log)"
   if [[ "${ENV_STATUS}" == "ok" ]]; then
-    kv "Usuario (Port/qBit/SMB)" "${MEDIA_USER:-<vacío>}"
+    kv "Usuario Apps & SMB" "${MEDIA_USER:-<vacío>}  ${I_DIM}(dedicado sin sudo: Jellyfin, Portainer, qBit, *arr, Bazarr y SMB)${I_RESET}"
     if [[ "${NO_SECRETS}" -eq 1 ]]; then
       kv "Contraseña" "${I_DIM}<oculto (--no-secrets)>${I_RESET}"
     else
       kv "Contraseña" "${I_YELLOW}${I_BOLD}${MEDIA_PASS:-<vacía>}${I_RESET}"
     fi
   elif [[ "${ENV_STATUS}" == "sin_permiso" ]]; then
-    kv "Portainer / qBit / SMB" "${I_YELLOW}(requiere sudo para leer ${ENV_FILE})${I_RESET}"
+    kv "Usuario Apps & SMB" "${I_YELLOW}(requiere sudo para leer ${ENV_FILE})${I_RESET}"
   else
-    kv "Portainer / qBit / SMB" "${I_YELLOW}(${ENV_FILE} ausente)${I_RESET}"
+    kv "Usuario Apps & SMB" "${I_YELLOW}(${ENV_FILE} ausente)${I_RESET}"
   fi
+  kv "SSH & Cockpit (:9090)" "tu usuario Linux del host (con sudo — separado de las apps)"
 
   local samba_env="${CONFIG_ROOT}/samba/samba.env"
   if [[ -r "${samba_env}" ]]; then
@@ -498,7 +499,7 @@ print_wiring_and_backups_section() {
   section_hdr "Cableado *arr & Backups (BigWhoop)"
 
   if command -v curl >/dev/null 2>&1; then
-    local port_code
+    local port_code jf_wiz
     port_code="$(curl -ksS --max-time 3 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || printf '000')"
     case "${port_code}" in
       204) kv "Portainer Admin" "${I_GREEN}inicializado${I_RESET} (usá usuario/clave de .env)" ;;
@@ -506,6 +507,15 @@ print_wiring_and_backups_section() {
       000) kv "Portainer Admin" "(sin respuesta en :9443)" ;;
       *)   kv "Portainer Admin" "${I_YELLOW}timeout/pendiente (HTTP ${port_code})${I_RESET} — corré: sudo ${STACK_DIR}/wire-arr-stack.sh" ;;
     esac
+
+    if command -v jq >/dev/null 2>&1; then
+      jf_wiz="$(curl -fsS --max-time 3 "http://${API_HOST}:8096/System/Info/Public" 2>/dev/null | jq -r '.StartupWizardCompleted // "err"' 2>/dev/null || printf 'err')"
+      case "${jf_wiz}" in
+        true)  kv "Jellyfin Wizard" "${I_GREEN}completado${I_RESET} (usuario: ${MEDIA_USER:-.env})" ;;
+        false) kv "Jellyfin Wizard" "${I_YELLOW}pendiente${I_RESET} (corré: sudo ${STACK_DIR}/wire-arr-stack.sh)" ;;
+        *)     kv "Jellyfin Wizard" "(sin respuesta en :8096)" ;;
+      esac
+    fi
   fi
 
   if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then

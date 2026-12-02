@@ -103,7 +103,7 @@ wait_for_http() {
   local timeout="${3:-${WAIT_TIMEOUT}}"
   local elapsed=0
   log_info "Esperando respuesta HTTP de ${name} (${url})..."
-  while ! curl -fsS --max-time 4 "${url}" >/dev/null 2>&1; do
+  while ! curl -fsSL --max-time 4 "${url}" >/dev/null 2>&1; do
     if [[ "${elapsed}" -ge "${timeout}" ]]; then
       mark_warn "Timeout (${timeout}s) esperando a ${name} en ${url}."
       return 1
@@ -205,10 +205,33 @@ extract_bazarr_apikey() {
 }
 
 # ==============================================================================
-# 0. Portainer CE — Auto-inicialización admin (evita timeout.html de 5 minutos)
+# 0. Portainer CE — Auto-inicialización admin + entorno Docker local
 # ==============================================================================
 portainer_check_code() {
   curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || printf '000'
+}
+
+portainer_ensure_local_endpoint() {
+  local auth_payload jwt endpoints_count
+  auth_payload="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{Username: $u, Password: $p}')"
+  if ! api_call -k -X POST -H "Content-Type: application/json" -d "${auth_payload}" "https://${API_HOST}:9443/api/auth"; then
+    return 0
+  fi
+  jwt="$(jq -r '.jwt // empty' "${TMP_DIR}/api_resp.txt" 2>/dev/null || true)"
+  [[ -n "${jwt}" ]] || return 0
+
+  endpoints_count="$(curl -ksS --max-time 8 -H "Authorization: Bearer ${jwt}" "https://${API_HOST}:9443/api/endpoints" 2>/dev/null | jq 'length' 2>/dev/null || printf '0')"
+  if [[ "${endpoints_count}" =~ ^[0-9]+$ && "${endpoints_count}" -ge 1 ]]; then
+    log_info "Portainer: entorno Docker local ya conectado."
+    return 0
+  fi
+
+  if api_call -k -X POST -H "Authorization: Bearer ${jwt}" \
+    -F "Name=local" \
+    -F "EndpointCreationType=1" \
+    "https://${API_HOST}:9443/api/endpoints"; then
+    log_ok "Portainer: entorno Docker 'local' conectado automáticamente."
+  fi
 }
 
 configure_portainer() {
@@ -225,6 +248,7 @@ configure_portainer() {
 
   if [[ "${code}" == "204" ]]; then
     log_ok "Portainer ya tiene usuario administrador configurado."
+    portainer_ensure_local_endpoint || true
     return 0
   fi
 
@@ -245,6 +269,7 @@ configure_portainer() {
   if [[ "${code}" == "404" ]]; then
     if api_call -k -X POST -H "Content-Type: application/json" -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"; then
       log_ok "Portainer inicializado automáticamente (usuario: ${MEDIA_USER}, contraseña de .env)."
+      portainer_ensure_local_endpoint || true
       return 0
     fi
     log_warn "Portainer devolvió HTTP ${API_LAST_CODE} al inicializar (${API_LAST_BODY}); reiniciando contenedor para renovar ventana de 5 min..."
@@ -267,15 +292,188 @@ configure_portainer() {
 
   if [[ "${code}" == "204" ]]; then
     log_ok "Portainer ya tenía usuario administrador configurado."
+    portainer_ensure_local_endpoint || true
     return 0
   fi
 
   if [[ "${code}" == "404" ]] && api_call -k -X POST -H "Content-Type: application/json" -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"; then
     log_ok "Portainer reiniciado e inicializado automáticamente (usuario: ${MEDIA_USER}, contraseña de .env)."
+    portainer_ensure_local_endpoint || true
     return 0
   fi
 
   mark_warn "No se pudo auto-inicializar Portainer (HTTP ${API_LAST_CODE:-${code}}: ${API_LAST_BODY:-sin detalle}); reinicialo y creá el admin en https://${API_HOST}:9443."
+}
+
+# ==============================================================================
+# 0b. Samba SMB — Asegurar que el contenedor corre con el MEDIA_USER/MEDIA_PASS actual
+# ==============================================================================
+ensure_samba_synced() {
+  if ! docker inspect samba >/dev/null 2>&1; then
+    return 0
+  fi
+  if docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' samba 2>/dev/null \
+    | grep -Fxq "ACCOUNT_${MEDIA_USER}=${MEDIA_PASS}"; then
+    log_ok "Samba SMB sincronizado con usuario '${MEDIA_USER}'."
+  else
+    log_info "Actualizando contenedor Samba con credenciales de '${MEDIA_USER}'..."
+    if (cd "${STACK_DIR}" && docker compose up -d --force-recreate samba >/dev/null 2>&1); then
+      log_ok "Samba SMB recreado con usuario '${MEDIA_USER}' (Finder: smb://$(hostname -s).local/media)."
+    else
+      mark_warn "No se pudo recrear el contenedor Samba con las nuevas credenciales."
+    fi
+  fi
+}
+
+# ==============================================================================
+# 0c. Jellyfin — Auto-completado del wizard inicial + bibliotecas Películas/Series/Música
+# ==============================================================================
+configure_jellyfin() {
+  local jf_url="http://${API_HOST}:8096"
+  local auth_client='MediaBrowser Client="MurrayBootstrap", Device="Server", DeviceId="murray-bootstrap", Version="2.0"'
+
+  log_info "Verificando wizard inicial y bibliotecas de Jellyfin (${jf_url})..."
+  local elapsed=0 pub_json=""
+  while [[ "${elapsed}" -lt 60 ]]; do
+    if pub_json="$(curl -fsS --max-time 4 "${jf_url}/System/Info/Public" 2>/dev/null)"; then
+      break
+    fi
+    sleep 3
+    elapsed=$(( elapsed + 3 ))
+  done
+
+  if [[ -z "${pub_json}" ]]; then
+    mark_warn "Jellyfin no respondió en ${jf_url}/System/Info/Public tras 60s; omitiendo auto-wizard."
+    return 0
+  fi
+
+  local wizard_done
+  wizard_done="$(printf '%s' "${pub_json}" | jq -r '.StartupWizardCompleted // false' 2>/dev/null || printf 'false')"
+
+  if [[ "${wizard_done}" != "true" ]]; then
+    log_info "Completando wizard inicial de Jellyfin (usuario: ${MEDIA_USER})..."
+    local cfg_payload user_payload
+    cfg_payload='{"UICulture":"es","MetadataCountryCode":"UY","PreferredMetadataLanguage":"es"}'
+    user_payload="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{Name: $u, Password: $p}')"
+
+    api_call -X POST -H "Content-Type: application/json" -d "${cfg_payload}" "${jf_url}/Startup/Configuration" \
+      || log_warn "Jellyfin /Startup/Configuration devolvió HTTP ${API_LAST_CODE}: ${API_LAST_BODY}"
+
+    # Jellyfin requiere un GET previo a /Startup/User en algunas versiones para inicializar el usuario draft
+    curl -fsS --max-time 8 "${jf_url}/Startup/User" >/dev/null 2>&1 || true
+
+    if ! api_call -X POST -H "Content-Type: application/json" -d "${user_payload}" "${jf_url}/Startup/User"; then
+      mark_warn "Jellyfin rechazó crear el usuario '${MEDIA_USER}' en /Startup/User (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+      return 0
+    fi
+
+    api_call -X POST -H "Content-Type: application/json" \
+      -d '{"EnableRemoteAccess":true,"EnableAutomaticPortMapping":false}' \
+      "${jf_url}/Startup/RemoteAccess" || true
+
+    if api_call -X POST "${jf_url}/Startup/Complete"; then
+      log_ok "Wizard de Jellyfin completado automáticamente (usuario: ${MEDIA_USER})."
+    else
+      mark_warn "Jellyfin /Startup/Complete devolvió HTTP ${API_LAST_CODE}: ${API_LAST_BODY}"
+      return 0
+    fi
+    sleep 2
+  else
+    log_info "Jellyfin ya había completado el wizard inicial."
+  fi
+
+  # Autenticar para crear automáticamente las 3 bibliotecas si no existen
+  local login_payload token
+  login_payload="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{Username: $u, Pw: $p}')"
+  if ! api_call -X POST \
+    -H "Content-Type: application/json" \
+    -H "Authorization: ${auth_client}" \
+    -d "${login_payload}" \
+    "${jf_url}/Users/AuthenticateByName"; then
+    log_info "Jellyfin ya tenía otro usuario/clave previo; bibliotecas no modificadas automáticamente."
+    return 0
+  fi
+
+  token="$(jq -r '.AccessToken // empty' "${TMP_DIR}/api_resp.txt" 2>/dev/null || true)"
+  [[ -n "${token}" ]] || return 0
+
+  local existing_libs
+  existing_libs="$(curl -fsS --max-time 10 -H "Authorization: ${auth_client}, Token=\"${token}\"" "${jf_url}/Library/VirtualFolders" 2>/dev/null || printf '[]')"
+
+  _ensure_jf_library() {
+    local lib_label="$1"
+    local lib_url_name="$2"
+    local col_type="$3"
+    local lib_path="$4"
+
+    if printf '%s' "${existing_libs}" | jq -e --arg p "${lib_path}" '.[] | select((.Locations // []) | index($p))' >/dev/null 2>&1; then
+      log_info "Jellyfin: biblioteca '${lib_label}' (${lib_path}) ya existe."
+      return 0
+    fi
+
+    if api_call -X POST \
+      -H "Content-Type: application/json" \
+      -H "Authorization: ${auth_client}, Token=\"${token}\"" \
+      -d '{"LibraryOptions":{}}' \
+      "${jf_url}/Library/VirtualFolders?name=${lib_url_name}&collectionType=${col_type}&paths=${lib_path}&refreshLibrary=false"; then
+      log_ok "Jellyfin: biblioteca creada '${lib_label}' -> ${lib_path}"
+    else
+      log_warn "Jellyfin: no se pudo crear biblioteca '${lib_label}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+    fi
+  }
+
+  _ensure_jf_library "Películas" "Pel%C3%ADculas" "movies"  "/data/library/movies"
+  _ensure_jf_library "Series"    "Series"         "tvshows" "/data/library/tv"
+  _ensure_jf_library "Música"    "M%C3%BAsica"    "music"   "/data/library/music"
+}
+
+# ==============================================================================
+# 0d. Autenticación única Forms en *arr (Prowlarr, Sonarr, Radarr, Lidarr)
+# ==============================================================================
+configure_arr_auth() {
+  local app_name="$1"
+  local port="$2"
+  local api_ver="$3"
+  local api_key="$4"
+
+  [[ -n "${api_key}" ]] || return 0
+
+  local base_url="http://${API_HOST}:${port}/api/${api_ver}"
+  local -a auth_hdr=(-H "X-Api-Key: ${api_key}" -H "Content-Type: application/json")
+
+  local host_json
+  if ! host_json="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/config/host" 2>/dev/null)"; then
+    mark_warn "${app_name}: no se pudo consultar /config/host para configurar autenticación."
+    return 1
+  fi
+
+  local cur_method cur_user host_id
+  cur_method="$(printf '%s' "${host_json}" | jq -r '.authenticationMethod // "" | ascii_downcase')"
+  cur_user="$(printf '%s' "${host_json}" | jq -r '.username // ""')"
+  host_id="$(printf '%s' "${host_json}" | jq -r '.id // 1')"
+
+  if [[ "${cur_method}" == "forms" && "${cur_user}" == "${MEDIA_USER}" && "${FORCE_UPDATE_CREDENTIALS:-0}" != "1" ]]; then
+    log_info "${app_name}: autenticación Forms ya configurada para '${MEDIA_USER}'."
+    return 0
+  fi
+
+  local updated_host
+  updated_host="$(printf '%s' "${host_json}" | jq \
+    --arg user "${MEDIA_USER}" \
+    --arg pass "${MEDIA_PASS}" '
+    .authenticationMethod = "forms"
+    | .authenticationRequired = "enabled"
+    | .username = $user
+    | .password = $pass
+    | .passwordConfirmation = $pass
+  ')"
+
+  if api_call -X PUT "${auth_hdr[@]}" -d "${updated_host}" "${base_url}/config/host/${host_id}" \
+    || api_call -X PUT "${auth_hdr[@]}" -d "${updated_host}" "${base_url}/config/host"; then
+    log_ok "${app_name}: login configurado automáticamente (Forms, usuario: ${MEDIA_USER})."
+  else
+    mark_warn "${app_name}: fallo al configurar autenticación (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+  fi
 }
 
 # ==============================================================================
@@ -759,7 +957,26 @@ wire_arr_app() {
   local existing_clients
   existing_clients="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/downloadclient" 2>/dev/null || printf '[]')"
   if printf '%s' "${existing_clients}" | jq -e '.[] | select(.implementation == "QBittorrent")' >/dev/null 2>&1; then
-    log_info "${app_name}: cliente qBittorrent ya configurado."
+    if [[ "${FORCE_UPDATE_CREDENTIALS:-0}" == "1" ]]; then
+      local existing_dc dc_id updated_dc
+      existing_dc="$(printf '%s' "${existing_clients}" | jq '[ .[] | select(.implementation == "QBittorrent") ] | first')"
+      dc_id="$(printf '%s' "${existing_dc}" | jq -r '.id')"
+      updated_dc="$(printf '%s' "${existing_dc}" | jq --arg user "${MEDIA_USER}" --arg pass "${MEDIA_PASS}" '
+        .fields |= map(
+          if .name == "username" then .value = $user
+          elif .name == "password" then .value = $pass
+          else .
+          end
+        )
+      ')"
+      if api_call -X PUT "${auth_hdr[@]}" -d "${updated_dc}" "${base_url}/downloadclient/${dc_id}"; then
+        log_ok "${app_name} -> credenciales de qBittorrent actualizadas (${MEDIA_USER})."
+      else
+        mark_warn "${app_name}: no se pudieron actualizar credenciales de qBittorrent (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+      fi
+    else
+      log_info "${app_name}: cliente qBittorrent ya configurado."
+    fi
   else
     local dc_schema dc_payload
     dc_schema="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/downloadclient/schema" 2>/dev/null || printf '[]')"
@@ -817,6 +1034,9 @@ wire_bazarr() {
   fi
 
   local -a form_args=(
+    --data-urlencode "settings-auth-type=form"
+    --data-urlencode "settings-auth-username=${MEDIA_USER}"
+    --data-urlencode "settings-auth-password=${MEDIA_PASS}"
     --data-urlencode "settings-general-enabled_providers=gestdown"
     --data-urlencode "settings-general-enabled_providers=podnapisi"
     --data-urlencode "settings-general-enabled_providers=yifysubtitles"
@@ -856,7 +1076,7 @@ wire_bazarr() {
   fi
 
   if api_call -X POST "${auth_hdr[@]}" "${form_args[@]}" "${bazarr_url}/system/settings"; then
-    log_ok "Bazarr conectado a Sonarr + Radarr (perfil EN+ES + gestdown/podnapisi/yifysubtitles/tvsubtitles)."
+    log_ok "Bazarr conectado a Sonarr + Radarr (auth Forms '${MEDIA_USER}' + perfil EN+ES + proveedores gratis)."
     log_info "Tip opcional: para aún mejor cobertura en español, agregá una cuenta gratis de OpenSubtitles.com en Bazarr -> Settings -> Providers."
   else
     mark_warn "Bazarr rechazó /api/system/settings (HTTP ${API_LAST_CODE}: ${API_LAST_BODY}); verificá desde http://${API_HOST}:6767."
@@ -921,8 +1141,10 @@ main() {
 
   log_info "Iniciando cableado automático del stack en ${STACK_DIR}..."
 
-  # 0. Inicializar Portainer primero (antes de cualquier espera que pueda superar los 5 min)
+  # 0. Inicializar Portainer, Samba SMB y Jellyfin (ganamos siempre la ventana de 5 min de Portainer)
   configure_portainer || true
+  ensure_samba_synced || true
+  configure_jellyfin || true
 
   # 1. Esperar readiness HTTP (de forma independiente, sin abortar todo si una app tarda)
   wait_for_http "Prowlarr" "http://${API_HOST}:9696/ping" || true
@@ -982,7 +1204,13 @@ main() {
     die "No se pudo leer ninguna API key en ${CONFIG_ROOT}; verificá que los contenedores *arr hayan arrancado."
   fi
 
-  # 4. Cableado paso a paso (aislado por servicio)
+  # 4. Autenticación única Forms en todos los *arr (elimina el cartel "Authentication Required")
+  configure_arr_auth "Prowlarr" "9696" "v1" "${PROWLARR_KEY}" || true
+  configure_arr_auth "Sonarr"   "8989" "v3" "${SONARR_KEY}"   || true
+  configure_arr_auth "Radarr"   "7878" "v3" "${RADARR_KEY}"   || true
+  configure_arr_auth "Lidarr"   "8686" "v1" "${LIDARR_KEY}"   || true
+
+  # 5. Cableado paso a paso (aislado por servicio)
   wire_prowlarr || true
   wire_arr_app "Sonarr" "8989" "v3" "${SONARR_KEY}" "tv"     "/data/library/tv"     || true
   wire_arr_app "Radarr" "7878" "v3" "${RADARR_KEY}" "movies" "/data/library/movies" || true
@@ -991,7 +1219,7 @@ main() {
   sync_recyclarr || true
 
   if [[ "${WIRE_ERRORS}" -eq 0 ]]; then
-    log_ok "Cableado completo del stack *arr + Portainer finalizado sin errores."
+    log_ok "Cableado completo del stack (Jellyfin + Portainer + qBit + *arr + Bazarr + Recyclarr + Samba) finalizado sin errores."
   else
     log_warn "Cableado finalizado con ${WIRE_ERRORS} aviso(s); revisá los mensajes arriba."
     exit 1

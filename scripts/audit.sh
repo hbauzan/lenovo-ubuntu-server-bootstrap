@@ -295,7 +295,7 @@ check_docker_and_apis() {
     emit_check "FAIL" "API qBittorrent" "Sin respuesta en http://${api_host}:8080/"
   fi
 
-  if curl -fsS --max-time 4 "http://${api_host}:6767/" >/dev/null 2>&1; then
+  if curl -fsSL --max-time 4 "http://${api_host}:6767/" >/dev/null 2>&1; then
     emit_check "PASS" "API Bazarr" "WebUI respondiendo en :6767"
   else
     emit_check "FAIL" "API Bazarr" "Sin respuesta en http://${api_host}:6767/"
@@ -309,6 +309,18 @@ check_docker_and_apis() {
     emit_check "FAIL" "API Portainer" "Sin respuesta en https://${api_host}:9443"
   else
     emit_check "WARN" "API Portainer" "Admin sin inicializar o timeout (HTTP ${port_code}; correr wire-arr-stack.sh)"
+  fi
+
+  if command -v jq >/dev/null 2>&1; then
+    local jf_wiz
+    jf_wiz="$(curl -fsS --max-time 4 "http://${api_host}:8096/System/Info/Public" 2>/dev/null | jq -r '.StartupWizardCompleted // "err"' 2>/dev/null || printf 'err')"
+    if [[ "${jf_wiz}" == "true" ]]; then
+      emit_check "PASS" "API Jellyfin" "Wizard completado y respondiendo en :8096"
+    elif [[ "${jf_wiz}" == "false" ]]; then
+      emit_check "WARN" "API Jellyfin" "Wizard inicial pendiente (correr wire-arr-stack.sh)"
+    else
+      emit_check "FAIL" "API Jellyfin" "Sin respuesta en http://${api_host}:8096/"
+    fi
   fi
 }
 

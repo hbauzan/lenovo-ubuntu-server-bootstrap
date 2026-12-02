@@ -28,7 +28,7 @@ curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootst
    * **`[1] Modo Plaga Inmortal` (default si falta algo por instalar/reparar):** repara/actualiza lo que falte, retira el viejo `media-base`, migra pelis/series viejas por rename atómico y **conserva tu `.env` y configs**.
    * **`[2] Modo Caldero Vudú` (`--fresh-configs`):** wipea contenedores, configs y `.env` viejos y re-arma/re-cablea todo de cero **conservando intactas tus pelis/series en `/srv/media`**.
    * **`[3] Modo Pollo Diablo` (`--wipe-all --confirm-bigwhoop`):** wipea TODO (configs + `/srv/media`) previa confirmación explícita `BIGWHOOP`.
-4. **Todo en uno:** si no existe `/opt/stacks/media/.env`, auto-genera credenciales fuertes con `openssl rand`, levanta todos los contenedores, ejecuta `wire-arr-stack.sh`, corre `audit.sh` y te muestra las URLs + credenciales recién generadas.
+4. **Wizard único de credenciales dedicadas (cero wizards manuales):** al crear el stack (o con `--set-credentials`) te pide un **usuario dedicado sin privilegios Linux/sudo** (por defecto `murray`, separado de tu cuenta SSH/Cockpit) y una contraseña única (mín. 12 caracteres, o autogenerada). Luego configura automáticamente **Jellyfin (+ bibliotecas), Portainer (+ entorno local), qBittorrent, Prowlarr, Sonarr, Radarr, Lidarr, Bazarr, Recyclarr y Samba SMB**, corre `audit.sh` y te muestra las URLs + credenciales.
 
 ### Flags útiles vía pipe
 
@@ -42,8 +42,11 @@ curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootst
 # Simular sin tocar el sistema
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --dry-run
 
-# Reinstalar configs y stack de cero conservando pelis/series en /srv/media
+# Reinstalar configs y stack de cero (abre wizard de credenciales dedicadas; conserva pelis/series en /srv/media)
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --fresh-configs
+
+# Cambiar el usuario/contraseña único de todas las apps y SMB sin borrar tus configs
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --preserve --from 04 --set-credentials
 
 # Solo correr la auditoría read-only
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --audit-only

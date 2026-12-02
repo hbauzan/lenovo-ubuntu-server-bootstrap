@@ -261,7 +261,6 @@ render_samba_env() {
     printf '# Generado automaticamente desde .env por Murray — NO COMMITEAR\n'
     printf 'ACCOUNT_%s=%s\n' "${media_user}" "${media_pass}"
     printf 'UID_%s=%s\n' "${media_user}" "${puid}"
-    printf 'GID_%s=%s\n' "${media_user}" "${pgid}"
   } > "${tmp_file}"
 
   if [[ -f "${out_file}" ]] && cmp -s "${tmp_file}" "${out_file}"; then

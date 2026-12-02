@@ -336,8 +336,8 @@ services:
     image: ghcr.io/servercontainers/samba:latest
     container_name: samba
     restart: unless-stopped
-    security_opt:
-      - no-new-privileges:true
+    # Nota: no usar no-new-privileges en servercontainers/samba porque el entrypoint
+    # invoca useradd/smbpasswd y gestiona UIDs internos al inicializar el usuario SMB.
     mem_limit: 256m
     networks:
       - media_net

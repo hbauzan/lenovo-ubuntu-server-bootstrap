@@ -67,6 +67,7 @@ readonly MODULES=(
 DRY_RUN="${DRY_RUN:-0}"
 MURRAY_REINSTALL_MODE="${MURRAY_REINSTALL_MODE:-}"
 MURRAY_WIPE_CONFIRMED="${MURRAY_WIPE_CONFIRMED:-}"
+FORCE_UPDATE_CREDENTIALS="${FORCE_UPDATE_CREDENTIALS:-0}"
 NON_INTERACTIVE="${NON_INTERACTIVE:-0}"
 SKIP_STACK="${SKIP_STACK:-0}"
 SKIP_WIRE="${SKIP_WIRE:-0}"
@@ -104,6 +105,7 @@ Control de ejecución:
   --info, --status           Reconstruye y muestra la ficha completa de accesos, puertos y credenciales (read-only)
   --no-secrets               Usado con --info: oculta contraseñas y API keys (seguro para compartir)
   --show-api-keys            Usado con --info: muestra las API keys *arr completas
+  --set-credentials          Abre el wizard para cambiar el usuario/contraseña único de apps y SMB
   --dry-run                  Simula cambios sin mutar el sistema
   --only <NN>                Ejecuta únicamente el módulo que empieza con NN (ej: --only 05)
   --from <NN>                Reanuda desde el módulo NN en adelante (ej: --from 04)
@@ -160,6 +162,9 @@ parse_args() {
         ;;
       --show-api-keys)
         INFO_ARGS+=("--show-api-keys")
+        ;;
+      --set-credentials)
+        FORCE_UPDATE_CREDENTIALS=1
         ;;
       --non-interactive)
         NON_INTERACTIVE=1
@@ -473,6 +478,116 @@ EOF
   esac
 }
 
+prompt_media_credentials() {
+  # ¿Necesitamos pedir/definir credenciales nuevas?
+  local need_creds=0
+  if [[ "${FORCE_UPDATE_CREDENTIALS}" == "1" ]]; then
+    need_creds=1
+  elif [[ "${MURRAY_REINSTALL_MODE}" == "fresh-configs" || "${MURRAY_REINSTALL_MODE}" == "wipe-all" ]]; then
+    need_creds=1
+  elif [[ ! -f "${STACK_DIR}/.env" ]]; then
+    need_creds=1
+  fi
+
+  if [[ "${need_creds}" -eq 0 ]]; then
+    return 0
+  fi
+
+  # Si el usuario ya exportó MEDIA_USER y MEDIA_PASS por entorno, o no hay TTY, no preguntar
+  if [[ -n "${MEDIA_USER:-}" && -n "${MEDIA_PASS:-}" ]]; then
+    log_info "Credenciales provistas por variables de entorno (MEDIA_USER=${MEDIA_USER})."
+    export MEDIA_USER MEDIA_PASS FORCE_UPDATE_CREDENTIALS
+    return 0
+  fi
+
+  if [[ "${NON_INTERACTIVE}" == "1" || "${DRY_RUN}" == "1" || ! -r /dev/tty || ! -w /dev/tty ]]; then
+    export MEDIA_USER="${MEDIA_USER:-murray}"
+    export FORCE_UPDATE_CREDENTIALS
+    return 0
+  fi
+
+  log_section "WIZARD DE CREDENCIALES ÚNICAS (APPS & SAMBA SMB)" \
+    "Usuario dedicado SIN permisos sudo ni SSH — separado de tu cuenta Linux '${TARGET_USER:-root}'."
+
+  cat <<EOF >&2
+  Estas credenciales se configuran automáticamente en TODAS las apps del stack:
+    • Jellyfin, Portainer, qBittorrent, Samba (Finder macOS)
+    • Prowlarr, Sonarr, Radarr, Lidarr y Bazarr
+  Tu usuario Linux (${C_BOLD}${TARGET_USER:-root}${C_RESET}) queda reservado solo para SSH y Cockpit (:9090).
+
+EOF
+
+  local chosen_user=""
+  local default_user="${MEDIA_USER:-murray}"
+  while true; do
+    printf '%sUsuario dedicado para apps y SMB (Enter = %s): %s' \
+      "${C_BOLD}${C_CYAN}" "${default_user}" "${C_RESET}" >/dev/tty
+    read -r chosen_user </dev/tty || chosen_user=""
+    chosen_user="${chosen_user:-${default_user}}"
+
+    if [[ ! "${chosen_user}" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+      printf '%s  Usuario inválido: usá solo minúsculas, números, "-" o "_" (empezando por letra).%s\n' \
+        "${C_YELLOW}" "${C_RESET}" >/dev/tty
+      continue
+    fi
+
+    if [[ -n "${TARGET_USER:-}" && "${chosen_user}" == "${TARGET_USER}" ]]; then
+      local confirm_same=""
+      printf '%s  Aviso: "%s" coincide con tu usuario Linux con sudo. Conviene usar uno separado (ej: murray). ¿Usarlo igual? [s/N]: %s' \
+        "${C_YELLOW}" "${chosen_user}" "${C_RESET}" >/dev/tty
+      read -r confirm_same </dev/tty || confirm_same=""
+      if [[ "${confirm_same}" != "s" && "${confirm_same}" != "S" ]]; then
+        continue
+      fi
+    fi
+    break
+  done
+
+  local chosen_pass="" chosen_pass2=""
+  while true; do
+    printf '%sContraseña única (mín. 12 caracteres, Enter = generar aleatoria segura): %s' \
+      "${C_BOLD}${C_CYAN}" "${C_RESET}" >/dev/tty
+    read -rs chosen_pass </dev/tty || chosen_pass=""
+    printf '\n' >/dev/tty
+
+    if [[ -z "${chosen_pass}" ]]; then
+      log_info "Se generará una contraseña aleatoria fuerte de 20 caracteres y se mostrará al finalizar."
+      break
+    fi
+
+    if [[ "${#chosen_pass}" -lt 12 ]]; then
+      printf '%s  Muy corta (%d chars): Portainer exige al menos 12 caracteres.%s\n' \
+        "${C_YELLOW}" "${#chosen_pass}" "${C_RESET}" >/dev/tty
+      continue
+    fi
+
+    if [[ "${chosen_pass}" =~ [[:space:]\"\'\`] ]]; then
+      printf '%s  Evitá espacios o comillas en la contraseña para máxima compatibilidad con SMB/env.%s\n' \
+        "${C_YELLOW}" "${C_RESET}" >/dev/tty
+      continue
+    fi
+
+    printf '%sRepetí la contraseña para confirmar: %s' \
+      "${C_BOLD}${C_CYAN}" "${C_RESET}" >/dev/tty
+    read -rs chosen_pass2 </dev/tty || chosen_pass2=""
+    printf '\n' >/dev/tty
+
+    if [[ "${chosen_pass}" != "${chosen_pass2}" ]]; then
+      printf '%s  Las contraseñas no coinciden; intentá de nuevo.%s\n' \
+        "${C_YELLOW}" "${C_RESET}" >/dev/tty
+      continue
+    fi
+    log_ok "Contraseña personalizada confirmada para '${chosen_user}'."
+    break
+  done
+
+  export MEDIA_USER="${chosen_user}"
+  if [[ -n "${chosen_pass}" ]]; then
+    export MEDIA_PASS="${chosen_pass}"
+  fi
+  export FORCE_UPDATE_CREDENTIALS
+}
+
 should_run_module() {
   local mod_file="$1"
   local mod_num="${mod_file%%-*}"
@@ -602,15 +717,16 @@ EOF
     gen_user="$(read_env_var "${GENERATED_ENV_MARKER}" "MEDIA_USER" "murray")"
     gen_pass="$(read_env_var "${GENERATED_ENV_MARKER}" "MEDIA_PASS" "")"
     cat <<EOF >&2
-  ${C_YELLOW}${C_BOLD}Credenciales auto-generadas (Portainer + qBittorrent + Samba — guardalas ahora):${C_RESET}
-    • Usuario:    ${gen_user}
+  ${C_YELLOW}${C_BOLD}Credenciales únicas del stack (Jellyfin, Portainer, qBit, *arr, Bazarr y Samba SMB):${C_RESET}
+    • Usuario:    ${gen_user}  (dedicado, sin acceso SSH ni sudo)
     • Contraseña: ${gen_pass}
     • Archivo:    ${STACK_DIR}/.env (preservado en futuras corridas)
+    • Nota:       Para SSH y Cockpit (:9090) seguís usando tu usuario Linux (${TARGET_USER:-root}).
 
 EOF
     rm -f "${GENERATED_ENV_MARKER}"
   else
-    printf '  %sCredenciales:%s Preservadas en %s/.env\n\n' "${C_BOLD}" "${C_RESET}" "${STACK_DIR}" >&2
+    printf '  %sCredenciales:%s Preservadas en %s/.env (ver con: murray-info)\n\n' "${C_BOLD}" "${C_RESET}" "${STACK_DIR}" >&2
   fi
 
   cat <<EOF >&2
@@ -660,8 +776,11 @@ main() {
     exit $?
   fi
 
+  prompt_media_credentials
+
   export MURRAY_REINSTALL_MODE
   export MURRAY_WIPE_CONFIRMED
+  export FORCE_UPDATE_CREDENTIALS
 
   log_info "Plan confirmado: modo='${MURRAY_REINSTALL_MODE}' | usuario='${TARGET_USER:-root}' | dry_run=${DRY_RUN}"
   install_base_packages
