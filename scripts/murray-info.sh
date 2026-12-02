@@ -136,10 +136,25 @@ extract_xml_key() {
   sed -n 's:.*<ApiKey>\([^<]*\)</ApiKey>.*:\1:p' "${xml_file}" 2>/dev/null | head -n 1 | tr -d '[:space:]'
 }
 
+find_bazarr_config() {
+  local p
+  for p in \
+    "${CONFIG_ROOT}/bazarr/config/config.yaml" \
+    "${CONFIG_ROOT}/bazarr/config.yaml" \
+    "${CONFIG_ROOT}/bazarr/config/config.ini" \
+    "${CONFIG_ROOT}/bazarr/config.ini"; do
+    if [[ -e "${p}" ]]; then
+      printf '%s\n' "${p}"
+      return 0
+    fi
+  done
+  printf '%s\n' "${CONFIG_ROOT}/bazarr/config/config.yaml"
+}
+
 extract_bazarr_key() {
-  local yaml_file="${CONFIG_ROOT}/bazarr/config/config.yaml"
-  local ini_file="${CONFIG_ROOT}/bazarr/config/config.ini"
-  if [[ -r "${yaml_file}" ]]; then
+  local cfg_file="$1"
+  [[ -r "${cfg_file}" ]] || return 0
+  if [[ "${cfg_file}" == *.yaml || "${cfg_file}" == *.yml ]]; then
     awk '
       /^auth:/ { in_auth=1; next }
       /^[^[:space:]]/ { in_auth=0 }
@@ -149,8 +164,8 @@ extract_bazarr_key() {
         print
         exit
       }
-    ' "${yaml_file}" 2>/dev/null
-  elif [[ -r "${ini_file}" ]]; then
+    ' "${cfg_file}" 2>/dev/null
+  else
     awk -F= '
       /^\[auth\]/ { in_auth=1; next }
       /^\[/ { in_auth=0 }
@@ -159,7 +174,7 @@ extract_bazarr_key() {
         print $2
         exit
       }
-    ' "${ini_file}" 2>/dev/null
+    ' "${cfg_file}" 2>/dev/null
   fi
 }
 
@@ -438,16 +453,16 @@ print_services_section() {
 print_credentials_section() {
   section_hdr "Credenciales & API Keys (solo pantalla, nunca en log)"
   if [[ "${ENV_STATUS}" == "ok" ]]; then
-    kv "Usuario (qBit/SMB)" "${MEDIA_USER:-<vacío>}"
+    kv "Usuario (Port/qBit/SMB)" "${MEDIA_USER:-<vacío>}"
     if [[ "${NO_SECRETS}" -eq 1 ]]; then
       kv "Contraseña" "${I_DIM}<oculto (--no-secrets)>${I_RESET}"
     else
       kv "Contraseña" "${I_YELLOW}${I_BOLD}${MEDIA_PASS:-<vacía>}${I_RESET}"
     fi
   elif [[ "${ENV_STATUS}" == "sin_permiso" ]]; then
-    kv "qBittorrent / SMB" "${I_YELLOW}(requiere sudo para leer ${ENV_FILE})${I_RESET}"
+    kv "Portainer / qBit / SMB" "${I_YELLOW}(requiere sudo para leer ${ENV_FILE})${I_RESET}"
   else
-    kv "qBittorrent / SMB" "${I_YELLOW}(${ENV_FILE} ausente)${I_RESET}"
+    kv "Portainer / qBit / SMB" "${I_YELLOW}(${ENV_FILE} ausente)${I_RESET}"
   fi
 
   local samba_env="${CONFIG_ROOT}/samba/samba.env"
@@ -459,17 +474,20 @@ print_credentials_section() {
     kv "Samba samba.env" "${I_YELLOW}ausente${I_RESET}"
   fi
 
+  local bazarr_cfg
+  bazarr_cfg="$(find_bazarr_config)"
+
   PROWLARR_KEY="$(extract_xml_key "${CONFIG_ROOT}/prowlarr/config.xml")"
   SONARR_KEY="$(extract_xml_key "${CONFIG_ROOT}/sonarr/config.xml")"
   RADARR_KEY="$(extract_xml_key "${CONFIG_ROOT}/radarr/config.xml")"
   LIDARR_KEY="$(extract_xml_key "${CONFIG_ROOT}/lidarr/config.xml")"
-  BAZARR_KEY="$(extract_bazarr_key)"
+  BAZARR_KEY="$(extract_bazarr_key "${bazarr_cfg}")"
 
   kv "API Key Prowlarr" "$(format_key_value "${PROWLARR_KEY}" "${CONFIG_ROOT}/prowlarr/config.xml")"
   kv "API Key Sonarr"   "$(format_key_value "${SONARR_KEY}"   "${CONFIG_ROOT}/sonarr/config.xml")"
   kv "API Key Radarr"   "$(format_key_value "${RADARR_KEY}"   "${CONFIG_ROOT}/radarr/config.xml")"
   kv "API Key Lidarr"   "$(format_key_value "${LIDARR_KEY}"   "${CONFIG_ROOT}/lidarr/config.xml")"
-  kv "API Key Bazarr"   "$(format_key_value "${BAZARR_KEY}"   "${CONFIG_ROOT}/bazarr/config/config.yaml")"
+  kv "API Key Bazarr"   "$(format_key_value "${BAZARR_KEY}"   "${bazarr_cfg}")"
 
   if [[ "${NO_SECRETS}" -eq 0 && "${SHOW_API_KEYS}" -eq 0 ]]; then
     printf '  %sTip: usá "murray-info --show-api-keys" para ver API keys completas o "--no-secrets" para ocultar contraseñas.%s\n' "${I_DIM}" "${I_RESET}"
@@ -478,6 +496,17 @@ print_credentials_section() {
 
 print_wiring_and_backups_section() {
   section_hdr "Cableado *arr & Backups (BigWhoop)"
+
+  if command -v curl >/dev/null 2>&1; then
+    local port_code
+    port_code="$(curl -ksS --max-time 3 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || printf '000')"
+    case "${port_code}" in
+      204) kv "Portainer Admin" "${I_GREEN}inicializado${I_RESET} (usá usuario/clave de .env)" ;;
+      404) kv "Portainer Admin" "${I_YELLOW}sin inicializar${I_RESET} (corré: sudo ${STACK_DIR}/wire-arr-stack.sh)" ;;
+      000) kv "Portainer Admin" "(sin respuesta en :9443)" ;;
+      *)   kv "Portainer Admin" "${I_YELLOW}timeout/pendiente (HTTP ${port_code})${I_RESET} — corré: sudo ${STACK_DIR}/wire-arr-stack.sh" ;;
+    esac
+  fi
 
   if command -v curl >/dev/null 2>&1 && command -v jq >/dev/null 2>&1; then
     if [[ -n "${PROWLARR_KEY:-}" ]]; then

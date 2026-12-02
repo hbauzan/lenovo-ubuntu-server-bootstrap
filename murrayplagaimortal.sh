@@ -602,7 +602,7 @@ EOF
     gen_user="$(read_env_var "${GENERATED_ENV_MARKER}" "MEDIA_USER" "murray")"
     gen_pass="$(read_env_var "${GENERATED_ENV_MARKER}" "MEDIA_PASS" "")"
     cat <<EOF >&2
-  ${C_YELLOW}${C_BOLD}Credenciales auto-generadas (qBittorrent + Samba — guardalas ahora):${C_RESET}
+  ${C_YELLOW}${C_BOLD}Credenciales auto-generadas (Portainer + qBittorrent + Samba — guardalas ahora):${C_RESET}
     • Usuario:    ${gen_user}
     • Contraseña: ${gen_pass}
     • Archivo:    ${STACK_DIR}/.env (preservado en futuras corridas)

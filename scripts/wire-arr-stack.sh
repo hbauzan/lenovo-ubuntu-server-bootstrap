@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # scripts/wire-arr-stack.sh — Cableado automático e idempotente del stack *arr
-# - Espera healthcheck y generación de configs
+# - Auto-inicializa Portainer CE (y lo reinicia si venció el timeout de 5 min)
 # - Configura qBittorrent v5 (PBKDF2-HMAC-SHA512 + tuning libtorrent v2 HDD + categorías)
 # - Conecta Prowlarr -> Byparr (tag cloudflare) + Sonarr/Radarr/Lidarr + trackers públicos
-# - Conecta Sonarr/Radarr/Lidarr -> qBittorrent + root folders + hardlinks obligatorios
+# - Conecta Sonarr/Radarr/Lidarr -> root folders + hardlinks obligatorios + qBittorrent
 # - Conecta Bazarr -> Sonarr/Radarr + perfil EN+ES + proveedores gratis sin cuenta
 # - Genera secrets.yml de Recyclarr v8 y corre `recyclarr sync`
+# - Aislamiento por etapa: un problema en un servicio no bloquea el resto del stack
 # "El hueso de la pierna conectado al hueso de la cabeza... pero sin ciclos."
 # ==============================================================================
 set -euo pipefail
@@ -35,12 +36,21 @@ ENV_FILE="${STACK_DIR}/.env"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-180}"
 
 TMP_DIR=""
+WIRE_ERRORS=0
+API_LAST_CODE=""
+API_LAST_BODY=""
+
 cleanup() {
   if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
     rm -rf "${TMP_DIR}"
   fi
 }
 trap cleanup EXIT
+
+mark_warn() {
+  WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
+  log_warn "$@"
+}
 
 require_deps() {
   local bin
@@ -78,28 +88,49 @@ load_stack_env() {
   fi
 }
 
+# Helper HTTP con captura de status code y body para diagnóstico real si falla una API
+api_call() {
+  local resp_file="${TMP_DIR}/api_resp.txt"
+  : > "${resp_file}"
+  API_LAST_CODE="$(curl -sS --max-time 25 -o "${resp_file}" -w '%{http_code}' "$@" 2>/dev/null || printf '000')"
+  API_LAST_BODY="$(head -c 300 "${resp_file}" 2>/dev/null | tr '\n\r' '  ' || true)"
+  [[ "${API_LAST_CODE}" =~ ^2[0-9][0-9]$ ]]
+}
+
 wait_for_http() {
   local name="$1"
   local url="$2"
+  local timeout="${3:-${WAIT_TIMEOUT}}"
   local elapsed=0
   log_info "Esperando respuesta HTTP de ${name} (${url})..."
   while ! curl -fsS --max-time 4 "${url}" >/dev/null 2>&1; do
-    if [[ "${elapsed}" -ge "${WAIT_TIMEOUT}" ]]; then
-      die "Timeout (${WAIT_TIMEOUT}s) esperando a ${name} en ${url}."
+    if [[ "${elapsed}" -ge "${timeout}" ]]; then
+      mark_warn "Timeout (${timeout}s) esperando a ${name} en ${url}."
+      return 1
     fi
     sleep 3
     elapsed=$(( elapsed + 3 ))
   done
   log_ok "${name} responde correctamente."
+  return 0
 }
 
-wait_for_file() {
+wait_for_any_file() {
   local label="$1"
-  local filepath="$2"
-  local elapsed=0
-  while [[ ! -s "${filepath}" ]]; do
-    if [[ "${elapsed}" -ge "${WAIT_TIMEOUT}" ]]; then
-      die "Timeout (${WAIT_TIMEOUT}s) esperando generación de ${label} (${filepath})."
+  local timeout="$2"
+  shift 2
+  local -a candidates=("$@")
+  local elapsed=0 path
+  while true; do
+    for path in "${candidates[@]}"; do
+      if [[ -s "${path}" ]]; then
+        printf '%s\n' "${path}"
+        return 0
+      fi
+    done
+    if [[ "${elapsed}" -ge "${timeout}" ]]; then
+      log_warn "Timeout (${timeout}s) esperando generación de ${label}."
+      return 1
     fi
     sleep 2
     elapsed=$(( elapsed + 2 ))
@@ -108,7 +139,7 @@ wait_for_file() {
 
 wait_for_byparr() {
   local elapsed=0
-  log_info "Esperando warm-up de Byparr (browser headless)..."
+  log_info "Esperando warm-up de Byparr..."
   while true; do
     local status
     status="$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}{{.State.Status}}{{end}}' byparr 2>/dev/null || printf 'missing')"
@@ -116,24 +147,40 @@ wait_for_byparr() {
       log_ok "Byparr está healthy."
       return 0
     fi
-    if [[ "${elapsed}" -ge "${WAIT_TIMEOUT}" ]]; then
-      log_warn "Byparr sigue en estado '${status}' tras ${WAIT_TIMEOUT}s; continuando sin abortar."
+    if [[ "${elapsed}" -ge 90 ]]; then
+      log_warn "Byparr sigue en estado '${status}' tras 90s; continuando sin abortar."
       return 0
     fi
-    sleep 4
-    elapsed=$(( elapsed + 4 ))
+    sleep 3
+    elapsed=$(( elapsed + 3 ))
   done
 }
 
 extract_xml_apikey() {
   local xml_file="$1"
+  [[ -r "${xml_file}" ]] || return 0
   sed -n 's:.*<ApiKey>\([^<]*\)</ApiKey>.*:\1:p' "${xml_file}" | head -n 1 | tr -d '[:space:]'
 }
 
+find_bazarr_config() {
+  local p
+  for p in \
+    "${CONFIG_ROOT}/bazarr/config/config.yaml" \
+    "${CONFIG_ROOT}/bazarr/config.yaml" \
+    "${CONFIG_ROOT}/bazarr/config/config.ini" \
+    "${CONFIG_ROOT}/bazarr/config.ini"; do
+    if [[ -s "${p}" ]]; then
+      printf '%s\n' "${p}"
+      return 0
+    fi
+  done
+  return 1
+}
+
 extract_bazarr_apikey() {
-  local yaml_file="${CONFIG_ROOT}/bazarr/config/config.yaml"
-  local ini_file="${CONFIG_ROOT}/bazarr/config/config.ini"
-  if [[ -r "${yaml_file}" ]]; then
+  local cfg_file="$1"
+  [[ -r "${cfg_file}" ]] || return 0
+  if [[ "${cfg_file}" == *.yaml || "${cfg_file}" == *.yml ]]; then
     awk '
       /^auth:/ { in_auth=1; next }
       /^[^[:space:]]/ { in_auth=0 }
@@ -143,8 +190,8 @@ extract_bazarr_apikey() {
         print
         exit
       }
-    ' "${yaml_file}"
-  elif [[ -r "${ini_file}" ]]; then
+    ' "${cfg_file}" 2>/dev/null
+  else
     awk -F= '
       /^\[auth\]/ { in_auth=1; next }
       /^\[/ { in_auth=0 }
@@ -153,10 +200,87 @@ extract_bazarr_apikey() {
         print $2
         exit
       }
-    ' "${ini_file}"
+    ' "${cfg_file}" 2>/dev/null
   fi
 }
 
+# ==============================================================================
+# 0. Portainer CE — Auto-inicialización admin (evita timeout.html de 5 minutos)
+# ==============================================================================
+portainer_check_code() {
+  curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || printf '000'
+}
+
+configure_portainer() {
+  log_info "Verificando inicialización de Portainer CE (https://${API_HOST}:9443)..."
+  local elapsed=0 code="000"
+  while [[ "${elapsed}" -lt 45 ]]; do
+    code="$(portainer_check_code)"
+    if [[ "${code}" != "000" ]]; then
+      break
+    fi
+    sleep 2
+    elapsed=$(( elapsed + 2 ))
+  done
+
+  if [[ "${code}" == "204" ]]; then
+    log_ok "Portainer ya tiene usuario administrador configurado."
+    return 0
+  fi
+
+  if [[ "${code}" == "000" ]]; then
+    mark_warn "Portainer no respondió en https://${API_HOST}:9443 tras 45s; omitiendo auto-init."
+    return 0
+  fi
+
+  if [[ "${#MEDIA_PASS}" -lt 12 ]]; then
+    mark_warn "MEDIA_PASS tiene menos de 12 caracteres (mínimo exigido por Portainer); configurá Portainer manualmente."
+    return 0
+  fi
+
+  local payload
+  payload="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{Username: $u, Password: $p}')"
+
+  # Intentar inicializar directamente si responde 404
+  if [[ "${code}" == "404" ]]; then
+    if api_call -k -X POST -H "Content-Type: application/json" -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"; then
+      log_ok "Portainer inicializado automáticamente (usuario: ${MEDIA_USER}, contraseña de .env)."
+      return 0
+    fi
+    log_warn "Portainer devolvió HTTP ${API_LAST_CODE} al inicializar (${API_LAST_BODY}); reiniciando contenedor para renovar ventana de 5 min..."
+  else
+    log_warn "Portainer en estado HTTP ${code} (posible timeout de 5 min); reiniciando contenedor para inicializar admin..."
+  fi
+
+  # Reiniciar Portainer para resetear el timeout de seguridad y reintentar
+  (cd "${STACK_DIR}" && docker compose restart portainer >/dev/null 2>&1) || true
+  elapsed=0
+  code="000"
+  while [[ "${elapsed}" -lt 45 ]]; do
+    code="$(portainer_check_code)"
+    if [[ "${code}" == "204" || "${code}" == "404" ]]; then
+      break
+    fi
+    sleep 2
+    elapsed=$(( elapsed + 2 ))
+  done
+
+  if [[ "${code}" == "204" ]]; then
+    log_ok "Portainer ya tenía usuario administrador configurado."
+    return 0
+  fi
+
+  if [[ "${code}" == "404" ]] && api_call -k -X POST -H "Content-Type: application/json" -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"; then
+    log_ok "Portainer reiniciado e inicializado automáticamente (usuario: ${MEDIA_USER}, contraseña de .env)."
+    return 0
+  fi
+
+  mark_warn "No se pudo auto-inicializar Portainer (HTTP ${API_LAST_CODE:-${code}}: ${API_LAST_BODY:-sin detalle}); reinicialo y creá el admin en https://${API_HOST}:9443."
+}
+
+# ==============================================================================
+# 1. qBittorrent v5 — PBKDF2-HMAC-SHA512 + tuning libtorrent v2 HDD + categorías
+# ==============================================================================
 generate_qbit_pbkdf2() {
   if command -v python3 >/dev/null 2>&1; then
     QBIT_PASS="${MEDIA_PASS}" python3 -c '
@@ -166,14 +290,14 @@ salt = os.urandom(16)
 dk = hashlib.pbkdf2_hmac("sha512", pw, salt, 100000)
 print(f"@ByteArray({base64.b64encode(salt).decode()}:{base64.b64encode(dk).decode()})")
 '
-  elif command -v openssl >/dev/null 2>&1; then
+  elif command -v openssl >/dev/null 2>&1 && command -v xxd >/dev/null 2>&1; then
     local salt_hex salt_b64 dk_b64
     salt_hex="$(openssl rand -hex 16)"
     salt_b64="$(printf '%s' "${salt_hex}" | xxd -r -p | base64 | tr -d '\n')"
     dk_b64="$(openssl kdf -keylen 64 -kdfopt digest:SHA512 -kdfopt "pass:${MEDIA_PASS}" -kdfopt "hexsalt:${salt_hex}" -kdfopt iter:100000 -binary PBKDF2 | base64 | tr -d '\n')"
     printf '@ByteArray(%s:%s)\n' "${salt_b64}" "${dk_b64}"
   else
-    die "Se requiere python3 u openssl para generar el hash PBKDF2 de qBittorrent."
+    return 1
   fi
 }
 
@@ -235,7 +359,7 @@ ini_set() {
 qbit_login() {
   local cookie_jar="$1"
   local res
-  res="$(curl -fsS -c "${cookie_jar}" \
+  res="$(curl -fsS --max-time 6 -c "${cookie_jar}" \
     -H "Referer: http://${API_HOST}:8080" \
     -H "Origin: http://${API_HOST}:8080" \
     --data-urlencode "username=${MEDIA_USER}" \
@@ -246,8 +370,15 @@ qbit_login() {
 
 configure_qbittorrent() {
   log_info "Configurando qBittorrent v5 (PBKDF2, libtorrent v2 HDD-safe y categorías)..."
-  local qbit_conf="${CONFIG_ROOT}/qbittorrent/qBittorrent/qBittorrent.conf"
-  wait_for_file "qBittorrent.conf" "${qbit_conf}"
+  wait_for_http "qBittorrent" "http://${API_HOST}:8080/" 90 || return 1
+
+  local qbit_conf=""
+  if ! qbit_conf="$(wait_for_any_file "qBittorrent.conf" 90 \
+    "${CONFIG_ROOT}/qbittorrent/qBittorrent/qBittorrent.conf" \
+    "${CONFIG_ROOT}/qbittorrent/config/qBittorrent.conf")"; then
+    WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
+    return 1
+  fi
 
   local cookie_jar="${TMP_DIR}/qbit.cookies"
   local need_conf_patch=0
@@ -263,12 +394,16 @@ configure_qbittorrent() {
   fi
 
   if [[ "${need_conf_patch}" -eq 1 ]]; then
-    log_info "Deteniendo qBittorrent temporalmente para aplicar qBittorrent.conf sin sobreescritura..."
+    local pbkdf2_val
+    if ! pbkdf2_val="$(generate_qbit_pbkdf2)"; then
+      mark_warn "Falta python3 para generar el hash PBKDF2 de qBittorrent; omitiendo parche de qBittorrent.conf."
+      return 1
+    fi
+
+    log_info "Deteniendo qBittorrent temporalmente para aplicar ${qbit_conf} sin sobreescritura..."
     (cd "${STACK_DIR}" && docker compose stop qbittorrent >/dev/null)
 
-    local pbkdf2_val
-    pbkdf2_val="$(generate_qbit_pbkdf2)"
-
+    ini_set "${qbit_conf}" "LegalNotice" "Accepted" "true"
     ini_set "${qbit_conf}" "Application" "MemoryWorkingSetLimit" "2048"
 
     ini_set "${qbit_conf}" "BitTorrent" 'Session\DefaultSavePath' "/data/torrents"
@@ -286,13 +421,15 @@ configure_qbittorrent() {
     ini_set "${qbit_conf}" "Preferences" 'WebUI\Username' "${MEDIA_USER}"
     ini_set "${qbit_conf}" "Preferences" 'WebUI\Password_PBKDF2' "\"${pbkdf2_val}\""
     ini_set "${qbit_conf}" "Preferences" 'WebUI\HostHeaderValidation' "false"
+    ini_set "${qbit_conf}" "Preferences" 'WebUI\ServerDomains' "*"
     ini_set "${qbit_conf}" "Preferences" 'WebUI\AlternativeUIEnabled' "false"
 
     chown "${PUID}:${PGID}" "${qbit_conf}" 2>/dev/null || true
+    chmod 0640 "${qbit_conf}" 2>/dev/null || true
 
     log_info "Reiniciando qBittorrent..."
     (cd "${STACK_DIR}" && docker compose start qbittorrent >/dev/null)
-    wait_for_http "qBittorrent" "http://${API_HOST}:8080/"
+    wait_for_http "qBittorrent" "http://${API_HOST}:8080/" 90 || return 1
   else
     log_ok "qBittorrent.conf ya tiene credenciales PBKDF2 y tuning libtorrent v2 aplicados."
   fi
@@ -300,8 +437,9 @@ configure_qbittorrent() {
   local tries=0
   while ! qbit_login "${cookie_jar}"; do
     tries=$(( tries + 1 ))
-    if [[ "${tries}" -ge 10 ]]; then
-      die "No se pudo autenticar contra qBittorrent WebUI tras aplicar qBittorrent.conf."
+    if [[ "${tries}" -ge 12 ]]; then
+      mark_warn "No se pudo autenticar contra qBittorrent WebUI tras aplicar ${qbit_conf}."
+      return 1
     fi
     sleep 2
   done
@@ -309,25 +447,37 @@ configure_qbittorrent() {
   local existing_cats
   existing_cats="$(curl -fsS -b "${cookie_jar}" \
     -H "Referer: http://${API_HOST}:8080" \
-    "http://${API_HOST}:8080/api/v2/torrents/categories" || printf '{}')"
+    "http://${API_HOST}:8080/api/v2/torrents/categories" 2>/dev/null || printf '{}')"
 
   local cat_name
   for cat_name in movies tv music; do
     if printf '%s' "${existing_cats}" | jq -e --arg c "${cat_name}" 'has($c)' >/dev/null 2>&1; then
       log_info "Categoría qBittorrent '${cat_name}' ya existe."
     else
-      curl -fsS -b "${cookie_jar}" \
+      if api_call -b "${cookie_jar}" \
         -H "Referer: http://${API_HOST}:8080" \
         -H "Origin: http://${API_HOST}:8080" \
         --data-urlencode "category=${cat_name}" \
         --data-urlencode "savePath=/data/torrents/${cat_name}" \
-        "http://${API_HOST}:8080/api/v2/torrents/createCategory" >/dev/null
-      log_ok "Categoría qBittorrent creada: ${cat_name} -> /data/torrents/${cat_name}"
+        "http://${API_HOST}:8080/api/v2/torrents/createCategory"; then
+        log_ok "Categoría qBittorrent creada: ${cat_name} -> /data/torrents/${cat_name}"
+      else
+        mark_warn "Fallo creando categoría qBittorrent '${cat_name}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+      fi
     fi
   done
+  return 0
 }
 
+# ==============================================================================
+# 2. Prowlarr — Tag cloudflare, Byparr, *arr apps (via /schema) y trackers públicos
+# ==============================================================================
 wire_prowlarr() {
+  if [[ -z "${PROWLARR_KEY:-}" ]]; then
+    mark_warn "Sin API key de Prowlarr; omitiendo cableado de Prowlarr."
+    return 1
+  fi
+
   local prowlarr_url="http://${API_HOST}:9696/api/v1"
   local -a auth_hdr=(-H "X-Api-Key: ${PROWLARR_KEY}" -H "Content-Type: application/json")
 
@@ -335,43 +485,66 @@ wire_prowlarr() {
 
   # 1. Tag 'cloudflare'
   local cf_tag_id
-  cf_tag_id="$(curl -fsS "${auth_hdr[@]}" "${prowlarr_url}/tag" | jq -r '.[] | select(.label == "cloudflare") | .id' | head -n 1 || true)"
+  cf_tag_id="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${prowlarr_url}/tag" 2>/dev/null | jq -r '.[] | select(.label == "cloudflare") | .id' | head -n 1 || true)"
   if [[ -z "${cf_tag_id}" ]]; then
-    cf_tag_id="$(curl -fsS -X POST "${auth_hdr[@]}" -d '{"label":"cloudflare"}' "${prowlarr_url}/tag" | jq -r '.id')"
-    log_ok "Prowlarr: tag 'cloudflare' creado (id=${cf_tag_id})."
+    if api_call -X POST "${auth_hdr[@]}" -d '{"label":"cloudflare"}' "${prowlarr_url}/tag"; then
+      cf_tag_id="$(jq -r '.id // empty' "${TMP_DIR}/api_resp.txt" 2>/dev/null || true)"
+      log_ok "Prowlarr: tag 'cloudflare' creado (id=${cf_tag_id})."
+    else
+      mark_warn "Prowlarr: no se pudo crear tag 'cloudflare' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+      cf_tag_id=""
+    fi
   else
     log_info "Prowlarr: tag 'cloudflare' ya existe (id=${cf_tag_id})."
   fi
 
-  # 2. Proxy Byparr (protocolo FlareSolverr)
+  # 2. Proxy Byparr (protocolo FlareSolverr clonado desde /indexerproxy/schema)
   local existing_proxies
-  existing_proxies="$(curl -fsS "${auth_hdr[@]}" "${prowlarr_url}/indexerproxy")"
+  existing_proxies="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${prowlarr_url}/indexerproxy" 2>/dev/null || printf '[]')"
   if printf '%s' "${existing_proxies}" | jq -e '.[] | select(.implementation == "FlareSolverr")' >/dev/null 2>&1; then
     log_info "Prowlarr: proxy FlareSolverr/Byparr ya registrado."
   else
-    local proxy_payload
-    proxy_payload="$(jq -n --argjson tag "${cf_tag_id}" '{
-      name: "Byparr",
-      implementation: "FlareSolverr",
-      configContract: "FlareSolverrSettings",
-      tags: [$tag],
-      fields: [
-        { name: "host", value: "http://byparr:8191/" },
-        { name: "requestTimeout", value: 60 }
-      ]
-    }')"
-    if curl -fsS -X POST "${auth_hdr[@]}" -d "${proxy_payload}" "${prowlarr_url}/indexerproxy" >/dev/null 2>&1; then
+    local proxy_schema proxy_payload tags_arr="[]"
+    [[ -n "${cf_tag_id}" ]] && tags_arr="[${cf_tag_id}]"
+    proxy_schema="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${prowlarr_url}/indexerproxy/schema" 2>/dev/null || printf '[]')"
+    proxy_payload="$(printf '%s' "${proxy_schema}" | jq --argjson tags "${tags_arr}" '
+      [ .[] | select(.implementation == "FlareSolverr") ] | first // empty
+      | .name = "Byparr"
+      | .tags = $tags
+      | .fields |= map(
+          if .name == "host" then .value = "http://byparr:8191/"
+          elif .name == "requestTimeout" then .value = 60
+          else .
+          end
+        )
+    ' 2>/dev/null || true)"
+
+    if [[ -z "${proxy_payload}" ]]; then
+      proxy_payload="$(jq -n --argjson tags "${tags_arr}" '{
+        name: "Byparr",
+        implementation: "FlareSolverr",
+        configContract: "FlareSolverrSettings",
+        tags: $tags,
+        fields: [
+          { name: "host", value: "http://byparr:8191/" },
+          { name: "requestTimeout", value: 60 }
+        ]
+      }')"
+    fi
+
+    if api_call -X POST "${auth_hdr[@]}" -d "${proxy_payload}" "${prowlarr_url}/indexerproxy"; then
       log_ok "Prowlarr -> Byparr registrado y verificado (http://byparr:8191, tag cloudflare)."
-    elif curl -fsS -X POST "${auth_hdr[@]}" -d "${proxy_payload}" "${prowlarr_url}/indexerproxy?forceSave=true" >/dev/null 2>&1; then
+    elif api_call -X POST "${auth_hdr[@]}" -d "${proxy_payload}" "${prowlarr_url}/indexerproxy?forceSave=true"; then
       log_warn "Prowlarr -> Byparr guardado con forceSave (Byparr podría estar terminando warm-up)."
     else
-      log_warn "No se pudo registrar Byparr en Prowlarr; revisá los logs de byparr."
+      mark_warn "No se pudo registrar Byparr en Prowlarr (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
     fi
   fi
 
-  # 3. Aplicaciones *arr (fullSync)
-  local existing_apps
-  existing_apps="$(curl -fsS "${auth_hdr[@]}" "${prowlarr_url}/applications")"
+  # 3. Aplicaciones *arr (fullSync, clonadas desde /applications/schema)
+  local existing_apps apps_schema
+  existing_apps="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${prowlarr_url}/applications" 2>/dev/null || printf '[]')"
+  apps_schema="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${prowlarr_url}/applications/schema" 2>/dev/null || printf '[]')"
 
   register_prowlarr_app() {
     local app_name="$1"
@@ -379,48 +552,77 @@ wire_prowlarr() {
     local app_key="$3"
     local cats_json="$4"
 
+    if [[ -z "${app_key}" ]]; then
+      mark_warn "Prowlarr -> ${app_name} omitido (no se leyó API key de ${app_name})."
+      return 0
+    fi
+
     if printf '%s' "${existing_apps}" | jq -e --arg impl "${app_name}" '.[] | select(.implementation == $impl)' >/dev/null 2>&1; then
       log_info "Prowlarr -> ${app_name} ya conectado."
       return 0
     fi
 
     local payload
-    payload="$(jq -n \
-      --arg name "${app_name}" \
-      --arg contract "${app_name}Settings" \
+    payload="$(printf '%s' "${apps_schema}" | jq \
+      --arg impl "${app_name}" \
       --arg base "${base_url}" \
       --arg key "${app_key}" \
-      --argjson cats "${cats_json}" '{
-        name: $name,
-        implementation: $name,
-        configContract: $contract,
-        syncLevel: "fullSync",
-        tags: [],
-        fields: [
-          { name: "prowlarrUrl", value: "http://prowlarr:9696" },
-          { name: "baseUrl", value: $base },
-          { name: "apiKey", value: $key },
-          { name: "syncCategories", value: $cats }
-        ]
-      }')"
+      --argjson cats "${cats_json}" '
+      [ .[] | select(.implementation == $impl) ] | first // empty
+      | .name = $impl
+      | .syncLevel = "fullSync"
+      | .tags = []
+      | .fields |= map(
+          if .name == "prowlarrUrl" then .value = "http://prowlarr:9696"
+          elif .name == "baseUrl" then .value = $base
+          elif .name == "apiKey" then .value = $key
+          elif .name == "syncCategories" then .value = $cats
+          else .
+          end
+        )
+    ' 2>/dev/null || true)"
 
-    if curl -fsS -X POST "${auth_hdr[@]}" -d "${payload}" "${prowlarr_url}/applications" >/dev/null 2>&1; then
+    if [[ -z "${payload}" ]]; then
+      payload="$(jq -n \
+        --arg name "${app_name}" \
+        --arg contract "${app_name}Settings" \
+        --arg base "${base_url}" \
+        --arg key "${app_key}" \
+        --argjson cats "${cats_json}" '{
+          name: $name,
+          implementation: $name,
+          configContract: $contract,
+          syncLevel: "fullSync",
+          tags: [],
+          fields: [
+            { name: "prowlarrUrl", value: "http://prowlarr:9696" },
+            { name: "baseUrl", value: $base },
+            { name: "apiKey", value: $key },
+            { name: "syncCategories", value: $cats }
+          ]
+        }')"
+    fi
+
+    if api_call -X POST "${auth_hdr[@]}" -d "${payload}" "${prowlarr_url}/applications"; then
       log_ok "Prowlarr -> ${app_name} conectado (fullSync)."
     else
-      log_warn "Fallo al conectar Prowlarr -> ${app_name}; verificá red interna media_net."
+      mark_warn "Fallo al conectar Prowlarr -> ${app_name} (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
     fi
   }
 
-  register_prowlarr_app "Sonarr" "http://sonarr:8989" "${SONARR_KEY}" "[5000,5010,5020,5030,5040,5045,5050,5070]"
-  register_prowlarr_app "Radarr" "http://radarr:7878" "${RADARR_KEY}" "[2000,2010,2020,2030,2040,2045,2050,2060,2070,2080]"
-  register_prowlarr_app "Lidarr" "http://lidarr:8686" "${LIDARR_KEY}" "[3000,3010,3020,3030,3040,3050,3060]"
+  register_prowlarr_app "Sonarr" "http://sonarr:8989" "${SONARR_KEY:-}" "[5000,5010,5020,5030,5040,5045,5050,5070]"
+  register_prowlarr_app "Radarr" "http://radarr:7878" "${RADARR_KEY:-}" "[2000,2010,2020,2030,2040,2045,2050,2060,2070,2080]"
+  register_prowlarr_app "Lidarr" "http://lidarr:8686" "${LIDARR_KEY:-}" "[3000,3010,3020,3030,3040,3050,3060]"
 
   # 4. Trackers públicos sin cuenta desde /api/v1/indexer/schema
   log_info "Consultando /api/v1/indexer/schema para provisionar trackers públicos sin cuenta..."
   local schema_file="${TMP_DIR}/prowlarr_schema.json"
   local existing_idx_file="${TMP_DIR}/prowlarr_indexers.json"
-  curl -fsS "${auth_hdr[@]}" "${prowlarr_url}/indexer/schema" -o "${schema_file}"
-  curl -fsS "${auth_hdr[@]}" "${prowlarr_url}/indexer" -o "${existing_idx_file}"
+  if ! curl -fsS --max-time 25 "${auth_hdr[@]}" "${prowlarr_url}/indexer/schema" -o "${schema_file}"; then
+    mark_warn "No se pudo consultar /api/v1/indexer/schema en Prowlarr."
+    return 1
+  fi
+  curl -fsS --max-time 15 "${auth_hdr[@]}" "${prowlarr_url}/indexer" -o "${existing_idx_file}" 2>/dev/null || printf '[]' > "${existing_idx_file}"
 
   # Formato: "<definition_o_nombre_lowercase>:<usa_cloudflare 0|1>"
   local -a curated_trackers=(
@@ -433,19 +635,19 @@ wire_prowlarr() {
     "nyaasi:0"
   )
 
-  local entry def_id use_cf candidate_json tracker_name
+  local entry def_id use_cf candidate_json tracker_name tag_arg="${cf_tag_id:-0}"
   for entry in "${curated_trackers[@]}"; do
     def_id="${entry%%:*}"
     use_cf="${entry#*:}"
 
     if jq -e --arg d "${def_id}" '
-      .[] | select(((.definitionName // "") | ascii_downcase) == $d or ((.name // "") | ascii_downcase) == $d)
+      .[] | select(((.definitionName // "") | ascii_downcase) == $d or ((.name // "") | ascii_downcase | gsub("[^a-z0-9]"; "")) == $d)
     ' "${existing_idx_file}" >/dev/null 2>&1; then
       log_info "Tracker público '${def_id}' ya configurado en Prowlarr."
       continue
     fi
 
-    candidate_json="$(jq --arg d "${def_id}" --argjson cf "${use_cf}" --argjson tag "${cf_tag_id}" '
+    candidate_json="$(jq --arg d "${def_id}" --argjson cf "${use_cf}" --argjson tag "${tag_arg}" '
       [ .[] | select(
           (.privacy // "" | ascii_downcase) == "public" and
           (
@@ -456,7 +658,7 @@ wire_prowlarr() {
       | .enable = true
       | .appProfileId = 1
       | .priority = 25
-      | .tags = (if $cf == 1 then [$tag] else [] end)
+      | .tags = (if ($cf == 1 and $tag > 0) then [$tag] else [] end)
     ' "${schema_file}")"
 
     if [[ -z "${candidate_json}" ]]; then
@@ -465,20 +667,23 @@ wire_prowlarr() {
     fi
 
     tracker_name="$(printf '%s' "${candidate_json}" | jq -r '.name')"
-    if curl -fsS -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer" >/dev/null 2>&1; then
+    if api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer"; then
       log_ok "Tracker público agregado y testeado OK: ${tracker_name}$([[ "${use_cf}" -eq 1 ]] && printf ' [tag:cloudflare]')"
-    elif curl -fsS -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer?forceSave=true" >/dev/null 2>&1; then
+    elif api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer?forceSave=true"; then
       log_warn "Tracker '${tracker_name}' falló el test live (bloqueo/timeout temporal), guardado con forceSave."
     else
-      log_warn "No se pudo agregar el tracker '${tracker_name}'; omitido sin abortar."
+      log_warn "No se pudo agregar el tracker '${tracker_name}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY}); omitido sin abortar."
     fi
   done
 
   # Forzar sincronización de indexers hacia Sonarr/Radarr/Lidarr
-  curl -fsS -X POST "${auth_hdr[@]}" -d '{"name":"ApplicationIndexerSync"}' "${prowlarr_url}/command" >/dev/null 2>&1 || true
+  curl -fsS --max-time 10 -X POST "${auth_hdr[@]}" -d '{"name":"ApplicationIndexerSync"}' "${prowlarr_url}/command" >/dev/null 2>&1 || true
   log_ok "Sincronización de indexers disparada desde Prowlarr hacia *arr."
 }
 
+# ==============================================================================
+# 3. Sonarr / Radarr / Lidarr — Root folder, hardlinks y qBittorrent
+# ==============================================================================
 wire_arr_app() {
   local app_name="$1"
   local port="$2"
@@ -487,23 +692,82 @@ wire_arr_app() {
   local category_val="$5"
   local root_folder="$6"
 
+  if [[ -z "${api_key}" ]]; then
+    mark_warn "Sin API key de ${app_name}; omitiendo cableado de ${app_name}."
+    return 1
+  fi
+
   local base_url="http://${API_HOST}:${port}/api/${api_ver}"
   local -a auth_hdr=(-H "X-Api-Key: ${api_key}" -H "Content-Type: application/json")
 
-  log_info "Cableando ${app_name} (qBittorrent categoría '${category_val}', root '${root_folder}', hardlinks)..."
+  log_info "Cableando ${app_name} (root '${root_folder}', hardlinks, qBittorrent categoría '${category_val}')..."
 
-  # 1. Cliente de descarga qBittorrent clonado desde schema propio del servicio
+  # 1. Root folder (primero: no depende de qBittorrent)
+  local existing_roots
+  existing_roots="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/rootfolder" 2>/dev/null || printf '[]')"
+  if printf '%s' "${existing_roots}" | jq -e --arg p "${root_folder}" '.[] | select(.path == $p)' >/dev/null 2>&1; then
+    log_info "${app_name}: root folder '${root_folder}' ya existe."
+  else
+    local root_payload
+    if [[ "${app_name}" == "Lidarr" ]]; then
+      local qp_id mp_id
+      qp_id="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/qualityprofile" 2>/dev/null | jq -r '.[0].id // 1' || printf '1')"
+      mp_id="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/metadataprofile" 2>/dev/null | jq -r '.[0].id // 1' || printf '1')"
+      root_payload="$(jq -n \
+        --arg p "${root_folder}" \
+        --argjson qp "${qp_id:-1}" \
+        --argjson mp "${mp_id:-1}" '{
+          name: "Music",
+          path: $p,
+          defaultQualityProfileId: $qp,
+          defaultMetadataProfileId: $mp,
+          defaultMonitorOption: "all"
+        }')"
+    else
+      root_payload="$(jq -n --arg p "${root_folder}" '{ path: $p }')"
+    fi
+
+    if api_call -X POST "${auth_hdr[@]}" -d "${root_payload}" "${base_url}/rootfolder"; then
+      log_ok "${app_name}: root folder agregado (${root_folder})."
+    else
+      mark_warn "No se pudo agregar root folder '${root_folder}' en ${app_name} (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+    fi
+  fi
+
+  # 2. Forzar atomic hardlinks (copyUsingHardlinks = true)
+  local mm_json mm_id cur_hl
+  if mm_json="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/config/mediamanagement" 2>/dev/null)"; then
+    mm_id="$(printf '%s' "${mm_json}" | jq -r '.id // 1')"
+    cur_hl="$(printf '%s' "${mm_json}" | jq -r '.copyUsingHardlinks')"
+
+    if [[ "${cur_hl}" == "true" ]]; then
+      log_info "${app_name}: hardlinks ya habilitados (copyUsingHardlinks=true)."
+    else
+      local updated_mm
+      updated_mm="$(printf '%s' "${mm_json}" | jq '.copyUsingHardlinks = true')"
+      if api_call -X PUT "${auth_hdr[@]}" -d "${updated_mm}" "${base_url}/config/mediamanagement/${mm_id}"; then
+        log_ok "${app_name}: hardlinks forzados (copyUsingHardlinks=true)."
+      else
+        mark_warn "No se pudo activar hardlinks en ${app_name} (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+      fi
+    fi
+  else
+    mark_warn "No se pudo consultar /config/mediamanagement en ${app_name}."
+  fi
+
+  # 3. Cliente de descarga qBittorrent clonado desde schema propio del servicio
   local existing_clients
-  existing_clients="$(curl -fsS "${auth_hdr[@]}" "${base_url}/downloadclient")"
+  existing_clients="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/downloadclient" 2>/dev/null || printf '[]')"
   if printf '%s' "${existing_clients}" | jq -e '.[] | select(.implementation == "QBittorrent")' >/dev/null 2>&1; then
     log_info "${app_name}: cliente qBittorrent ya configurado."
   else
-    local dc_payload
-    dc_payload="$(curl -fsS "${auth_hdr[@]}" "${base_url}/downloadclient/schema" | jq \
+    local dc_schema dc_payload
+    dc_schema="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/downloadclient/schema" 2>/dev/null || printf '[]')"
+    dc_payload="$(printf '%s' "${dc_schema}" | jq \
       --arg user "${MEDIA_USER}" \
       --arg pass "${MEDIA_PASS}" \
       --arg cat "${category_val}" '
-      [ .[] | select(.implementation == "QBittorrent") ] | first
+      [ .[] | select(.implementation == "QBittorrent") ] | first // empty
       | .name = "qBittorrent"
       | .enable = true
       | .priority = 1
@@ -517,71 +781,32 @@ wire_arr_app() {
           else .
           end
         )
-    ')"
+    ' 2>/dev/null || true)"
 
-    if curl -fsS -X POST "${auth_hdr[@]}" -d "${dc_payload}" "${base_url}/downloadclient" >/dev/null 2>&1; then
+    if [[ -n "${dc_payload}" ]] && api_call -X POST "${auth_hdr[@]}" -d "${dc_payload}" "${base_url}/downloadclient"; then
       log_ok "${app_name} -> qBittorrent conectado (categoría: ${category_val})."
     else
-      log_warn "No se pudo registrar qBittorrent en ${app_name}; verificá logs del contenedor."
+      mark_warn "No se pudo registrar qBittorrent en ${app_name} (HTTP ${API_LAST_CODE:-err}: ${API_LAST_BODY:-schema vacío})."
     fi
-  fi
-
-  # 2. Root folder
-  local existing_roots
-  existing_roots="$(curl -fsS "${auth_hdr[@]}" "${base_url}/rootfolder")"
-  if printf '%s' "${existing_roots}" | jq -e --arg p "${root_folder}" '.[] | select(.path == $p)' >/dev/null 2>&1; then
-    log_info "${app_name}: root folder '${root_folder}' ya existe."
-  else
-    local root_payload
-    if [[ "${app_name}" == "Lidarr" ]]; then
-      local qp_id mp_id
-      qp_id="$(curl -fsS "${auth_hdr[@]}" "${base_url}/qualityprofile" | jq -r '.[0].id // 1')"
-      mp_id="$(curl -fsS "${auth_hdr[@]}" "${base_url}/metadataprofile" | jq -r '.[0].id // 1')"
-      root_payload="$(jq -n \
-        --arg p "${root_folder}" \
-        --argjson qp "${qp_id}" \
-        --argjson mp "${mp_id}" '{
-          name: "Music",
-          path: $p,
-          defaultQualityProfileId: $qp,
-          defaultMetadataProfileId: $mp,
-          defaultMonitorOption: "all"
-        }')"
-    else
-      root_payload="$(jq -n --arg p "${root_folder}" '{ path: $p }')"
-    fi
-
-    if curl -fsS -X POST "${auth_hdr[@]}" -d "${root_payload}" "${base_url}/rootfolder" >/dev/null 2>&1; then
-      log_ok "${app_name}: root folder agregado (${root_folder})."
-    else
-      log_warn "No se pudo agregar root folder '${root_folder}' en ${app_name}."
-    fi
-  fi
-
-  # 3. Forzar atomic hardlinks (copyUsingHardlinks = true)
-  local mm_json mm_id cur_hl
-  mm_json="$(curl -fsS "${auth_hdr[@]}" "${base_url}/config/mediamanagement")"
-  mm_id="$(printf '%s' "${mm_json}" | jq -r '.id // 1')"
-  cur_hl="$(printf '%s' "${mm_json}" | jq -r '.copyUsingHardlinks')"
-
-  if [[ "${cur_hl}" == "true" ]]; then
-    log_info "${app_name}: hardlinks ya habilitados (copyUsingHardlinks=true)."
-  else
-    local updated_mm
-    updated_mm="$(printf '%s' "${mm_json}" | jq '.copyUsingHardlinks = true')"
-    curl -fsS -X PUT "${auth_hdr[@]}" -d "${updated_mm}" "${base_url}/config/mediamanagement/${mm_id}" >/dev/null
-    log_ok "${app_name}: hardlinks forzados (copyUsingHardlinks=true)."
   fi
 }
 
+# ==============================================================================
+# 4. Bazarr — Sonarr + Radarr + perfil EN+ES + proveedores gratis
+# ==============================================================================
 wire_bazarr() {
+  if [[ -z "${BAZARR_KEY:-}" ]]; then
+    mark_warn "Sin API key de Bazarr; omitiendo cableado de Bazarr."
+    return 1
+  fi
+
   local bazarr_url="http://${API_HOST}:6767/api"
   local -a auth_hdr=(-H "X-API-KEY: ${BAZARR_KEY}")
 
   log_info "Cableando Bazarr (Sonarr/Radarr, perfil English + Spanish y proveedores gratis)..."
 
   local current_profiles
-  current_profiles="$(curl -fsS "${auth_hdr[@]}" "${bazarr_url}/system/languages/profiles" 2>/dev/null || printf '[]')"
+  current_profiles="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${bazarr_url}/system/languages/profiles" 2>/dev/null || printf '[]')"
 
   local profiles_json
   if printf '%s' "${current_profiles}" | jq -e '.[] | select(.name == "English + Spanish")' >/dev/null 2>&1; then
@@ -592,18 +817,6 @@ wire_bazarr() {
   fi
 
   local -a form_args=(
-    --data-urlencode "settings-general-use_sonarr=true"
-    --data-urlencode "settings-sonarr-ip=sonarr"
-    --data-urlencode "settings-sonarr-port=8989"
-    --data-urlencode "settings-sonarr-base_url="
-    --data-urlencode "settings-sonarr-ssl=false"
-    --data-urlencode "settings-sonarr-apikey=${SONARR_KEY}"
-    --data-urlencode "settings-general-use_radarr=true"
-    --data-urlencode "settings-radarr-ip=radarr"
-    --data-urlencode "settings-radarr-port=7878"
-    --data-urlencode "settings-radarr-base_url="
-    --data-urlencode "settings-radarr-ssl=false"
-    --data-urlencode "settings-radarr-apikey=${RADARR_KEY}"
     --data-urlencode "settings-general-enabled_providers=gestdown"
     --data-urlencode "settings-general-enabled_providers=podnapisi"
     --data-urlencode "settings-general-enabled_providers=yifysubtitles"
@@ -616,19 +829,49 @@ wire_bazarr() {
     --data-urlencode "settings-general-movie_default_profile=1"
   )
 
+  if [[ -n "${SONARR_KEY:-}" ]]; then
+    form_args+=(
+      --data-urlencode "settings-general-use_sonarr=true"
+      --data-urlencode "settings-sonarr-ip=sonarr"
+      --data-urlencode "settings-sonarr-port=8989"
+      --data-urlencode "settings-sonarr-base_url="
+      --data-urlencode "settings-sonarr-ssl=false"
+      --data-urlencode "settings-sonarr-apikey=${SONARR_KEY}"
+    )
+  fi
+
+  if [[ -n "${RADARR_KEY:-}" ]]; then
+    form_args+=(
+      --data-urlencode "settings-general-use_radarr=true"
+      --data-urlencode "settings-radarr-ip=radarr"
+      --data-urlencode "settings-radarr-port=7878"
+      --data-urlencode "settings-radarr-base_url="
+      --data-urlencode "settings-radarr-ssl=false"
+      --data-urlencode "settings-radarr-apikey=${RADARR_KEY}"
+    )
+  fi
+
   if [[ -n "${profiles_json}" ]]; then
     form_args+=(--data-urlencode "languages-profiles=${profiles_json}")
   fi
 
-  if curl -fsS -X POST "${auth_hdr[@]}" "${form_args[@]}" "${bazarr_url}/system/settings" >/dev/null 2>&1; then
+  if api_call -X POST "${auth_hdr[@]}" "${form_args[@]}" "${bazarr_url}/system/settings"; then
     log_ok "Bazarr conectado a Sonarr + Radarr (perfil EN+ES + gestdown/podnapisi/yifysubtitles/tvsubtitles)."
     log_info "Tip opcional: para aún mejor cobertura en español, agregá una cuenta gratis de OpenSubtitles.com en Bazarr -> Settings -> Providers."
   else
-    log_warn "Bazarr rechazó la actualización automática en /api/system/settings; verificá desde http://${API_HOST}:6767."
+    mark_warn "Bazarr rechazó /api/system/settings (HTTP ${API_LAST_CODE}: ${API_LAST_BODY}); verificá desde http://${API_HOST}:6767."
   fi
 }
 
+# ==============================================================================
+# 5. Recyclarr v8 — Perfiles 1080p TRaSH Guides (Sonarr + Radarr)
+# ==============================================================================
 sync_recyclarr() {
+  if [[ -z "${SONARR_KEY:-}" || -z "${RADARR_KEY:-}" ]]; then
+    mark_warn "Faltan API keys de Sonarr o Radarr; omitiendo Recyclarr v8 sync."
+    return 1
+  fi
+
   log_info "Generando secrets.yml de Recyclarr v8 y aplicando perfiles 1080p TRaSH..."
   local recyclarr_dir="${CONFIG_ROOT}/recyclarr"
   local secrets_file="${recyclarr_dir}/secrets.yml"
@@ -667,7 +910,7 @@ EOF
   if (cd "${STACK_DIR}" && docker compose --profile tools run --rm recyclarr sync); then
     log_ok "Recyclarr v8 sincronizado (Sonarr WEB-1080p + Radarr HD Bluray + WEB, sin Remuxes)."
   else
-    log_warn "Recyclarr sync devolvió advertencia/error; revisá ${recyclarr_dir}/recyclarr.yml y re-ejecutá 'docker compose --profile tools run --rm recyclarr sync'."
+    mark_warn "Recyclarr sync devolvió advertencia/error; revisá ${recyclarr_dir}/recyclarr.yml y re-ejecutá 'docker compose --profile tools run --rm recyclarr sync'."
   fi
 }
 
@@ -678,47 +921,81 @@ main() {
 
   log_info "Iniciando cableado automático del stack en ${STACK_DIR}..."
 
-  # 1. Esperar readiness HTTP y archivos de config
-  wait_for_http "qBittorrent" "http://${API_HOST}:8080/"
-  wait_for_http "Prowlarr" "http://${API_HOST}:9696/ping"
-  wait_for_http "Sonarr" "http://${API_HOST}:8989/ping"
-  wait_for_http "Radarr" "http://${API_HOST}:7878/ping"
-  wait_for_http "Lidarr" "http://${API_HOST}:8686/ping"
-  wait_for_http "Bazarr" "http://${API_HOST}:6767/"
-  wait_for_byparr
+  # 0. Inicializar Portainer primero (antes de cualquier espera que pueda superar los 5 min)
+  configure_portainer || true
 
-  wait_for_file "Prowlarr config.xml" "${CONFIG_ROOT}/prowlarr/config.xml"
-  wait_for_file "Sonarr config.xml" "${CONFIG_ROOT}/sonarr/config.xml"
-  wait_for_file "Radarr config.xml" "${CONFIG_ROOT}/radarr/config.xml"
-  wait_for_file "Lidarr config.xml" "${CONFIG_ROOT}/lidarr/config.xml"
-  if [[ ! -s "${CONFIG_ROOT}/bazarr/config/config.yaml" && ! -s "${CONFIG_ROOT}/bazarr/config/config.ini" ]]; then
-    wait_for_file "Bazarr config.yaml" "${CONFIG_ROOT}/bazarr/config/config.yaml"
+  # 1. Esperar readiness HTTP (de forma independiente, sin abortar todo si una app tarda)
+  wait_for_http "Prowlarr" "http://${API_HOST}:9696/ping" || true
+  wait_for_http "Sonarr"   "http://${API_HOST}:8989/ping" || true
+  wait_for_http "Radarr"   "http://${API_HOST}:7878/ping" || true
+  wait_for_http "Lidarr"   "http://${API_HOST}:8686/ping" || true
+  wait_for_http "Bazarr"   "http://${API_HOST}:6767/"     || true
+  wait_for_byparr || true
+
+  # 2. Configurar qBittorrent (credenciales PBKDF2 + tuning + categorías)
+  configure_qbittorrent || true
+
+  # 3. Esperar configs y extraer API keys (sin abortar todo el stack si falla una sola app)
+  PROWLARR_KEY="" SONARR_KEY="" RADARR_KEY="" LIDARR_KEY="" BAZARR_KEY=""
+
+  local f
+  if f="$(wait_for_any_file "Prowlarr config.xml" 60 "${CONFIG_ROOT}/prowlarr/config.xml")"; then
+    PROWLARR_KEY="$(extract_xml_apikey "${f}")"
+  else
+    WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
+  fi
+  if f="$(wait_for_any_file "Sonarr config.xml" 60 "${CONFIG_ROOT}/sonarr/config.xml")"; then
+    SONARR_KEY="$(extract_xml_apikey "${f}")"
+  else
+    WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
+  fi
+  if f="$(wait_for_any_file "Radarr config.xml" 60 "${CONFIG_ROOT}/radarr/config.xml")"; then
+    RADARR_KEY="$(extract_xml_apikey "${f}")"
+  else
+    WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
+  fi
+  if f="$(wait_for_any_file "Lidarr config.xml" 60 "${CONFIG_ROOT}/lidarr/config.xml")"; then
+    LIDARR_KEY="$(extract_xml_apikey "${f}")"
+  else
+    WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
+  fi
+  if f="$(wait_for_any_file "Bazarr config.yaml/ini" 60 \
+      "${CONFIG_ROOT}/bazarr/config/config.yaml" \
+      "${CONFIG_ROOT}/bazarr/config.yaml" \
+      "${CONFIG_ROOT}/bazarr/config/config.ini" \
+      "${CONFIG_ROOT}/bazarr/config.ini")"; then
+    BAZARR_KEY="$(extract_bazarr_apikey "${f}")"
+  else
+    WIRE_ERRORS=$(( WIRE_ERRORS + 1 ))
   fi
 
-  # 2. Extraer API keys automáticamente
-  PROWLARR_KEY="$(extract_xml_apikey "${CONFIG_ROOT}/prowlarr/config.xml")"
-  SONARR_KEY="$(extract_xml_apikey "${CONFIG_ROOT}/sonarr/config.xml")"
-  RADARR_KEY="$(extract_xml_apikey "${CONFIG_ROOT}/radarr/config.xml")"
-  LIDARR_KEY="$(extract_xml_apikey "${CONFIG_ROOT}/lidarr/config.xml")"
-  BAZARR_KEY="$(extract_bazarr_apikey)"
+  local -a loaded_keys=()
+  [[ -n "${PROWLARR_KEY}" ]] && loaded_keys+=(Prowlarr)
+  [[ -n "${SONARR_KEY}" ]]   && loaded_keys+=(Sonarr)
+  [[ -n "${RADARR_KEY}" ]]   && loaded_keys+=(Radarr)
+  [[ -n "${LIDARR_KEY}" ]]   && loaded_keys+=(Lidarr)
+  [[ -n "${BAZARR_KEY}" ]]   && loaded_keys+=(Bazarr)
 
-  [[ -n "${PROWLARR_KEY}" ]] || die "No se pudo extraer ApiKey de Prowlarr."
-  [[ -n "${SONARR_KEY}" ]]   || die "No se pudo extraer ApiKey de Sonarr."
-  [[ -n "${RADARR_KEY}" ]]   || die "No se pudo extraer ApiKey de Radarr."
-  [[ -n "${LIDARR_KEY}" ]]   || die "No se pudo extraer ApiKey de Lidarr."
-  [[ -n "${BAZARR_KEY}" ]]   || die "No se pudo extraer ApiKey de Bazarr."
-  log_ok "API keys extraídas automáticamente de Prowlarr, Sonarr, Radarr, Lidarr y Bazarr."
+  if [[ "${#loaded_keys[@]}" -gt 0 ]]; then
+    log_ok "API keys leídas: $(IFS=' '; printf '%s' "${loaded_keys[*]}")"
+  else
+    die "No se pudo leer ninguna API key en ${CONFIG_ROOT}; verificá que los contenedores *arr hayan arrancado."
+  fi
 
-  # 3. Cableado paso a paso
-  configure_qbittorrent
-  wire_prowlarr
-  wire_arr_app "Sonarr" "8989" "v3" "${SONARR_KEY}" "tv" "/data/library/tv"
-  wire_arr_app "Radarr" "7878" "v3" "${RADARR_KEY}" "movies" "/data/library/movies"
-  wire_arr_app "Lidarr" "8686" "v1" "${LIDARR_KEY}" "music" "/data/library/music"
-  wire_bazarr
-  sync_recyclarr
+  # 4. Cableado paso a paso (aislado por servicio)
+  wire_prowlarr || true
+  wire_arr_app "Sonarr" "8989" "v3" "${SONARR_KEY}" "tv"     "/data/library/tv"     || true
+  wire_arr_app "Radarr" "7878" "v3" "${RADARR_KEY}" "movies" "/data/library/movies" || true
+  wire_arr_app "Lidarr" "8686" "v1" "${LIDARR_KEY}" "music"  "/data/library/music"  || true
+  wire_bazarr || true
+  sync_recyclarr || true
 
-  log_ok "Cableado completo del stack *arr finalizado sin errores fatales."
+  if [[ "${WIRE_ERRORS}" -eq 0 ]]; then
+    log_ok "Cableado completo del stack *arr + Portainer finalizado sin errores."
+  else
+    log_warn "Cableado finalizado con ${WIRE_ERRORS} aviso(s); revisá los mensajes arriba."
+    exit 1
+  fi
 }
 
 main "$@"

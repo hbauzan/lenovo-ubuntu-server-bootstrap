@@ -300,6 +300,16 @@ check_docker_and_apis() {
   else
     emit_check "FAIL" "API Bazarr" "Sin respuesta en http://${api_host}:6767/"
   fi
+
+  local port_code
+  port_code="$(curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${api_host}:9443/api/users/admin/check" 2>/dev/null || printf '000')"
+  if [[ "${port_code}" == "204" ]]; then
+    emit_check "PASS" "API Portainer" "Admin inicializado y respondiendo en :9443"
+  elif [[ "${port_code}" == "000" ]]; then
+    emit_check "FAIL" "API Portainer" "Sin respuesta en https://${api_host}:9443"
+  else
+    emit_check "WARN" "API Portainer" "Admin sin inicializar o timeout (HTTP ${port_code}; correr wire-arr-stack.sh)"
+  fi
 }
 
 check_backups() {
