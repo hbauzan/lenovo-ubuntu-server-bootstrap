@@ -237,12 +237,12 @@ install_base_packages() {
   fi
 
   if is_dry_run; then
-    log_dry "Instalaría paquetes base faltantes (--no-install-recommends): ${missing[*]}"
+    log_dry "Instalaría paquetes base faltantes (--no-install-recommends): $(join_spaces "${missing[@]}")"
     return 0
   fi
 
   ensure_apt_healthy
-  log_info "Instalando paquetes base faltantes (--no-install-recommends): ${missing[*]}"
+  log_info "Instalando paquetes base faltantes (--no-install-recommends): $(join_spaces "${missing[@]}")"
   apt-get update -qq
   apt-get install -y --no-install-recommends \
     -o Dpkg::Options::="--force-confdef" \
@@ -447,15 +447,36 @@ should_run_module() {
   return 0
 }
 
+pull_compose_service_with_retry() {
+  local svc="$1"
+  local max_attempts="${2:-5}"
+  local attempt=1
+  local delay=3
+
+  while [[ "${attempt}" -le "${max_attempts}" ]]; do
+    if docker compose pull "${svc}"; then
+      return 0
+    fi
+    if [[ "${attempt}" -lt "${max_attempts}" ]]; then
+      log_warn "Pull de '${svc}' falló (intento ${attempt}/${max_attempts}, posible rate-limit de lscr.io/ghcr.io); reintentando en ${delay}s..."
+      sleep "${delay}"
+      delay=$(( delay * 2 ))
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+
+  return 1
+}
+
 bring_up_media_stack() {
   if [[ "${SKIP_STACK}" == "1" || -n "${ONLY_MODULE}" ]]; then
     log_info "Omitiendo arranque del stack Docker (--skip-stack o --only activo)."
     return 0
   fi
 
-  log_step "8" "9" "Despliegue Docker Compose" "Levantando contenedores de ${STACK_DIR} y verificando imágenes"
+  log_step "8" "9" "Despliegue Docker Compose" "Descargando imágenes (secuencial con reintentos) y levantando ${STACK_DIR}"
   if is_dry_run; then
-    log_dry "Ejecutaría: cd ${STACK_DIR} && docker compose up -d --remove-orphans"
+    log_dry "Ejecutaría en ${STACK_DIR}: pull secuencial con backoff por servicio + docker compose up -d --remove-orphans"
     return 0
   fi
 
@@ -466,6 +487,29 @@ bring_up_media_stack() {
   (
     cd "${STACK_DIR}"
     docker compose config --quiet
+
+    local -a services=()
+    local svc svc_image
+    while IFS= read -r svc; do
+      [[ -n "${svc}" ]] && services+=("${svc}")
+    done < <(docker compose config --services)
+
+    local total="${#services[@]}"
+    local idx=1
+    log_info "Pre-descargando ${total} imágenes de a una (evita rate-limit de ráfaga en lscr.io/ghcr.io y protege I/O HDD)..."
+    for svc in "${services[@]}"; do
+      log_info "[${idx}/${total}] Verificando/descargando imagen: ${svc}"
+      if ! pull_compose_service_with_retry "${svc}" 5; then
+        svc_image="$(docker compose config --format json 2>/dev/null | jq -r --arg s "${svc}" '.services[$s].image // empty' 2>/dev/null || true)"
+        if [[ -n "${svc_image}" ]] && docker image inspect "${svc_image}" >/dev/null 2>&1; then
+          log_warn "No se pudo consultar el registry para '${svc}' tras 5 intentos, pero la imagen local '${svc_image}' existe; continuando con caché local."
+        else
+          die "No se pudo descargar la imagen del servicio '${svc}' tras 5 intentos."
+        fi
+      fi
+      idx=$(( idx + 1 ))
+    done
+
     docker compose up -d --remove-orphans
   )
   log_ok "Contenedores del media stack arriba en ${STACK_DIR}."

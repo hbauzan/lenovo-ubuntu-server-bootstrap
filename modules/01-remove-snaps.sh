@@ -45,11 +45,11 @@ remove_installed_snaps() {
     fi
 
     if is_dry_run; then
-      log_dry "Eliminaría snaps instalados: ${snaps[*]}"
+      log_dry "Eliminaría snaps instalados: $(join_spaces "${snaps[@]}")"
       return 0
     fi
 
-    log_info "Eliminando snaps instalados (pasada ${pass}): ${snaps[*]}"
+    log_info "Eliminando snaps instalados (pasada ${pass}): $(join_spaces "${snaps[@]}")"
     for snap_name in "${snaps[@]}"; do
       snap remove --purge "${snap_name}" >/dev/null 2>&1 || true
     done
@@ -99,11 +99,11 @@ purge_snap_packages() {
 
   if [[ "${#to_purge[@]}" -gt 0 ]]; then
     if is_dry_run; then
-      log_dry "Purgaría paquetes: ${to_purge[*]}"
+      log_dry "Purgaría paquetes: $(join_spaces "${to_purge[@]}")"
       return 0
     fi
     ensure_apt_healthy
-    log_info "Purgando paquetes Snap: ${to_purge[*]}"
+    log_info "Purgando paquetes Snap: $(join_spaces "${to_purge[@]}")"
     apt-get purge -y "${to_purge[@]}"
     apt-get autoremove -y --purge
   else

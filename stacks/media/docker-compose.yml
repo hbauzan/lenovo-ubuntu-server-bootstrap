@@ -153,15 +153,17 @@ services:
       - PORT=8191
       - LOG_LEVEL=info
     healthcheck:
+      # /docs verifica el servidor HTTP de FastAPI sin lanzar un browser headless cada 30s
+      # (GET /health en Byparr levanta Camoufox contra google.com en cada llamada)
       test:
         [
           "CMD-SHELL",
-          "curl -fsS http://127.0.0.1:8191/health >/dev/null 2>&1 || python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/health')\" >/dev/null 2>&1 || exit 1"
+          "curl -fsS http://127.0.0.1:8191/docs >/dev/null 2>&1 || python3 -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8191/docs')\" >/dev/null 2>&1 || exit 1"
         ]
       interval: 30s
-      timeout: 15s
+      timeout: 10s
       retries: 5
-      start_period: 60s
+      start_period: 30s
     labels:
       org.murray.role: "cf-solver"
       org.murray.lore: "Cruza el puente del Troll sin caer en el arenque rojo"

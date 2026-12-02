@@ -647,10 +647,27 @@ EOF
   install -m 0640 "${tmp_sec}" "${secrets_file}"
   chown "${PUID}:${PGID}" "${recyclarr_dir}" "${secrets_file}" 2>/dev/null || true
 
-  if (cd "${STACK_DIR}" && docker compose run --rm recyclarr sync); then
+  local attempt=1 delay=3 pulled=0
+  while [[ "${attempt}" -le 4 ]]; do
+    if (cd "${STACK_DIR}" && docker compose --profile tools pull recyclarr); then
+      pulled=1
+      break
+    fi
+    if [[ "${attempt}" -lt 4 ]]; then
+      log_warn "Pull de recyclarr falló (intento ${attempt}/4); reintentando en ${delay}s..."
+      sleep "${delay}"
+      delay=$(( delay * 2 ))
+    fi
+    attempt=$(( attempt + 1 ))
+  done
+  if [[ "${pulled}" -eq 0 ]]; then
+    log_warn "No se pudo actualizar la imagen de recyclarr desde ghcr.io; intentando correr con caché local si existe..."
+  fi
+
+  if (cd "${STACK_DIR}" && docker compose --profile tools run --rm recyclarr sync); then
     log_ok "Recyclarr v8 sincronizado (Sonarr WEB-1080p + Radarr HD Bluray + WEB, sin Remuxes)."
   else
-    log_warn "Recyclarr sync devolvió advertencia/error; revisá ${recyclarr_dir}/recyclarr.yml y re-ejecutá 'docker compose run --rm recyclarr sync'."
+    log_warn "Recyclarr sync devolvió advertencia/error; revisá ${recyclarr_dir}/recyclarr.yml y re-ejecutá 'docker compose --profile tools run --rm recyclarr sync'."
   fi
 }
 

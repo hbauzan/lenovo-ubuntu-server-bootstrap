@@ -48,6 +48,7 @@ _murray_write_log_file() {
 }
 
 _murray_emit() {
+  local IFS=' '
   local level="$1"
   local color="$2"
   shift 2
@@ -59,6 +60,11 @@ _murray_emit() {
     "${color}${C_BOLD}" "${level}" "${C_RESET}" \
     "$*" >&2
   _murray_write_log_file "${plain}"
+}
+
+join_spaces() {
+  local IFS=' '
+  printf '%s' "$*"
 }
 
 log_info() {

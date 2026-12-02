@@ -78,7 +78,7 @@ EOF
   shopt -u nullglob
   if [[ "${#netplan_files[@]}" -gt 0 ]]; then
     if is_dry_run; then
-      log_dry "Aplicaría chmod 600 a: ${netplan_files[*]}"
+      log_dry "Aplicaría chmod 600 a: $(join_spaces "${netplan_files[@]}")"
     else
       chmod 0600 "${netplan_files[@]}"
       log_ok "Permisos 0600 aplicados en /etc/netplan/*.yaml."
@@ -276,9 +276,9 @@ install_cockpit_modular() {
     else
       apt-get install -y --no-install-recommends "${cockpit_pkgs[@]}"
     fi
-    log_ok "Cockpit modular instalado: ${cockpit_pkgs[*]}"
+    log_ok "Cockpit modular instalado: $(join_spaces "${cockpit_pkgs[@]}")"
   else
-    log_ok "Cockpit modular ya estaba instalado (${cockpit_pkgs[*]})."
+    log_ok "Cockpit modular ya estaba instalado ($(join_spaces "${cockpit_pkgs[@]}"))."
   fi
 
   # Guardia explícita: confirmar que no se colaron NetworkManager ni cockpit-pcp

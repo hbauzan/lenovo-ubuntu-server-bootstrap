@@ -60,11 +60,11 @@ remove_conflicting_packages() {
 
   if [[ "${#to_remove[@]}" -gt 0 ]]; then
     if is_dry_run; then
-      log_dry "Removería paquetes Docker en conflicto: ${to_remove[*]}"
+      log_dry "Removería paquetes Docker en conflicto: $(join_spaces "${to_remove[@]}")"
       return 0
     fi
     ensure_apt_healthy
-    log_info "Removiendo paquetes Docker no oficiales en conflicto: ${to_remove[*]}"
+    log_info "Removiendo paquetes Docker no oficiales en conflicto: $(join_spaces "${to_remove[@]}")"
     apt-get remove -y "${to_remove[@]}"
   fi
 }
@@ -137,7 +137,7 @@ install_docker_engine() {
 
   if [[ "${need_install}" -eq 1 ]]; then
     if is_dry_run; then
-      log_dry "Instalaría Docker CE y plugins oficiales (${DOCKER_PACKAGES[*]})."
+      log_dry "Instalaría Docker CE y plugins oficiales ($(join_spaces "${DOCKER_PACKAGES[@]}"))."
       return 0
     fi
     ensure_apt_healthy

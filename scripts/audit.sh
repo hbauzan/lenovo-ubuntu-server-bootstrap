@@ -87,7 +87,7 @@ check_storage_and_memory() {
       temp="$(printf '%s\n' "${smart_attrs}" | awk '/Temperature_Celsius|Airflow_Temperature/ {print $10 "C"; exit}')"
       realloc="$(printf '%s\n' "${smart_attrs}" | awk '/Reallocated_Sector_Ct/ {print $10; exit}')"
       pending="$(printf '%s\n' "${smart_attrs}" | awk '/Current_Pending_Sector/ {print $10; exit}')"
-      if [[ "${smart_health}" == "PASSED" && "${realloc:-0}" -eq 0 && "${pending:-0}" -eq 0 ]]; then
+      if [[ "${smart_health}" == "PASSED" && "${realloc:-0}" =~ ^[0-9]+$ && "${pending:-0}" =~ ^[0-9]+$ && "${realloc:-0}" -eq 0 && "${pending:-0}" -eq 0 ]]; then
         emit_check "PASS" "SMART /dev/sda" "PASSED | temp=${temp:-n/a} | reallocated=${realloc:-0} | pending=${pending:-0}"
       elif [[ "${smart_health}" == "PASSED" ]]; then
         emit_check "WARN" "SMART /dev/sda" "PASSED con sectores sospechosos (realloc=${realloc:-?}, pending=${pending:-?}, temp=${temp:-n/a})"
@@ -259,7 +259,7 @@ check_docker_and_apis() {
     p_proxies="$(curl -fsS --max-time 4 -H "X-Api-Key: ${prowlarr_key}" "http://${api_host}:9696/api/v1/indexerproxy" 2>/dev/null | jq 'length' || printf 'err')"
     p_apps="$(curl -fsS --max-time 4 -H "X-Api-Key: ${prowlarr_key}" "http://${api_host}:9696/api/v1/applications" 2>/dev/null | jq 'length' || printf 'err')"
     p_idx="$(curl -fsS --max-time 4 -H "X-Api-Key: ${prowlarr_key}" "http://${api_host}:9696/api/v1/indexer" 2>/dev/null | jq 'length' || printf 'err')"
-    if [[ "${p_proxies}" != "err" && "${p_apps}" -ge 3 ]]; then
+    if [[ "${p_proxies}" =~ ^[0-9]+$ && "${p_apps}" =~ ^[0-9]+$ && "${p_apps}" -ge 3 ]]; then
       emit_check "PASS" "API Prowlarr" "proxies=${p_proxies} (Byparr) | apps=${p_apps} | indexers=${p_idx}"
     else
       emit_check "WARN" "API Prowlarr" "proxies=${p_proxies} | apps=${p_apps} | indexers=${p_idx} (correr wire-arr-stack.sh)"
@@ -278,7 +278,7 @@ check_docker_and_apis() {
     dc="$(curl -fsS --max-time 4 -H "X-Api-Key: ${key}" "http://${api_host}:${port}/api/${ver}/downloadclient" 2>/dev/null | jq 'length' || printf 'err')"
     rf="$(curl -fsS --max-time 4 -H "X-Api-Key: ${key}" "http://${api_host}:${port}/api/${ver}/rootfolder" 2>/dev/null | jq 'length' || printf 'err')"
     hl="$(curl -fsS --max-time 4 -H "X-Api-Key: ${key}" "http://${api_host}:${port}/api/${ver}/config/mediamanagement" 2>/dev/null | jq -r '.copyUsingHardlinks' || printf 'err')"
-    if [[ "${dc}" != "err" && "${dc}" -ge 1 && "${rf}" -ge 1 && "${hl}" == "true" ]]; then
+    if [[ "${dc}" =~ ^[0-9]+$ && "${rf}" =~ ^[0-9]+$ && "${dc}" -ge 1 && "${rf}" -ge 1 && "${hl}" == "true" ]]; then
       emit_check "PASS" "API ${name}" "clients=${dc} | rootFolders=${rf} | hardlinks=${hl}"
     else
       emit_check "WARN" "API ${name}" "clients=${dc} | rootFolders=${rf} | hardlinks=${hl}"
