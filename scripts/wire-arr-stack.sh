@@ -530,7 +530,14 @@ qbit_login_as() {
     "http://${API_HOST}:8080/api/v2/auth/login" 2>/dev/null || true)"
   QBIT_LAST_CODE="${QBIT_LAST_CODE:-000}"
   QBIT_LAST_BODY="$(tr -d '\r\n' < "${resp_file}" 2>/dev/null || true)"
-  [[ "${QBIT_LAST_CODE}" == "200" && "${QBIT_LAST_BODY}" == "Ok." ]]
+  # qBittorrent >= 5.2 devuelve HTTP 204 No Content (+ cookie SID); <= 5.1 devuelve HTTP 200 "Ok."
+  if [[ "${QBIT_LAST_CODE}" == "204" ]] && grep -q 'SID' "${cookie_jar}" 2>/dev/null; then
+    return 0
+  fi
+  if [[ "${QBIT_LAST_CODE}" == "200" && "${QBIT_LAST_BODY}" == "Ok." ]]; then
+    return 0
+  fi
+  return 1
 }
 
 qbit_extract_temp_pass() {
@@ -547,9 +554,11 @@ qbit_reset_password_for_temp_boot() {
   local tmp_conf
   tmp_conf="$(mktemp "${TMP_DIR}/qbit.XXXXXX")"
   awk '
+    /^\[.*\]$/ { in_webui = ($0 == "[WebUI]"); print; next }
     /^WebUI\\Password_PBKDF2=/ { next }
     /^WebUI\\Password_ha1=/    { next }
     /^WebUI\\Username=/        { next }
+    in_webui && /^(Password_PBKDF2|Password_ha1|Username)=/ { next }
     { print }
   ' "${qbit_conf}" > "${tmp_conf}"
   mv "${tmp_conf}" "${qbit_conf}"
