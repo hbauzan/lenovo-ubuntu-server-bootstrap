@@ -91,8 +91,10 @@ load_stack_env() {
 # Helper HTTP con captura de status code y body para diagnóstico real si falla una API
 api_call() {
   local resp_file="${TMP_DIR}/api_resp.txt"
+  local timeout="${API_TIMEOUT:-25}"
   : > "${resp_file}"
-  API_LAST_CODE="$(curl -sS --max-time 25 -o "${resp_file}" -w '%{http_code}' "$@" 2>/dev/null || printf '000')"
+  API_LAST_CODE="$(curl -sS --max-time "${timeout}" -o "${resp_file}" -w '%{http_code}' "$@" 2>/dev/null || true)"
+  API_LAST_CODE="${API_LAST_CODE:-000}"
   API_LAST_BODY="$(head -c 300 "${resp_file}" 2>/dev/null | tr '\n\r' '  ' || true)"
   [[ "${API_LAST_CODE}" =~ ^2[0-9][0-9]$ ]]
 }
@@ -205,10 +207,40 @@ extract_bazarr_apikey() {
 }
 
 # ==============================================================================
-# 0. Portainer CE — Auto-inicialización admin + entorno Docker local
+# 0. Portainer CE — Auto-inicialización admin (con X-Setup-Token) + entorno local
 # ==============================================================================
 portainer_check_code() {
-  curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || printf '000'
+  local c
+  c="$(curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || true)"
+  printf '%s' "${c:-000}"
+}
+
+portainer_extract_setup_token() {
+  docker logs portainer 2>&1 | sed -nE \
+    -e 's/.*setup_token=([A-Za-z0-9._+\/=-]+).*/\1/p' \
+    -e 's/.*"setup_token"[[:space:]]*:[[:space:]]*"([A-Za-z0-9._+\/=-]+)".*/\1/p' \
+    -e 's/.*[Xx]-[Ss]etup-[Tt]oken[[:space:]:=]+([A-Za-z0-9._+\/=-]{8,}).*/\1/p' \
+    -e 's/.*[Ss]etup[[:space:]]+[Tt]oken[[:space:]:=]+([A-Za-z0-9._+\/=-]{8,}).*/\1/p' \
+    | tail -n 1 | tr -d '\r'
+}
+
+portainer_init_admin() {
+  local payload="$1"
+  local token=""
+  local tries=0
+  while [[ "${tries}" -lt 6 ]]; do
+    token="$(portainer_extract_setup_token || true)"
+    [[ -n "${token}" ]] && break
+    sleep 1
+    tries=$(( tries + 1 ))
+  done
+
+  local -a extra_hdr=()
+  if [[ -n "${token}" ]]; then
+    extra_hdr=(-H "X-Setup-Token: ${token}")
+  fi
+
+  api_call -k -X POST -H "Content-Type: application/json" ${extra_hdr[@]+"${extra_hdr[@]}"} -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"
 }
 
 portainer_ensure_local_endpoint() {
@@ -265,19 +297,19 @@ configure_portainer() {
   local payload
   payload="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{Username: $u, Password: $p}')"
 
-  # Intentar inicializar directamente si responde 404
+  # Intentar inicializar directamente si responde 404 (con X-Setup-Token de docker logs)
   if [[ "${code}" == "404" ]]; then
-    if api_call -k -X POST -H "Content-Type: application/json" -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"; then
+    if portainer_init_admin "${payload}"; then
       log_ok "Portainer inicializado automáticamente (usuario: ${MEDIA_USER}, contraseña de .env)."
       portainer_ensure_local_endpoint || true
       return 0
     fi
-    log_warn "Portainer devolvió HTTP ${API_LAST_CODE} al inicializar (${API_LAST_BODY}); reiniciando contenedor para renovar ventana de 5 min..."
+    log_warn "Portainer devolvió HTTP ${API_LAST_CODE} al inicializar (${API_LAST_BODY}); reiniciando contenedor para renovar ventana/token..."
   else
     log_warn "Portainer en estado HTTP ${code} (posible timeout de 5 min); reiniciando contenedor para inicializar admin..."
   fi
 
-  # Reiniciar Portainer para resetear el timeout de seguridad y reintentar
+  # Reiniciar Portainer para resetear el timeout de seguridad y generar un nuevo setup_token
   (cd "${STACK_DIR}" && docker compose restart portainer >/dev/null 2>&1) || true
   elapsed=0
   code="000"
@@ -296,7 +328,7 @@ configure_portainer() {
     return 0
   fi
 
-  if [[ "${code}" == "404" ]] && api_call -k -X POST -H "Content-Type: application/json" -d "${payload}" "https://${API_HOST}:9443/api/users/admin/init"; then
+  if [[ "${code}" == "404" ]] && portainer_init_admin "${payload}"; then
     log_ok "Portainer reiniciado e inicializado automáticamente (usuario: ${MEDIA_USER}, contraseña de .env)."
     portainer_ensure_local_endpoint || true
     return 0
@@ -477,97 +509,59 @@ configure_arr_auth() {
 }
 
 # ==============================================================================
-# 1. qBittorrent v5 — PBKDF2-HMAC-SHA512 + tuning libtorrent v2 HDD + categorías
+# 1. qBittorrent v5 — API oficial /api/v2/app/setPreferences (via temp password)
 # ==============================================================================
-generate_qbit_pbkdf2() {
-  if command -v python3 >/dev/null 2>&1; then
-    QBIT_PASS="${MEDIA_PASS}" python3 -c '
-import base64, hashlib, os
-pw = os.environ["QBIT_PASS"].encode("utf-8")
-salt = os.urandom(16)
-dk = hashlib.pbkdf2_hmac("sha512", pw, salt, 100000)
-print(f"@ByteArray({base64.b64encode(salt).decode()}:{base64.b64encode(dk).decode()})")
-'
-  elif command -v openssl >/dev/null 2>&1 && command -v xxd >/dev/null 2>&1; then
-    local salt_hex salt_b64 dk_b64
-    salt_hex="$(openssl rand -hex 16)"
-    salt_b64="$(printf '%s' "${salt_hex}" | xxd -r -p | base64 | tr -d '\n')"
-    dk_b64="$(openssl kdf -keylen 64 -kdfopt digest:SHA512 -kdfopt "pass:${MEDIA_PASS}" -kdfopt "hexsalt:${salt_hex}" -kdfopt iter:100000 -binary PBKDF2 | base64 | tr -d '\n')"
-    printf '@ByteArray(%s:%s)\n' "${salt_b64}" "${dk_b64}"
-  else
-    return 1
-  fi
-}
+QBIT_LAST_CODE=""
+QBIT_LAST_BODY=""
 
-# Actualiza/inserta una clave en una sección INI sin destruir el resto del archivo
-# Usa ENVIRON en awk (nunca -v) para preservar backslashes literales como Session\DiskIOType
-ini_set() {
-  local file="$1"
-  local section="$2"
-  local key="$3"
-  local value="$4"
-  local tmp_ini
-  tmp_ini="$(mktemp "${TMP_DIR}/ini.XXXXXX")"
-
-  INI_SEC="[${section}]" INI_KEY="${key}" INI_VAL="${value}" awk '
-    BEGIN {
-      sec = ENVIRON["INI_SEC"]
-      k   = ENVIRON["INI_KEY"]
-      v   = ENVIRON["INI_VAL"]
-      in_sec = 0; found_sec = 0; replaced = 0
-    }
-    /^\[.*\]$/ {
-      if (in_sec && !replaced) {
-        print k "=" v
-        replaced = 1
-      }
-      if ($0 == sec) {
-        in_sec = 1
-        found_sec = 1
-      } else {
-        in_sec = 0
-      }
-      print
-      next
-    }
-    in_sec {
-      idx = index($0, "=")
-      if (idx > 0 && substr($0, 1, idx - 1) == k) {
-        if (!replaced) {
-          print k "=" v
-          replaced = 1
-        }
-        next
-      }
-    }
-    { print }
-    END {
-      if (!found_sec) {
-        print ""
-        print sec
-        print k "=" v
-      } else if (in_sec && !replaced) {
-        print k "=" v
-      }
-    }
-  ' "${file}" > "${tmp_ini}"
-  mv "${tmp_ini}" "${file}"
-}
-
-qbit_login() {
-  local cookie_jar="$1"
-  local res
-  res="$(curl -fsS --max-time 6 -c "${cookie_jar}" \
+qbit_login_as() {
+  local user="$1"
+  local pass="$2"
+  local cookie_jar="$3"
+  local resp_file="${TMP_DIR}/qbit_login.txt"
+  : > "${resp_file}"
+  rm -f "${cookie_jar}"
+  QBIT_LAST_CODE="$(curl -sS --max-time 6 -o "${resp_file}" -w '%{http_code}' \
+    -c "${cookie_jar}" \
     -H "Referer: http://${API_HOST}:8080" \
     -H "Origin: http://${API_HOST}:8080" \
-    --data-urlencode "username=${MEDIA_USER}" \
-    --data-urlencode "password=${MEDIA_PASS}" \
+    --data-urlencode "username=${user}" \
+    --data-urlencode "password=${pass}" \
     "http://${API_HOST}:8080/api/v2/auth/login" 2>/dev/null || true)"
-  [[ "${res}" == "Ok." ]]
+  QBIT_LAST_CODE="${QBIT_LAST_CODE:-000}"
+  QBIT_LAST_BODY="$(tr -d '\r\n' < "${resp_file}" 2>/dev/null || true)"
+  [[ "${QBIT_LAST_CODE}" == "200" && "${QBIT_LAST_BODY}" == "Ok." ]]
+}
+
+qbit_extract_temp_pass() {
+  docker logs qbittorrent 2>&1 | sed -nE \
+    's/.*temporary password is provided for this session:[[:space:]]*([^[:space:]\r]+).*/\1/p' \
+    | tail -n 1 | tr -d '\r'
+}
+
+qbit_reset_password_for_temp_boot() {
+  local qbit_conf="$1"
+  log_info "Reseteando credenciales WebUI en ${qbit_conf} para generar contraseña temporal limpia..."
+  (cd "${STACK_DIR}" && docker compose stop qbittorrent >/dev/null)
+
+  local tmp_conf
+  tmp_conf="$(mktemp "${TMP_DIR}/qbit.XXXXXX")"
+  awk '
+    /^WebUI\\Password_PBKDF2=/ { next }
+    /^WebUI\\Password_ha1=/    { next }
+    /^WebUI\\Username=/        { next }
+    { print }
+  ' "${qbit_conf}" > "${tmp_conf}"
+  mv "${tmp_conf}" "${qbit_conf}"
+  chown "${PUID}:${PGID}" "${qbit_conf}" 2>/dev/null || true
+  chmod 0640 "${qbit_conf}" 2>/dev/null || true
+
+  (cd "${STACK_DIR}" && docker compose start qbittorrent >/dev/null)
+  wait_for_http "qBittorrent" "http://${API_HOST}:8080/" 90 || return 1
 }
 
 configure_qbittorrent() {
-  log_info "Configurando qBittorrent v5 (PBKDF2, libtorrent v2 HDD-safe y categorías)..."
+  log_info "Configurando qBittorrent v5 (credenciales '${MEDIA_USER}', tuning libtorrent v2 HDD y categorías)..."
   wait_for_http "qBittorrent" "http://${API_HOST}:8080/" 90 || return 1
 
   local qbit_conf=""
@@ -579,68 +573,118 @@ configure_qbittorrent() {
   fi
 
   local cookie_jar="${TMP_DIR}/qbit.cookies"
-  local need_conf_patch=0
+  local authed_as_target=0
+  local authed_session=0
 
-  if ! qbit_login "${cookie_jar}"; then
-    need_conf_patch=1
-  fi
-  if ! grep -Fq 'Session\DiskIOType=SimplePreadPwrite' "${qbit_conf}" 2>/dev/null; then
-    need_conf_patch=1
-  fi
-  if ! grep -Fq 'Session\DefaultSavePath=/data/torrents' "${qbit_conf}" 2>/dev/null; then
-    need_conf_patch=1
-  fi
-
-  if [[ "${need_conf_patch}" -eq 1 ]]; then
-    local pbkdf2_val
-    if ! pbkdf2_val="$(generate_qbit_pbkdf2)"; then
-      mark_warn "Falta python3 para generar el hash PBKDF2 de qBittorrent; omitiendo parche de qBittorrent.conf."
-      return 1
-    fi
-
-    log_info "Deteniendo qBittorrent temporalmente para aplicar ${qbit_conf} sin sobreescritura..."
-    (cd "${STACK_DIR}" && docker compose stop qbittorrent >/dev/null)
-
-    ini_set "${qbit_conf}" "LegalNotice" "Accepted" "true"
-    ini_set "${qbit_conf}" "Application" "MemoryWorkingSetLimit" "2048"
-
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DefaultSavePath' "/data/torrents"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\TempPathEnabled' "false"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DisableAutoTMMByDefault' "false"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DisableAutoTMMTriggers\CategorySavePathChanged' "false"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DisableAutoTMMTriggers\DefaultSavePathChanged' "false"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DiskIOType' "SimplePreadPwrite"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DiskIOReadMode' "EnableOSCache"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\DiskIOWriteMode' "EnableOSCache"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\AsyncIOThreadsCount' "4"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\FilePoolSize' "40"
-    ini_set "${qbit_conf}" "BitTorrent" 'Session\MaxActiveDownloads' "3"
-
-    ini_set "${qbit_conf}" "Preferences" 'WebUI\Username' "${MEDIA_USER}"
-    ini_set "${qbit_conf}" "Preferences" 'WebUI\Password_PBKDF2' "\"${pbkdf2_val}\""
-    ini_set "${qbit_conf}" "Preferences" 'WebUI\HostHeaderValidation' "false"
-    ini_set "${qbit_conf}" "Preferences" 'WebUI\ServerDomains' "*"
-    ini_set "${qbit_conf}" "Preferences" 'WebUI\AlternativeUIEnabled' "false"
-
-    chown "${PUID}:${PGID}" "${qbit_conf}" 2>/dev/null || true
-    chmod 0640 "${qbit_conf}" 2>/dev/null || true
-
-    log_info "Reiniciando qBittorrent..."
-    (cd "${STACK_DIR}" && docker compose start qbittorrent >/dev/null)
-    wait_for_http "qBittorrent" "http://${API_HOST}:8080/" 90 || return 1
+  # 1. Probar login directo con las credenciales finales de .env
+  if qbit_login_as "${MEDIA_USER}" "${MEDIA_PASS}" "${cookie_jar}"; then
+    authed_as_target=1
+    authed_session=1
+    log_ok "qBittorrent: login verificado como '${MEDIA_USER}'."
   else
-    log_ok "qBittorrent.conf ya tiene credenciales PBKDF2 y tuning libtorrent v2 aplicados."
+    # 2. Probar con la contraseña temporal impresa en docker logs qbittorrent
+    local temp_pass=""
+    temp_pass="$(qbit_extract_temp_pass || true)"
+    if [[ -n "${temp_pass}" ]] && qbit_login_as "admin" "${temp_pass}" "${cookie_jar}"; then
+      authed_session=1
+      log_info "qBittorrent: autenticado con contraseña temporal de primer arranque."
+    else
+      # 3. Reset limpio de Password_PBKDF2/Username en qBittorrent.conf + restart para obtener temp pass nueva
+      local prev_temp="${temp_pass}"
+      qbit_reset_password_for_temp_boot "${qbit_conf}" || return 1
+
+      local waited=0
+      while [[ "${waited}" -lt 30 ]]; do
+        temp_pass="$(qbit_extract_temp_pass || true)"
+        if [[ -n "${temp_pass}" && ( "${temp_pass}" != "${prev_temp}" || -z "${prev_temp}" ) ]]; then
+          if qbit_login_as "admin" "${temp_pass}" "${cookie_jar}"; then
+            authed_session=1
+            log_info "qBittorrent: autenticado con contraseña temporal fresca tras reset."
+            break
+          fi
+        fi
+        sleep 2
+        waited=$(( waited + 2 ))
+      done
+    fi
   fi
 
-  local tries=0
-  while ! qbit_login "${cookie_jar}"; do
-    tries=$(( tries + 1 ))
-    if [[ "${tries}" -ge 12 ]]; then
-      mark_warn "No se pudo autenticar contra qBittorrent WebUI tras aplicar ${qbit_conf}."
+  if [[ "${authed_session}" -ne 1 ]]; then
+    mark_warn "No se pudo autenticar contra qBittorrent WebUI (HTTP ${QBIT_LAST_CODE}: ${QBIT_LAST_BODY:-sin detalle})."
+    return 1
+  fi
+
+  # 4. Aplicar preferencias oficiales vía /api/v2/app/setPreferences
+  #    (qBittorrent hashea web_ui_password en su formato nativo PBKDF2-HMAC-SHA512)
+  local prefs_json
+  if [[ "${authed_as_target}" -eq 1 && "${FORCE_UPDATE_CREDENTIALS:-0}" != "1" ]]; then
+    prefs_json="$(jq -n '{
+      save_path: "/data/torrents",
+      temp_path_enabled: false,
+      auto_tmm_enabled: true,
+      category_changed_tmm_enabled: true,
+      save_path_changed_tmm_enabled: true,
+      disk_io_type: 2,
+      disk_io_read_mode: 1,
+      disk_io_write_mode: 1,
+      async_io_threads: 4,
+      file_pool_size: 40,
+      max_active_downloads: 3,
+      memory_working_set_limit: 2048,
+      web_ui_host_header_validation_enabled: false,
+      web_ui_domain_list: "*",
+      alternative_webui_enabled: false
+    }')"
+  else
+    prefs_json="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{
+      save_path: "/data/torrents",
+      temp_path_enabled: false,
+      auto_tmm_enabled: true,
+      category_changed_tmm_enabled: true,
+      save_path_changed_tmm_enabled: true,
+      disk_io_type: 2,
+      disk_io_read_mode: 1,
+      disk_io_write_mode: 1,
+      async_io_threads: 4,
+      file_pool_size: 40,
+      max_active_downloads: 3,
+      memory_working_set_limit: 2048,
+      web_ui_host_header_validation_enabled: false,
+      web_ui_domain_list: "*",
+      alternative_webui_enabled: false,
+      web_ui_username: $u,
+      web_ui_password: $p
+    }')"
+  fi
+
+  if api_call -X POST -b "${cookie_jar}" \
+    -H "Referer: http://${API_HOST}:8080" \
+    -H "Origin: http://${API_HOST}:8080" \
+    --data-urlencode "json=${prefs_json}" \
+    "http://${API_HOST}:8080/api/v2/app/setPreferences"; then
+    log_ok "qBittorrent: preferencias HDD + credenciales '${MEDIA_USER}' aplicadas vía API oficial."
+  else
+    mark_warn "qBittorrent rechazó /api/v2/app/setPreferences (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+    return 1
+  fi
+
+  # Re-autenticar con el usuario/contraseña definitivos para confirmar 100% que funciona
+  if [[ "${authed_as_target}" -eq 0 || "${FORCE_UPDATE_CREDENTIALS:-0}" == "1" ]]; then
+    local tries=0 logged=0
+    while [[ "${tries}" -lt 8 ]]; do
+      if qbit_login_as "${MEDIA_USER}" "${MEDIA_PASS}" "${cookie_jar}"; then
+        logged=1
+        break
+      fi
+      sleep 1
+      tries=$(( tries + 1 ))
+    done
+    if [[ "${logged}" -ne 1 ]]; then
+      mark_warn "qBittorrent aplicó preferencias pero falló re-login como '${MEDIA_USER}' (HTTP ${QBIT_LAST_CODE}: ${QBIT_LAST_BODY})."
       return 1
     fi
-    sleep 2
-  done
+    log_ok "qBittorrent: login definitivo confirmado como '${MEDIA_USER}'."
+  fi
 
   local existing_cats
   existing_cats="$(curl -fsS -b "${cookie_jar}" \
@@ -865,9 +909,9 @@ wire_prowlarr() {
     fi
 
     tracker_name="$(printf '%s' "${candidate_json}" | jq -r '.name')"
-    if api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer"; then
+    if API_TIMEOUT=75 api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer"; then
       log_ok "Tracker público agregado y testeado OK: ${tracker_name}$([[ "${use_cf}" -eq 1 ]] && printf ' [tag:cloudflare]')"
-    elif api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer?forceSave=true"; then
+    elif API_TIMEOUT=30 api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer?forceSave=true"; then
       log_warn "Tracker '${tracker_name}' falló el test live (bloqueo/timeout temporal), guardado con forceSave."
     else
       log_warn "No se pudo agregar el tracker '${tracker_name}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY}); omitido sin abortar."

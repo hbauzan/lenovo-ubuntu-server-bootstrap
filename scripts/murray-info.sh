@@ -500,7 +500,8 @@ print_wiring_and_backups_section() {
 
   if command -v curl >/dev/null 2>&1; then
     local port_code jf_wiz
-    port_code="$(curl -ksS --max-time 3 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || printf '000')"
+    port_code="$(curl -ksS --max-time 3 -o /dev/null -w '%{http_code}' "https://${API_HOST}:9443/api/users/admin/check" 2>/dev/null || true)"
+    port_code="${port_code:-000}"
     case "${port_code}" in
       204) kv "Portainer Admin" "${I_GREEN}inicializado${I_RESET} (usá usuario/clave de .env)" ;;
       404) kv "Portainer Admin" "${I_YELLOW}sin inicializar${I_RESET} (corré: sudo ${STACK_DIR}/wire-arr-stack.sh)" ;;

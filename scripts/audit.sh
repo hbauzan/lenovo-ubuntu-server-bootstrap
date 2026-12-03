@@ -302,7 +302,8 @@ check_docker_and_apis() {
   fi
 
   local port_code
-  port_code="$(curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${api_host}:9443/api/users/admin/check" 2>/dev/null || printf '000')"
+  port_code="$(curl -ksS --max-time 4 -o /dev/null -w '%{http_code}' "https://${api_host}:9443/api/users/admin/check" 2>/dev/null || true)"
+  port_code="${port_code:-000}"
   if [[ "${port_code}" == "204" ]]; then
     emit_check "PASS" "API Portainer" "Admin inicializado y respondiendo en :9443"
   elif [[ "${port_code}" == "000" ]]; then
