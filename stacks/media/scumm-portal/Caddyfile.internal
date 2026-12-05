@@ -2,10 +2,21 @@
 # :80 solo redirige. Este archivo no se carga junto con Caddyfile.acme:
 # al pasar a TLS_MODE=acme el proceso usa el otro archivo y :80 queda
 # libre para el HTTP-01. Sin HSTS: el certificado todavía no es público.
+#
+# :443 no tiene hostname. Sin on_demand, Caddy no tiene certificado para
+# el SNI (fandango3.local, la IP, lo que haya tipeado el navegador) y
+# corta el handshake con "tlsv1 alert internal error": la página no llega
+# a mostrarse y no hay aviso de certificado por el que clickear.
+# local_certs deja el issuer interno como política por defecto, que es
+# lo que Caddy exige para combinar on_demand con un sitio sin nombre.
+# La CA sigue siendo la local. El warning de "on-demand sin ask" es el
+# precio de homelab: cualquiera en la LAN puede pedir un nombre, firmado
+# por una CA que nadie de afuera confía.
 {
 	auto_https off
 	admin off
 	skip_install_trust
+	local_certs
 }
 
 :80 {
@@ -13,7 +24,9 @@
 }
 
 :443 {
-	tls internal
+	tls internal {
+		on_demand
+	}
 	root * /srv
 	file_server
 }
