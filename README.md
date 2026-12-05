@@ -99,7 +99,7 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 | `modules/02-disable-bloat.sh` | Crea `/etc/cloud/cloud-init.disabled`, enmascara dinámicamente las units `cloud-init*`, detiene `multipathd` y `apport`, y ejecuta `systemctl reset-failed`. |
 | `modules/03-tune-memory-io.sh` | Aplica `/etc/sysctl.d/99-homeserver.conf`, dimensiona `/dev/shm` de forma segura (50% de RAM usable con tope `10G` → `9G` en `18Gi` reales; overridable con `SHM_SIZE`), remonta en caliente y activa `smartd`. |
 | `modules/04-setup-docker.sh` | Instala Docker CE oficial, rotación de logs (`10m` x `3`), layout unificado `/srv/media/{torrents,library}/{movies,tv,music}` (hardlinks), migración de `media-base`, `.env` + `samba.env` y MOTD zero-cost de Murray. |
-| `modules/05-hardware-cockpit.sh` | Blacklist `ideapad_laptop` + `update-initramfs`, `wifi-hardening.service`, tapa cerrada sin suspensión, `avahi-daemon` + `/etc/avahi/services/smb.service`, **Cockpit modular** (`cockpit-ws`, `cockpit-bridge`, `cockpit-system`, `cockpit-storaged`, `cockpit-files` sin `NetworkManager` ni `cockpit-pcp`) y **UFW** anti-lockout. |
+| `modules/05-hardware-cockpit.sh` | Blacklist `ideapad_laptop` + `update-initramfs`, `wifi-hardening.service`, tapa cerrada sin suspensión, `avahi-daemon` + `/etc/avahi/services/smb.service`, alias mDNS del portal (`avahi-publish -a`, sin `hostnamectl`), **Cockpit modular** (`cockpit-ws`, `cockpit-bridge`, `cockpit-system`, `cockpit-storaged`, `cockpit-files` sin `NetworkManager` ni `cockpit-pcp`) y **UFW** anti-lockout (SSH primero; :80/:443 solo RFC1918). |
 | `modules/06-config-backups.sh` | Instala `/usr/local/sbin/murray-backup-configs.sh`, `/etc/media-backup.env` (`0600`) y el timer diario `media-config-backup.timer` (04:15 + jitter 20m). |
 | `stacks/media/` | Core 100% cloud-portable (`docker-compose.yml`) + override bare-metal Lenovo (`docker-compose.lenovo.yml` con `/dev/dri`, `RENDER_GID`/`VIDEO_GID` y `/dev/shm:/transcode`) + Recyclarr v8 (`recyclarr/recyclarr.yml`). |
 | `scripts/wire-arr-stack.sh` | Cableado API idempotente: qBittorrent v5 (PBKDF2 + tuning libtorrent v2 HDD + categorías), Prowlarr → Byparr (`cloudflare`) + `*arr` (`fullSync`) + trackers públicos, `*arr` → qBittorrent + root folders + hardlinks, Bazarr (EN+ES + proveedores gratis), Recyclarr v8 `sync`. |
@@ -111,6 +111,7 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 
 | Servicio | Puerto | Notas |
 | :--- | :---: | :--- |
+| **scumm-portal** *(Workbench 1.3)* | `80` / `443` | Launcher estático. HTTP responde 301 a HTTPS. CA interna de Caddy por defecto |
 | **Jellyfin** | `8096` | Streaming default con QuickSync + `/transcode` en RAM (`/dev/shm`) |
 | **Plex** *(perfil `plex`)* | `32400` | Opcional: `docker compose --profile plex up -d plex` |
 | **Portainer CE LTS** | `9443` | Gestión visual Docker HTTPS |
@@ -122,6 +123,22 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 | **Bazarr** | `6767` | Perfil `English + Spanish` + `gestdown`, `podnapisi`, `yifysubtitles`, `tvsubtitles` |
 | **Recyclarr v8** *(perfil `tools`)* | *(on-demand)* | TRaSH Guides v8 1080p sin Remuxes (`docker compose run --rm recyclarr sync`) |
 | **Samba** | `445` | `ghcr.io/servercontainers/samba` con `vfs_fruit` + `streams_xattr` para macOS Finder |
+
+### Portal Workbench
+
+`scumm-portal` entra en el mismo `docker compose up -d` que el resto, sin profile. **[1] Plaga Inmortal** lo instala en un host que ya existe. **[2] Caldero Vudú** y **[3] Pollo Diablo** no tienen nada que ver con habilitarlo.
+
+En el homelab, UFW deja entrar a `:80` y `:443` solo desde RFC1918 (`10/8`, `172.16/12`, `192.168/16`). Eso no contiene el portal en un VPS: Docker publica los puertos en `nat PREROUTING` / `DOCKER-USER` y se salta ufw. Ahí el cerrojo es el firewall de la nube, y `PORTAL_MDNS=0`.
+
+TLS por defecto es la CA interna de Caddy (`TLS_MODE=internal`), sin secretos nuevos. El certificado raíz queda en el volumen de datos, no en tmpfs:
+
+```text
+${CONFIG_ROOT}/scumm-portal/data/caddy/pki/authorities/local/root.crt
+```
+
+En macOS, copiá ese `root.crt` una vez y agregalo al llavero de inicio de sesión. Si rotás el volumen, la CA cambia y hay que confiar la nueva. Un nombre `.local` no puede obtener un certificado público. Para `threepwood.uy` (u otro dominio real) hace falta `TLS_MODE=acme` más `PORTAL_DOMAIN` y `ACME_EMAIL`; si falta el dominio o el mail, el contenedor sale con una línea de log en vez de servir un certificado roto.
+
+Los íconos abren `http(s)://<el-hostname-de-la-página>:<puerto>/`. `fandango3.local` y `murray.local` son alias mDNS, no un `hostnamectl set-hostname`.
 
 ---
 
@@ -237,5 +254,6 @@ El archivo `stacks/media/docker-compose.yml` no contiene ni una sola referencia 
    ```
 3. Exponé los servicios que necesites vía reverse proxy (Caddy/Traefik) o túnel privado (WireGuard/Tailscale).
 4. Levantá con `docker compose up -d` y corré `wire-arr-stack.sh`. Cero cambios al Compose base.
+5. El portal no sigue a `BIND_ADDR`. En el VPS poné `PORTAL_MDNS=0` y, si el firewall de la nube es el cerrojo, `EDGE_BIND_IP` en la IP pública o en `0.0.0.0`. ufw no lo contiene. Un `.local` no saca certificado público; para el dominio real, `TLS_MODE=acme`.
 
 *(Si corrés `murrayplagaimortal.sh` en un VPS Ubuntu, podés pasar `KEEP_CLOUD_INIT=1 SKIP_BARE_METAL_HW=1 ENABLE_LENOVO_OVERRIDE=0` para respetar `cloud-init` y omitir el hardening físico de la laptop).*

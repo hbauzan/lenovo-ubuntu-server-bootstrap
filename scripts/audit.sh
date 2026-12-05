@@ -242,6 +242,30 @@ check_docker_and_apis() {
     fi
   done
 
+  # Portal: PASS si corre y publica :80 y :443. FAIL solo si el proyecto está
+  # arriba y este servicio falta. Sin curl y sin escribir el disco.
+  local portal_state port80 port443 project_up=0
+  portal_state="$(docker inspect -f '{{.State.Status}}' scumm-portal 2>/dev/null || printf 'missing')"
+  if [[ "${portal_state}" == "running" ]]; then
+    port80="$(docker port scumm-portal 80/tcp 2>/dev/null || true)"
+    port443="$(docker port scumm-portal 443/tcp 2>/dev/null || true)"
+    if [[ -n "${port80}" && -n "${port443}" ]]; then
+      emit_check "PASS" "scumm-portal" "running; :80 y :443 publicados"
+    else
+      emit_check "FAIL" "scumm-portal" "running pero falta el publish de :80 o :443"
+    fi
+  else
+    for c in "${expected_containers[@]}"; do
+      if [[ "$(docker inspect -f '{{.State.Status}}' "${c}" 2>/dev/null || printf 'missing')" == "running" ]]; then
+        project_up=1
+        break
+      fi
+    done
+    if [[ "${project_up}" -eq 1 ]]; then
+      emit_check "FAIL" "scumm-portal" "el proyecto está arriba y el portal no (state=${portal_state})"
+    fi
+  fi
+
   # Conectividad API interna
   local config_root bind_addr api_host
   config_root="$(read_env_var "${ENV_FILE}" "CONFIG_ROOT" "${STACK_DIR}/config")"

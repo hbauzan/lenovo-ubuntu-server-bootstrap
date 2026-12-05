@@ -6,7 +6,8 @@
 # - Tapa cerrada sin suspensión (logind drop-in) + Avahi mDNS + anuncio SMB
 # - Cockpit modular (cockpit-ws/bridge/system/storaged + cockpit-files oficial)
 #   STRICT: sin NetworkManager y sin cockpit-pcp
-# - UFW en orden anti-lockout (OpenSSH primero; gestión restringida a LAN RFC1918)
+# - UFW en orden anti-lockout (OpenSSH primero; portal :80/:443 y gestión en RFC1918)
+# - Alias mDNS del portal (avahi-publish -a). Nunca hostnamectl set-hostname.
 # "Largo LaGrande cierra Scabb Island; acá cerramos los puertos antes del temporal."
 # ==============================================================================
 set -euo pipefail
@@ -184,7 +185,7 @@ EOF
 
 configure_avahi_mdns() {
   if is_dry_run; then
-    log_dry "Habilitaría avahi-daemon y escribiría anuncio SMB en ${AVAHI_SMB_SERVICE}."
+    log_dry "Habilitaría avahi-daemon, anuncio SMB y alias mDNS del portal (avahi-publish -a, sin hostnamectl)."
     return 0
   fi
 
@@ -227,6 +228,226 @@ EOF
     systemctl reload-or-restart avahi-daemon.service
   fi
   log_ok "Avahi mDNS activo ($(hostname).local + anuncio _smb._tcp para macOS Finder)."
+  configure_portal_mdns_aliases
+}
+
+# IPv4 de la LAN (RFC1918). Una IP pública de VPS no cuenta: mDNS no sale de la red.
+portal_lan_ipv4() {
+  local ip cand
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true)"
+  is_rfc1918() {
+    local addr="$1" second
+    [[ "${addr}" =~ ^10\. ]] && return 0
+    [[ "${addr}" =~ ^192\.168\. ]] && return 0
+    if [[ "${addr}" =~ ^172\.([0-9]+)\. ]]; then
+      second="${BASH_REMATCH[1]}"
+      [[ "${second}" -ge 16 && "${second}" -le 31 ]] && return 0
+    fi
+    return 1
+  }
+  if is_rfc1918 "${ip:-}"; then
+    printf '%s\n' "${ip}"
+    return 0
+  fi
+  while read -r cand; do
+    cand="${cand%%/*}"
+    if is_rfc1918 "${cand}"; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{ print $4 }')
+  return 1
+}
+
+configure_portal_mdns_aliases() {
+  local env_file="/opt/stacks/media/.env"
+  local portal_mdns="auto"
+  local portal_names="fandango3.local,murray.local"
+  local unit="/etc/systemd/system/scumm-mdns-alias.service"
+  local helper="/usr/local/sbin/scumm-mdns-alias.sh"
+
+  if [[ -r "${env_file}" ]]; then
+    portal_mdns="$(read_env_var "${env_file}" "PORTAL_MDNS" "auto")"
+    portal_names="$(read_env_var "${env_file}" "PORTAL_MDNS_NAMES" "fandango3.local,murray.local")"
+  fi
+  [[ -z "${portal_mdns}" ]] && portal_mdns="auto"
+  [[ -z "${portal_names}" ]] && portal_names="fandango3.local,murray.local"
+  portal_names="${portal_names//[[:space:]]/}"
+  if [[ ! "${portal_names}" =~ ^[A-Za-z0-9.,-]+$ ]]; then
+    log_warn "PORTAL_MDNS_NAMES inválido ('${portal_names}'); uso fandango3.local,murray.local."
+    portal_names="fandango3.local,murray.local"
+  fi
+
+  disable_alias_unit() {
+    if [[ -f "${unit}" ]]; then
+      systemctl disable --now scumm-mdns-alias.service >/dev/null 2>&1 || true
+    fi
+  }
+
+  if [[ "${portal_mdns}" == "0" ]]; then
+    disable_alias_unit
+    log_info "PORTAL_MDNS=0; alias .local apagados. scumm-portal sigue en :80/:443."
+    return 0
+  fi
+
+  if ! is_pkg_installed "avahi-daemon" || ! systemctl is-active --quiet avahi-daemon.service; then
+    disable_alias_unit
+    log_info "Sin avahi-daemon activo; no publico alias .local. El portal igual escucha."
+    return 0
+  fi
+
+  local lan_ip short short_local name kept=""
+  lan_ip="$(portal_lan_ipv4 || true)"
+  if [[ -z "${lan_ip}" ]]; then
+    disable_alias_unit
+    log_info "Sin IPv4 RFC1918; scumm-mdns-alias.service queda disabled (VPS). El contenedor sigue."
+    return 0
+  fi
+
+  short="$(hostname -s 2>/dev/null || hostname)"
+  short_local="$(printf '%s.local' "${short}" | tr '[:upper:]' '[:lower:]')"
+  IFS=',' read -r -a raw_names <<< "${portal_names}"
+  for name in "${raw_names[@]}"; do
+    name="$(printf '%s' "${name}" | tr '[:upper:]' '[:lower:]')"
+    [[ -z "${name}" ]] && continue
+    if [[ "${name}" == "${short_local}" ]]; then
+      log_info "No republico ${name}: es el hostname y Avahi ya lo anuncia."
+      continue
+    fi
+    kept+="${kept:+,}${name}"
+  done
+  if [[ -z "${kept}" ]]; then
+    disable_alias_unit
+    log_info "PORTAL_MDNS_NAMES no agrega nada al hostname; alias unit disabled."
+    return 0
+  fi
+
+  if ! is_pkg_installed "avahi-utils"; then
+    ensure_apt_healthy
+    apt-get update -qq
+    apt-get install -y --no-install-recommends avahi-utils
+  fi
+
+  local tmp_helper
+  tmp_helper="$(mktemp)"
+  cat <<'EOF' > "${tmp_helper}"
+#!/usr/bin/env bash
+# Publica A records extra. No llama a hostnamectl. Se queda en foreground.
+set -euo pipefail
+
+is_rfc1918() {
+  local addr="$1" second
+  [[ "${addr}" =~ ^10\. ]] && return 0
+  [[ "${addr}" =~ ^192\.168\. ]] && return 0
+  if [[ "${addr}" =~ ^172\.([0-9]+)\. ]]; then
+    second="${BASH_REMATCH[1]}"
+    [[ "${second}" -ge 16 && "${second}" -le 31 ]] && return 0
+  fi
+  return 1
+}
+
+primary_lan_ip() {
+  local ip cand
+  ip="$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i = 1; i <= NF; i++) if ($i == "src") { print $(i + 1); exit }}' || true)"
+  if is_rfc1918 "${ip:-}"; then
+    printf '%s\n' "${ip}"
+    return 0
+  fi
+  while read -r cand; do
+    cand="${cand%%/*}"
+    if is_rfc1918 "${cand}"; then
+      printf '%s\n' "${cand}"
+      return 0
+    fi
+  done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{ print $4 }')
+  return 1
+}
+
+lan_ip="$(primary_lan_ip || true)"
+if [[ -z "${lan_ip}" ]]; then
+  printf '%s\n' "scumm-mdns: sin IPv4 RFC1918; no publico alias." >&2
+  exit 1
+fi
+
+short="$(hostname -s 2>/dev/null || hostname)"
+short_local="$(printf '%s.local' "${short}" | tr '[:upper:]' '[:lower:]')"
+names="${PORTAL_MDNS_NAMES:-fandango3.local,murray.local}"
+
+pids=()
+cleanup() {
+  local pid
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    kill "${pid}" 2>/dev/null || true
+  done
+}
+trap cleanup EXIT INT TERM
+
+count=0
+IFS=',' read -r -a raw <<< "${names}"
+for name in "${raw[@]}"; do
+  name="$(printf '%s' "${name}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+  [[ -z "${name}" ]] && continue
+  if [[ "${name}" == "${short_local}" ]]; then
+    printf '%s\n' "scumm-mdns: omito ${name} (Avahi ya lo publica como hostname)." >&2
+    continue
+  fi
+  avahi-publish -f -a "${name}" "${lan_ip}" &
+  pids+=("$!")
+  count=$((count + 1))
+done
+
+if [[ "${count}" -eq 0 ]]; then
+  printf '%s\n' "scumm-mdns: ningun alias distinto del hostname." >&2
+  exit 0
+fi
+
+wait -n
+exit 1
+EOF
+
+  if [[ ! -f "${helper}" ]] || ! cmp -s "${tmp_helper}" "${helper}"; then
+    install -d -m 0755 /usr/local/sbin
+    install -m 0755 "${tmp_helper}" "${helper}"
+  fi
+  rm -f "${tmp_helper}"
+
+  local tmp_unit changed=0
+  tmp_unit="$(mktemp)"
+  cat <<EOF > "${tmp_unit}"
+[Unit]
+Description=SCUMM mDNS aliases — A records .local sin hostnamectl
+After=network-online.target avahi-daemon.service
+Wants=network-online.target avahi-daemon.service
+
+[Service]
+Type=simple
+Environment=PORTAL_MDNS_NAMES=${kept}
+ExecStart=${helper}
+Restart=on-failure
+RestartSec=15
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if [[ ! -f "${unit}" ]] || ! cmp -s "${tmp_unit}" "${unit}"; then
+    install -m 0644 "${tmp_unit}" "${unit}"
+    changed=1
+  fi
+  rm -f "${tmp_unit}"
+
+  if [[ "${changed}" -eq 1 ]]; then
+    systemctl daemon-reload
+  fi
+  systemctl enable --now scumm-mdns-alias.service
+  if [[ "${changed}" -eq 1 ]]; then
+    systemctl restart scumm-mdns-alias.service
+  fi
+  log_ok "Alias mDNS activos (${kept} -> ${lan_ip}) sin tocar el hostname."
 }
 
 install_cockpit_modular() {
@@ -337,6 +558,8 @@ configure_ufw_firewall() {
     "192.168.0.0/16"
   )
   local -a lan_tcp_rules=(
+    "80:Workbench portal HTTP"
+    "443:Workbench portal HTTPS"
     "9090:Cockpit Web Console"
     "9443:Portainer HTTPS"
     "445:Samba SMB (macOS Finder)"

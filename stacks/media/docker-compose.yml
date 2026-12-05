@@ -4,7 +4,10 @@
 # - Cero dependencias de hardware local (sin /dev/dri ni /dev/shm; van en
 #   docker-compose.lenovo.yml vía COMPOSE_FILE en .env).
 # - Montaje unificado ${MEDIA_ROOT}:/data para hardlinks atómicos garantizados.
-# - Puertos parametrizados vía ${BIND_ADDR:-0.0.0.0} (en VPS cloud usar 127.0.0.1).
+# - Apps en ${BIND_ADDR:-0.0.0.0}. scumm-portal es el borde y usa
+#   ${EDGE_BIND_IP:-0.0.0.0}:80 y :443, sin profile. Docker publica esos
+#   puertos por delante de ufw (nat PREROUTING / DOCKER-USER): la regla UFW
+#   es política de homelab, no el cerrojo de un VPS.
 #
 # Uso en Lenovo:
 #   COMPOSE_FILE=docker-compose.yml:docker-compose.lenovo.yml (seteado en .env)
@@ -25,6 +28,54 @@ networks:
     driver: bridge
 
 services:
+  # Borde estático. Sin profile: `docker compose up -d` lo levanta en el
+  # alta y en [1] Plaga Inmortal. No proxea a las apps ni las ata a 127.0.0.1.
+  scumm-portal:
+    image: caddy:2.11.9-alpine
+    container_name: scumm-portal
+    restart: unless-stopped
+    mem_limit: 128m
+    # caddy:2.11.9-alpine corre como root (setcap NET_BIND_SERVICE en el
+    # binario). no-new-privileges no le saca esas caps. read_only, tmpfs y
+    # cap_drop no se declaran: el engine de esta máquina no levantó el
+    # contenedor, y el spec pide agregarlos solo con esa prueba en verde.
+    # La CA queda en el volumen /data
+    # (/data/caddy/pki/authorities/local/root.crt), nunca en tmpfs.
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TLS_MODE: ${TLS_MODE:-internal}
+      PORTAL_DOMAIN: ${PORTAL_DOMAIN:-}
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        set -eu
+        if [ "${TLS_MODE:-internal}" = "acme" ]; then
+          if [ -z "${PORTAL_DOMAIN:-}" ] || [ -z "${ACME_EMAIL:-}" ]; then
+            printf '%s\n' "scumm-portal: TLS_MODE=acme exige PORTAL_DOMAIN y ACME_EMAIL. No caigo a un certificado roto." >&2
+            exit 1
+          fi
+        elif [ "${TLS_MODE:-internal}" != "internal" ]; then
+          printf '%s\n' "scumm-portal: TLS_MODE='${TLS_MODE:-internal}' no es internal ni acme." >&2
+          exit 1
+        fi
+        exec caddy run --config "/etc/caddy/Caddyfile.${TLS_MODE:-internal}" --adapter caddyfile
+    networks:
+      - media_net
+    volumes:
+      - ./scumm-portal/Caddyfile.internal:/etc/caddy/Caddyfile.internal:ro
+      - ./scumm-portal/Caddyfile.acme:/etc/caddy/Caddyfile.acme:ro
+      - ./scumm-portal/site:/srv:ro
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/scumm-portal/data:/data
+      - ${CONFIG_ROOT:-/opt/stacks/media/config}/scumm-portal/config:/config
+    ports:
+      - "${EDGE_BIND_IP:-0.0.0.0}:80:80"
+      - "${EDGE_BIND_IP:-0.0.0.0}:443:443"
+    labels:
+      org.murray.role: "workbench-portal"
+      org.murray.lore: "La cabeza del navegante: el nombre lo pone quien abrio la pagina"
+
   portainer:
     image: portainer/portainer-ce:lts
     container_name: portainer

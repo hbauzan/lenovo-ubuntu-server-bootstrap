@@ -697,8 +697,15 @@ print_final_summary() {
   log_section "RESUMEN FINAL — TU FORTALEZA ESTÁ OPERATIVA" \
     "Log completo guardado en ${MURRAY_LOG_FILE}"
 
+  local portal_block
+  portal_block="    • Portal Workbench:       http://${host_short}.local   (301 → https)"
+  if systemctl is-active --quiet scumm-mdns-alias.service 2>/dev/null; then
+    portal_block+=$'\n'"    • Portal (alias mDNS):    http://fandango3.local   (301 → https)"
+  fi
+
   cat <<EOF >&2
   ${C_BOLD}Accesos Web (mDNS o IP LAN ${lan_ip}):${C_RESET}
+${portal_block}
     • Jellyfin (Streaming):   http://${host_short}.local:8096
     • Cockpit (Host/Discos):  https://${host_short}.local:9090
     • Portainer (Docker):     https://${host_short}.local:9443

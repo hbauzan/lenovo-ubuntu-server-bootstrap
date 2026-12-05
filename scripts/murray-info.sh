@@ -425,6 +425,13 @@ print_services_section() {
     alt_smb="${DISPLAY_ALT}"
   fi
 
+  local p80 p443
+  p80="$(published_port scumm-portal 80/tcp 80)"
+  p443="$(published_port scumm-portal 443/tcp 443)"
+  print_service_row "scumm-portal" "$(container_status_pair scumm-portal)" \
+    "http://fandango3.local:${p80}" \
+    "http://murray.local:${p80} → :${p443}"
+
   print_service_row "Cockpit"     "${cockpit_pair}"                       "https://${HOST_SHORT}.local:9090"           "https://${LAN_IP}:9090"
   print_service_row "Portainer"   "$(container_status_pair portainer)"    "https://${DISPLAY_HOST}:${p_portainer}"     "${alt_https_prefix:+${alt_https_prefix}:${p_portainer}}"
   print_service_row "Jellyfin"    "$(container_status_pair jellyfin)"     "http://${DISPLAY_HOST}:${p_jellyfin}"       "${alt_http_prefix:+${alt_http_prefix}:${p_jellyfin}}"

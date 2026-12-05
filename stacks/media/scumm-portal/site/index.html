@@ -1,0 +1,1262 @@
+<!DOCTYPE html>
+<!-- scumm-portal — Workbench 1.3. Disco y ventana: fandango3. Topaz rasterizado, no redibujado. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workbench release 1.3</title>
+<style>
+  :root { --u: 2px; }
+  * { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0055AA;
+    color-scheme: dark;
+  }
+  html { cursor: auto; }
+  button, .icon, .pot, .size, .menu { cursor: inherit; }
+  button {
+    appearance: none;
+    -webkit-appearance: none;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    border-radius: 0;
+    font: inherit;
+    color: inherit;
+  }
+  :focus { outline: none; }
+  [hidden] { display: none !important; }
+  canvas {
+    display: block;
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+  }
+  #screen {
+    height: 100%;
+    display: flex;
+    flex-direction: column;
+    background: #0055AA;
+    position: relative;
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  #bar {
+    height: calc(16 * var(--u));
+    display: flex;
+    align-items: center;
+    background: #fff;
+    border-bottom: var(--u) solid #000;
+    padding: 0 calc(2 * var(--u));
+    position: relative;
+    z-index: 30;
+    flex: 0 0 auto;
+  }
+  #menus { display: flex; align-items: stretch; height: 100%; }
+  .menu {
+    position: relative;
+    display: flex;
+    align-items: center;
+    padding: 0 calc(6 * var(--u));
+    height: 100%;
+  }
+  .menu:hover, .menu.open { background: #000; }
+  .drop {
+    position: absolute;
+    top: 100%;
+    left: 0;
+    background: #fff;
+    border: var(--u) solid #000;
+    z-index: 40;
+    min-width: max-content;
+  }
+  .drop button {
+    display: flex;
+    width: 100%;
+    text-align: left;
+    padding: calc(1 * var(--u)) calc(8 * var(--u));
+    background: #fff;
+  }
+  .drop button:hover:not(:disabled) { background: #000; }
+  #screen-depth { margin-left: auto; }
+  #desk { flex: 1; position: relative; min-height: 0; background: #0055AA; }
+  #desk-icons { position: absolute; inset: 0; }
+  .icon {
+    position: absolute;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+  }
+  .label { line-height: 0; }
+  .t { position: relative; display: inline-flex; line-height: 0; }
+  .t .raw {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    margin: -1px;
+    padding: 0;
+    overflow: hidden;
+    clip: rect(0 0 0 0);
+    white-space: nowrap;
+    border: 0;
+  }
+  .win {
+    position: absolute;
+    z-index: 2;
+    background: #fff;
+    border-style: solid;
+    border-width: var(--u);
+    border-color: #fff #000 #000 #fff;
+    display: flex;
+    flex-direction: column;
+  }
+  .titlebar {
+    height: calc(16 * var(--u));
+    display: flex;
+    align-items: stretch;
+    flex: 0 0 auto;
+    background: repeating-linear-gradient(
+      to bottom,
+      #FF8800 0 var(--u),
+      #000 var(--u) calc(var(--u) * 2)
+    );
+  }
+  .title-label {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    pointer-events: none;
+    min-width: calc(64 * var(--u));
+  }
+  .gadget {
+    width: calc(14 * var(--u));
+    height: calc(14 * var(--u));
+    margin: calc(1 * var(--u));
+    flex: 0 0 auto;
+    background: #fff;
+    border-style: solid;
+    border-width: var(--u);
+    border-color: #fff #000 #000 #fff;
+    position: relative;
+    padding: 0;
+  }
+  .gadget:active { border-color: #000 #fff #fff #000; }
+  .gadget.close i {
+    display: block;
+    width: calc(6 * var(--u));
+    height: calc(6 * var(--u));
+    margin: calc(2 * var(--u)) auto 0;
+    border: var(--u) solid #000;
+    box-sizing: border-box;
+  }
+  .gadget.depth i {
+    position: absolute;
+    width: calc(6 * var(--u));
+    height: calc(6 * var(--u));
+    border: var(--u) solid #000;
+    background: #fff;
+    box-sizing: border-box;
+  }
+  .gadget.depth .back { right: calc(1 * var(--u)); top: calc(1 * var(--u)); }
+  .gadget.depth .front { left: calc(1 * var(--u)); bottom: calc(1 * var(--u)); }
+  .frame { display: flex; flex: 1; min-height: 0; }
+  .view { flex: 1; position: relative; overflow: hidden; background: #fff; min-width: 0; }
+  .layer { position: absolute; left: 0; top: 0; }
+  .vscroller, .hscroller {
+    background: #0055AA;
+    border-style: solid;
+    border-width: var(--u);
+    border-color: #000 #fff #fff #000;
+    position: relative;
+    box-sizing: border-box;
+  }
+  .vscroller { width: calc(16 * var(--u)); flex: 0 0 auto; }
+  .bottom { display: flex; height: calc(16 * var(--u)); flex: 0 0 auto; }
+  .hscroller { flex: 1; height: 100%; }
+  .pot {
+    position: absolute;
+    background: #fff;
+    border-style: solid;
+    border-width: var(--u);
+    border-color: #fff #000 #000 #fff;
+    box-sizing: border-box;
+  }
+  .vscroller .pot { left: 0; right: 0; }
+  .hscroller .pot { top: 0; bottom: 0; }
+  .size {
+    width: calc(16 * var(--u));
+    height: calc(16 * var(--u));
+    flex: 0 0 auto;
+    background: #fff;
+    border-style: solid;
+    border-width: var(--u);
+    border-color: #fff #000 #000 #fff;
+    box-sizing: border-box;
+    padding: 0;
+  }
+  .size::after {
+    content: "";
+    display: block;
+    width: calc(6 * var(--u));
+    height: calc(6 * var(--u));
+    margin: calc(3 * var(--u)) 0 0 calc(3 * var(--u));
+    border-right: var(--u) solid #000;
+    border-bottom: var(--u) solid #000;
+    box-sizing: border-box;
+  }
+  .size:active { border-color: #000 #fff #fff #000; }
+  #shade {
+    position: absolute;
+    inset: 0;
+    z-index: 45;
+    background: transparent;
+  }
+  .requester {
+    position: absolute;
+    z-index: 50;
+    background: #fff;
+    border-style: solid;
+    border-width: calc(2 * var(--u));
+    border-color: #fff #000 #000 #fff;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: calc(6 * var(--u));
+    padding: calc(4 * var(--u));
+  }
+  .req-title {
+    align-self: stretch;
+    height: calc(16 * var(--u));
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: repeating-linear-gradient(
+      to bottom,
+      #FF8800 0 var(--u),
+      #000 var(--u) calc(var(--u) * 2)
+    );
+  }
+  .req-body {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: calc(2 * var(--u));
+    padding: calc(4 * var(--u)) calc(8 * var(--u));
+  }
+  .action {
+    background: #fff;
+    border-style: solid;
+    border-width: var(--u);
+    border-color: #fff #000 #000 #fff;
+    padding: calc(2 * var(--u)) calc(12 * var(--u));
+    margin-bottom: calc(4 * var(--u));
+  }
+  .action:active { border-color: #000 #fff #fff #000; }
+</style>
+</head>
+<body>
+<div id="screen">
+  <header id="bar">
+    <div id="bar-title" class="t" data-ink="#000000"><span class="raw">Workbench release 1.3</span></div>
+    <nav id="menus" hidden>
+      <div class="menu" data-menu="wb">
+        <span class="t" data-ink="#000000"><span class="raw">Workbench</span></span>
+        <div class="drop" hidden>
+          <button type="button" data-act="open"><span class="t" data-ink="#000000"><span class="raw">Open</span></span></button>
+          <button type="button" data-act="close"><span class="t" data-ink="#000000"><span class="raw">Close</span></span></button>
+          <button type="button" data-act="dup" disabled><span class="t" data-ink="#000000"><span class="raw">Duplicate</span></span></button>
+          <button type="button" data-act="rename" disabled><span class="t" data-ink="#000000"><span class="raw">Rename</span></span></button>
+          <button type="button" data-act="info" disabled><span class="t" data-ink="#000000"><span class="raw">Info</span></span></button>
+          <button type="button" data-act="discard" disabled><span class="t" data-ink="#000000"><span class="raw">Discard</span></span></button>
+        </div>
+      </div>
+      <div class="menu" data-menu="disk">
+        <span class="t" data-ink="#000000"><span class="raw">Disk</span></span>
+        <div class="drop" hidden>
+          <button type="button" disabled><span class="t" data-ink="#000000"><span class="raw">Empty Trash</span></span></button>
+          <button type="button" disabled><span class="t" data-ink="#000000"><span class="raw">Initialize</span></span></button>
+        </div>
+      </div>
+      <div class="menu" data-menu="special">
+        <span class="t" data-ink="#000000"><span class="raw">Special</span></span>
+        <div class="drop" hidden>
+          <button type="button" data-act="cleanup"><span class="t" data-ink="#000000"><span class="raw">Clean Up</span></span></button>
+          <button type="button" data-act="lasterr"><span class="t" data-ink="#000000"><span class="raw">Last Error</span></span></button>
+          <button type="button" data-act="redraw"><span class="t" data-ink="#000000"><span class="raw">Redraw</span></span></button>
+          <button type="button" data-act="snapshot"><span class="t" data-ink="#000000"><span class="raw">Snapshot</span></span></button>
+          <button type="button" data-act="version"><span class="t" data-ink="#000000"><span class="raw">Version</span></span></button>
+        </div>
+      </div>
+    </nav>
+    <button type="button" class="gadget depth" id="screen-depth" aria-label="Depth"><i class="back"></i><i class="front"></i></button>
+  </header>
+  <div id="desk">
+    <div id="desk-icons"></div>
+    <section class="win" id="win" hidden>
+      <div class="titlebar" id="titlebar">
+        <button type="button" class="gadget close" id="win-close" aria-label="Close"><i></i></button>
+        <div class="title-label"><span class="t" data-ink="#000000"><span class="raw">fandango3</span></span></div>
+        <button type="button" class="gadget depth" id="win-depth" aria-label="Depth"><i class="back"></i><i class="front"></i></button>
+      </div>
+      <div class="frame">
+        <div class="view" id="view"><div class="layer" id="layer"></div></div>
+        <div class="vscroller" id="vscroll"><div class="pot" id="vpot"></div></div>
+      </div>
+      <div class="bottom">
+        <div class="hscroller" id="hscroll"><div class="pot" id="hpot"></div></div>
+        <button type="button" class="size" id="sizer" aria-label="Size"></button>
+      </div>
+    </section>
+  </div>
+  <div id="shade" hidden></div>
+  <div class="requester" id="req" hidden>
+    <div class="req-title"><span class="t" id="req-title" data-ink="#000000"><span class="raw">About</span></span></div>
+    <div class="req-body" id="req-body"></div>
+    <button type="button" class="action" id="req-ok"><span class="t" data-ink="#000000"><span class="raw">OK</span></span></button>
+  </div>
+</div>
+<script>
+(function () {
+  "use strict";
+
+  var U = 2;
+  var GLYPH_W = 8;
+  var GLYPH_H = 16;
+  var ICON = 32;
+  var COL = 104;
+  var ROW = 64;
+  var KEY = "scumm-portal-wb13";
+  var atlas = new Image();
+  var icons = [];
+  var scrollX = 0;
+  var scrollY = 0;
+  var savedGeom = null;
+  var dragPot = null;
+
+  var PENS = { K: "#000000", W: "#FFFFFF", O: "#FF8800", B: "#0055AA" };
+  var COMP = {
+    "0,0,0": [255, 255, 255],
+    "255,255,255": [0, 0, 0],
+    "255,136,0": [0, 85, 170],
+    "0,85,170": [255, 136, 0]
+  };
+
+  var ICONS = {
+    disk: [
+      "................",
+      ".KKKKKKKKKKKKK..",
+      ".KWWWWWWWWWWWK..",
+      ".KWOOOOOOOOOWK..",
+      ".KWOOOOOOOOOWK..",
+      ".KWWWWWWWWWWWK..",
+      ".KWWWWWWWWWWWK..",
+      ".KWWWWWWWWWWWK..",
+      ".KWKKKKKKKKKWK..",
+      ".KWWWWWWWWWWWK..",
+      ".KKKKKKKKKKKKK..",
+      ".KKWWWWWWWWWWK..",
+      ".KKWWWWWWWWWWK..",
+      ".KKKKKKKKKKKKK..",
+      "................",
+      "................"
+    ],
+    jellyfin: [
+      "................",
+      "..KKKKKKKKKKKK..",
+      "..KWWWWWWWWWWK..",
+      "..KWBOOOOOOBWK..",
+      "..KWBOOOOOOBWK..",
+      "..KWBOOOOOOBWK..",
+      "..KWWWWWWWWWWK..",
+      "..KKKKKKKKKKKK..",
+      "......KKKK......",
+      "......KKKK......",
+      "....KKKKKKKK....",
+      "................",
+      "................",
+      "................",
+      "................",
+      "................"
+    ],
+    cockpit: [
+      "................",
+      "..KKKK....KKKK..",
+      "..KWWK....KWWK..",
+      "..KWWK....KWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWK....KWWK..",
+      "..KOOK....KOOK..",
+      "..KOOK....KOOK..",
+      "..KWWK....KWWK..",
+      "..KKKK....KKKK..",
+      "................",
+      "...KKKKKKKKKK...",
+      "...KWWWWWWWWK...",
+      "...KKKKKKKKKK...",
+      "................",
+      "................"
+    ],
+    portainer: [
+      "................",
+      ".....KKKKKK.....",
+      "...KKOOOOOOKK...",
+      "...KKOOKOOOKK...",
+      "...KKKKKKKKKK...",
+      "...KKWKKKKWKK...",
+      "...KKWKKKKWKK...",
+      "...KKWKKKKWKK...",
+      "...KKWKKKKWKK...",
+      "...KKKKKKKKKK...",
+      "................",
+      "................",
+      "................",
+      "................",
+      "................",
+      "................"
+    ],
+    qbit: [
+      "................",
+      ".......KK.......",
+      ".......KK.......",
+      ".......KK.......",
+      ".....KKKKKK.....",
+      ".....KKKKKK.....",
+      ".......KK.......",
+      ".......KK.......",
+      "................",
+      "..KKKKKKKKKKKK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWOOOOOOWWK..",
+      "..KKKKKKKKKKKK..",
+      "................",
+      "................"
+    ],
+    prowlarr: [
+      "................",
+      ".......KK.......",
+      ".......KK.......",
+      "....KK.KK.KK....",
+      ".....K....K.....",
+      "..KK...KK...KK..",
+      "..KW...KK...WK..",
+      ".KKKKKK..KKKKKK.",
+      "..KW...KK...WK..",
+      "..KK...KK...KK..",
+      ".....K....K.....",
+      "....KK.KK.KK....",
+      ".......KK.......",
+      ".......KK.......",
+      "......KOOK......",
+      "................"
+    ],
+    sonarr: [
+      "..KKKKKKKKKKKK..",
+      "..KOOOOOOOOOOK..",
+      "..KKKKKKKKKKKK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWKWWWWKWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWWWWWWWWWK..",
+      "..KKKKKKKKKKKK..",
+      "................",
+      "....KKKKKKKKKK..",
+      "....KWWWWWWWWK..",
+      "....KWWKKKKWWK..",
+      "....KWWWWWWWWK..",
+      "....KKKKKKKKKK..",
+      "................"
+    ],
+    radarr: [
+      ".K.K.K.K.K.K.K.K",
+      "KKKKKKKKKKKKKKKK",
+      "KKWWKKKWWKKKWWKK",
+      "KKWWKKKWWKKKWWKK",
+      "KKWWOOKWWOOKWWKK",
+      "KKKKKKKKKKKKKKKK",
+      "KKWWKKKWWKKKWWKK",
+      "KKWWKKKWWKKKWWKK",
+      "KKWWOOKWWOOKWWKK",
+      "KKKKKKKKKKKKKKKK",
+      ".K.K.K.K.K.K.K.K",
+      "................",
+      "................",
+      "................",
+      "................",
+      "................"
+    ],
+    lidarr: [
+      "................",
+      ".........KKKK...",
+      ".........KKKK...",
+      "...........KK...",
+      ".....KKKKKKKO...",
+      ".....KKKKKKKO...",
+      ".....KK...KK....",
+      ".....KK...KK....",
+      ".....KK...KK....",
+      "...KKKKKK.KK....",
+      "...KKKKKK.KK....",
+      "...KK..KK.......",
+      "...KKKKKK.......",
+      "...KKKKKK.......",
+      "................",
+      "................"
+    ],
+    bazarr: [
+      "..KKKKKKKKKKKK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWKKKKKKWWK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWWWKKWWWWK..",
+      "..KWWWWKKWWWWK..",
+      "..KWWWWWWWWWWK..",
+      "..KKKKKKKKKKKK..",
+      "................",
+      "................",
+      "................",
+      "................"
+    ],
+    plex: [
+      "................",
+      "..KKKKKKKKKKKK..",
+      "..KWWWWWWWWWWK..",
+      "..KWWKKWWWWWWK..",
+      "..KWWKKKWWWWWK..",
+      "..KWWKKKKWWWWK..",
+      "..KWWKKKWWWWWK..",
+      "..KWWKKWWWWWWK..",
+      "..KWWWWWWWWWWK..",
+      "..KKKKKKKKKKKK..",
+      "......KKKK......",
+      "....KKKKKKKK....",
+      "................",
+      "................",
+      "................",
+      "................"
+    ],
+    samba: [
+      "................",
+      "...KKKK.........",
+      "..KWWWWKKKKKKK..",
+      ".KWWWWWWWWWWWWK.",
+      ".KWWWWWWWWWWWWK.",
+      ".KWWOOOOOOOWWWK.",
+      ".KWWOOOOOOOWWWK.",
+      ".KWWWWWWWWWWWWK.",
+      ".KWWWWWWWWWWWWK.",
+      ".KKKKKKKKKKKKKK.",
+      "................",
+      "................",
+      "................",
+      "................",
+      "................",
+      "................"
+    ]
+  };
+
+  function dpr() {
+    return (window.devicePixelRatio || 1) >= 1.5 ? 2 : 1;
+  }
+
+  function host() {
+    var h = location.hostname;
+    if (h) return h;
+    return "fandango3.local";
+  }
+
+  function px(n) { return (n * U) + "px"; }
+
+  function glyphIndex(ch) {
+    var c = ch.charCodeAt(0);
+    if (c < 32 || c > 126) return 0;
+    return c - 32;
+  }
+
+  function paintText(canvas) {
+    var text = canvas.dataset.text || "";
+    var btn = canvas.closest(".drop button");
+    var menu = canvas.closest(".menu");
+    var color = canvas.dataset.ink || "#000000";
+    if (btn && !btn.disabled && btn.matches(":hover")) color = "#FFFFFF";
+    else if (!btn && menu && (menu.matches(":hover") || menu.classList.contains("open"))) color = "#FFFFFF";
+    var ratio = dpr();
+    var w = Math.max(1, text.length) * GLYPH_W * U;
+    var h = GLYPH_H * U;
+    canvas.width = w * ratio;
+    canvas.height = h * ratio;
+    canvas.style.width = w + "px";
+    canvas.style.height = h + "px";
+    var ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = "source-over";
+    for (var i = 0; i < text.length; i++) {
+      var idx = glyphIndex(text.charAt(i));
+      ctx.drawImage(
+        atlas,
+        idx * GLYPH_W, 0, GLYPH_W, GLYPH_H,
+        i * GLYPH_W * U * ratio, 0, GLYPH_W * U * ratio, GLYPH_H * U * ratio
+      );
+    }
+    ctx.globalCompositeOperation = "source-in";
+    ctx.fillStyle = color;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    ctx.globalCompositeOperation = "source-over";
+    if (btn && btn.disabled) ghost(canvas);
+  }
+
+  function ghost(canvas) {
+    var ctx = canvas.getContext("2d");
+    var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    var d = img.data;
+    for (var y = 0; y < canvas.height; y++) {
+      for (var x = 0; x < canvas.width; x++) {
+        if (((x + y) & 1) === 0) d[(y * canvas.width + x) * 4 + 3] = 0;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function bake(el) {
+    var raw = el.querySelector(".raw");
+    if (!raw || el.querySelector("canvas.tx")) return;
+    var canvas = document.createElement("canvas");
+    canvas.className = "tx";
+    canvas.dataset.text = raw.textContent;
+    canvas.dataset.ink = el.dataset.ink || "#000000";
+    canvas.setAttribute("aria-hidden", "true");
+    el.appendChild(canvas);
+    paintText(canvas);
+  }
+
+  function paintGlyph(ic) {
+    var rows = ICONS[ic.icon];
+    var canvas = ic.glyph;
+    var ratio = dpr();
+    var cell = ICON / 16;
+    var size = ICON * U;
+    canvas.width = size * ratio;
+    canvas.height = size * ratio;
+    canvas.style.width = size + "px";
+    canvas.style.height = size + "px";
+    var ctx = canvas.getContext("2d");
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (var y = 0; y < 16; y++) {
+      for (var x = 0; x < 16; x++) {
+        var pen = PENS[rows[y].charAt(x)];
+        if (!pen) continue;
+        ctx.fillStyle = pen;
+        ctx.fillRect(x * cell * U * ratio, y * cell * U * ratio, cell * U * ratio, cell * U * ratio);
+      }
+    }
+    if (!ic.selected) return;
+    var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    var d = img.data;
+    for (var i = 0; i < d.length; i += 4) {
+      if (d[i + 3] < 128) continue;
+      var c = COMP[d[i] + "," + d[i + 1] + "," + d[i + 2]];
+      if (!c) continue;
+      d[i] = c[0];
+      d[i + 1] = c[1];
+      d[i + 2] = c[2];
+    }
+    ctx.putImageData(img, 0, 0);
+  }
+
+  function syncLabel(ic) {
+    var canvas = ic.text.querySelector("canvas.tx");
+    var ink = ic.selected ? "#FFFFFF" : "#000000";
+    ic.text.dataset.ink = ink;
+    if (canvas) {
+      canvas.dataset.ink = ink;
+      paintText(canvas);
+    }
+    var bg = "transparent";
+    if (ic.selected) bg = ic.parent === "desk" ? "#FF8800" : "#000000";
+    ic.el.querySelector(".label").style.background = bg;
+  }
+
+  function placeOne(ic) {
+    ic.el.style.left = px(ic.x);
+    ic.el.style.top = px(ic.y);
+    ic.el.style.width = px(ic.w);
+  }
+
+  function contentSize() {
+    var w = 0;
+    var h = 0;
+    icons.forEach(function (ic) {
+      if (ic.parent !== "win") return;
+      if (ic.x + ic.w > w) w = ic.x + ic.w;
+      if (ic.y + ic.h > h) h = ic.y + ic.h;
+    });
+    return { w: w + 8, h: h + 8 };
+  }
+
+  function updateScroll() {
+    var view = document.getElementById("view");
+    var win = document.getElementById("win");
+    if (win.hidden) return;
+    var content = contentSize();
+    var viewW = view.clientWidth / U;
+    var viewH = view.clientHeight / U;
+    var maxX = Math.max(0, content.w - viewW);
+    var maxY = Math.max(0, content.h - viewH);
+    if (scrollX > maxX) scrollX = maxX;
+    if (scrollY > maxY) scrollY = maxY;
+    if (scrollX < 0) scrollX = 0;
+    if (scrollY < 0) scrollY = 0;
+    document.getElementById("layer").style.transform =
+      "translate(" + px(-scrollX) + "," + px(-scrollY) + ")";
+    layoutPot(document.getElementById("vpot"), document.getElementById("vscroll"), content.h, viewH, scrollY, true);
+    layoutPot(document.getElementById("hpot"), document.getElementById("hscroll"), content.w, viewW, scrollX, false);
+  }
+
+  function layoutPot(pot, trough, content, view, scroll, vertical) {
+    var span = vertical ? trough.clientHeight : trough.clientWidth;
+    var maxScroll = Math.max(0, content - view);
+    var knob = maxScroll <= 0 || view <= 0 ? span : Math.max(12 * U, Math.round(span * (view / content)));
+    if (knob > span) knob = span;
+    var travel = Math.max(0, span - knob);
+    var pos = maxScroll ? Math.round((scroll / maxScroll) * travel) : 0;
+    if (vertical) {
+      pot.style.top = pos + "px";
+      pot.style.height = knob + "px";
+    } else {
+      pot.style.left = pos + "px";
+      pot.style.width = knob + "px";
+    }
+    pot.dataset.travel = String(travel);
+    pot.dataset.max = String(maxScroll);
+    pot.dataset.knob = String(knob);
+  }
+
+  function selected() {
+    return icons.filter(function (ic) { return ic.selected; });
+  }
+
+  function clearSel(parent) {
+    icons.forEach(function (ic) {
+      if (parent && ic.parent !== parent) return;
+      if (!ic.selected) return;
+      ic.selected = false;
+      syncLabel(ic);
+      paintGlyph(ic);
+    });
+  }
+
+  function selectOnly(target) {
+    icons.forEach(function (ic) {
+      var want = ic === target;
+      if (ic.selected === want) return;
+      ic.selected = want;
+      syncLabel(ic);
+      paintGlyph(ic);
+    });
+  }
+
+  function serviceUrl(ic) {
+    return ic.scheme + "://" + host() + ":" + ic.port + "/";
+  }
+
+  function smbUrl() {
+    return "smb://" + host() + "/media";
+  }
+
+  function showReq(title, lines) {
+    var titleEl = document.getElementById("req-title");
+    titleEl.querySelector(".raw").textContent = title;
+    var tc = titleEl.querySelector("canvas.tx");
+    if (tc) {
+      tc.dataset.text = title;
+      paintText(tc);
+    }
+    var body = document.getElementById("req-body");
+    body.innerHTML = "";
+    lines.forEach(function (line) {
+      var s = document.createElement("span");
+      s.className = "t";
+      s.dataset.ink = "#000000";
+      var raw = document.createElement("span");
+      raw.className = "raw";
+      raw.textContent = line;
+      s.appendChild(raw);
+      body.appendChild(s);
+      bake(s);
+    });
+    document.getElementById("shade").hidden = false;
+    document.getElementById("req").hidden = false;
+    requestAnimationFrame(placeReq);
+  }
+
+  function placeReq() {
+    var req = document.getElementById("req");
+    var screen = document.getElementById("screen");
+    var x = Math.round(((screen.clientWidth - req.offsetWidth) / 2) / U) * U;
+    var y = Math.round(((screen.clientHeight - req.offsetHeight) / 2) / U) * U;
+    if (x < U) x = U;
+    if (y < U) y = U;
+    req.style.left = x + "px";
+    req.style.top = y + "px";
+  }
+
+  function hideReq() {
+    document.getElementById("req").hidden = true;
+    document.getElementById("shade").hidden = true;
+  }
+
+  function activate(ic) {
+    if (ic.id === "fandango") {
+      openWindow();
+      return;
+    }
+    if (ic.samba) {
+      var url = smbUrl();
+      var note = "on screen";
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(url).then(function () {
+          showReq("Samba", [url, "copied"]);
+        }, function () {
+          showReq("Samba", [url, note]);
+        });
+      } else {
+        showReq("Samba", [url, note]);
+      }
+      return;
+    }
+    window.open(serviceUrl(ic), "_blank", "noopener,noreferrer");
+  }
+
+  function openWindow() {
+    var win = document.getElementById("win");
+    if (win.hidden) {
+      win.hidden = false;
+      if (savedGeom) {
+        win.style.left = px(savedGeom.l);
+        win.style.top = px(savedGeom.t);
+        win.style.width = px(savedGeom.w);
+        win.style.height = px(savedGeom.h);
+      } else if (!win.style.width) {
+        win.style.left = px(108);
+        win.style.top = px(4);
+        win.style.width = px(360);
+        win.style.height = px(312);
+      }
+    }
+    requestAnimationFrame(updateScroll);
+  }
+
+  function closeWindow() {
+    document.getElementById("win").hidden = true;
+    clearSel("win");
+  }
+
+  function cleanup() {
+    icons.forEach(function (ic) {
+      ic.x = ic.homeX;
+      ic.y = ic.homeY;
+      placeOne(ic);
+    });
+    scrollX = 0;
+    scrollY = 0;
+    updateScroll();
+  }
+
+  function redraw() {
+    icons.forEach(function (ic) {
+      paintGlyph(ic);
+      syncLabel(ic);
+    });
+    document.querySelectorAll("canvas.tx").forEach(paintText);
+  }
+
+  function snapshot() {
+    var data = { icons: {}, geom: null };
+    icons.forEach(function (ic) {
+      data.icons[ic.id] = { x: ic.x, y: ic.y };
+    });
+    var win = document.getElementById("win");
+    if (!win.hidden) {
+      data.geom = {
+        l: Math.round(win.offsetLeft / U),
+        t: Math.round(win.offsetTop / U),
+        w: Math.round(win.offsetWidth / U),
+        h: Math.round(win.offsetHeight / U)
+      };
+      savedGeom = data.geom;
+    }
+    try {
+      localStorage.setItem(KEY, JSON.stringify(data));
+    } catch (err) {
+      showReq("Snapshot", ["Snapshot failed"]);
+    }
+  }
+
+  function loadSnapshot() {
+    try {
+      var raw = localStorage.getItem(KEY);
+      if (!raw) return;
+      var data = JSON.parse(raw);
+      icons.forEach(function (ic) {
+        var p = data.icons && data.icons[ic.id];
+        if (!p) return;
+        ic.x = p.x;
+        ic.y = p.y;
+        placeOne(ic);
+      });
+      if (data.geom) savedGeom = data.geom;
+    } catch (err) { /* ignore broken snapshot */ }
+  }
+
+  function refreshMenu() {
+    var any = selected().length > 0;
+    var open = !document.getElementById("win").hidden;
+    document.querySelector('[data-act="open"]').disabled = !any;
+    document.querySelector('[data-act="close"]').disabled = !open;
+    document.querySelectorAll("#menus canvas.tx").forEach(paintText);
+  }
+
+  function openMenus() {
+    closeDrops();
+    document.getElementById("bar-title").hidden = true;
+    document.getElementById("menus").hidden = false;
+    refreshMenu();
+  }
+
+  function closeMenus() {
+    closeDrops();
+    document.getElementById("menus").hidden = true;
+    document.getElementById("bar-title").hidden = false;
+  }
+
+  function closeDrops() {
+    document.querySelectorAll(".menu").forEach(function (menu) {
+      menu.classList.remove("open");
+      var drop = menu.querySelector(".drop");
+      if (drop) drop.hidden = true;
+    });
+  }
+
+  function showDrop(menu) {
+    document.querySelectorAll(".menu").forEach(function (other) {
+      var on = other === menu;
+      other.classList.toggle("open", on);
+      var drop = other.querySelector(".drop");
+      if (drop) drop.hidden = !on;
+    });
+    document.querySelectorAll("#menus canvas.tx").forEach(paintText);
+  }
+
+  function runAct(act) {
+    closeMenus();
+    if (act === "open") selected().forEach(activate);
+    else if (act === "close") closeWindow();
+    else if (act === "cleanup") cleanup();
+    else if (act === "redraw") redraw();
+    else if (act === "snapshot") snapshot();
+    else if (act === "version") showReq("Version", ["scumm-portal", "Workbench release 1.3", "fandango3.local", "murray.local"]);
+    else if (act === "lasterr") showReq("Last Error", ["No error"]);
+  }
+
+  function onIconDown(e, ic) {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.shiftKey) {
+      ic.selected = !ic.selected;
+      syncLabel(ic);
+      paintGlyph(ic);
+    } else if (!ic.selected) {
+      selectOnly(ic);
+    }
+    var sx = e.clientX;
+    var sy = e.clientY;
+    var moved = false;
+    var starts = selected().map(function (item) {
+      return { ic: item, x: item.x, y: item.y };
+    });
+    function move(ev) {
+      var dx = Math.round((ev.clientX - sx) / U);
+      var dy = Math.round((ev.clientY - sy) / U);
+      if (Math.abs(ev.clientX - sx) > 3 || Math.abs(ev.clientY - sy) > 3) moved = true;
+      if (!moved) return;
+      starts.forEach(function (s) {
+        s.ic.x = Math.max(0, s.x + dx);
+        s.ic.y = Math.max(0, s.y + dy);
+        placeOne(s.ic);
+      });
+      updateScroll();
+    }
+    function up() {
+      window.removeEventListener("pointermove", move);
+      window.removeEventListener("pointerup", up);
+      if (moved) return;
+      var now = Date.now();
+      if (ic.lastClick && now - ic.lastClick < 400) {
+        ic.lastClick = 0;
+        activate(ic);
+      } else {
+        ic.lastClick = now;
+      }
+    }
+    window.addEventListener("pointermove", move);
+    window.addEventListener("pointerup", up);
+  }
+
+  function makeIcon(spec) {
+    var el = document.createElement("div");
+    el.className = "icon";
+    var glyph = document.createElement("canvas");
+    glyph.className = "glyph";
+    el.appendChild(glyph);
+    var label = document.createElement("div");
+    label.className = "label";
+    var text = document.createElement("span");
+    text.className = "t";
+    text.dataset.ink = "#000000";
+    var raw = document.createElement("span");
+    raw.className = "raw";
+    raw.textContent = spec.label;
+    text.appendChild(raw);
+    label.appendChild(text);
+    el.appendChild(label);
+    spec.el = el;
+    spec.glyph = glyph;
+    spec.text = text;
+    spec.selected = false;
+    spec.lastClick = 0;
+    var parent = spec.parent === "desk"
+      ? document.getElementById("desk-icons")
+      : document.getElementById("layer");
+    parent.appendChild(el);
+    bake(text);
+    paintGlyph(spec);
+    placeOne(spec);
+    el.addEventListener("pointerdown", function (e) { onIconDown(e, spec); });
+    icons.push(spec);
+  }
+
+  function bindPot(pot, vertical) {
+    pot.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var travel = parseFloat(pot.dataset.travel || "0");
+      var maxScroll = parseFloat(pot.dataset.max || "0");
+      if (travel <= 0 || maxScroll <= 0) return;
+      var start = vertical ? e.clientY : e.clientX;
+      var origin = vertical ? scrollY : scrollX;
+      function move(ev) {
+        var delta = (vertical ? ev.clientY : ev.clientX) - start;
+        var next = origin + (delta / travel) * maxScroll;
+        if (next < 0) next = 0;
+        if (next > maxScroll) next = maxScroll;
+        if (vertical) scrollY = next;
+        else scrollX = next;
+        updateScroll();
+      }
+      function up() {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      }
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+  }
+
+  function bindTrough(el, vertical) {
+    el.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || e.target.classList.contains("pot")) return;
+      var view = document.getElementById("view");
+      var page = (vertical ? view.clientHeight : view.clientWidth) / U;
+      var pot = vertical ? document.getElementById("vpot") : document.getElementById("hpot");
+      var rect = pot.getBoundingClientRect();
+      var before = vertical ? e.clientY < rect.top : e.clientX < rect.left;
+      if (vertical) scrollY += before ? -page : page;
+      else scrollX += before ? -page : page;
+      updateScroll();
+    });
+  }
+
+  function boot() {
+    Object.keys(ICONS).forEach(function (name) {
+      var rows = ICONS[name];
+      if (rows.length !== 16) throw new Error(name);
+      rows.forEach(function (row) {
+        if (row.length !== 16) throw new Error(name + " " + row.length);
+      });
+    });
+
+    document.documentElement.style.cursor = 'url("pointer.png") 0 0, auto';
+    document.querySelectorAll(".t").forEach(bake);
+
+    makeIcon({
+      id: "fandango",
+      label: "fandango3",
+      icon: "disk",
+      parent: "desk",
+      x: 8,
+      y: 8,
+      w: 80,
+      h: 50,
+      homeX: 8,
+      homeY: 8
+    });
+
+    var tools = [
+      ["jellyfin", "Jellyfin", "jellyfin", "http", 8096],
+      ["cockpit", "Cockpit", "cockpit", "https", 9090],
+      ["portainer", "Portainer", "portainer", "https", 9443],
+      ["qbit", "qBittorrent", "qbit", "http", 8080],
+      ["prowlarr", "Prowlarr", "prowlarr", "http", 9696],
+      ["sonarr", "Sonarr", "sonarr", "http", 8989],
+      ["radarr", "Radarr", "radarr", "http", 7878],
+      ["lidarr", "Lidarr", "lidarr", "http", 8686],
+      ["bazarr", "Bazarr", "bazarr", "http", 6767],
+      ["plex", "Plex", "plex", "http", 32400],
+      ["samba", "Samba", "samba", "", 0]
+    ];
+    tools.forEach(function (row, i) {
+      makeIcon({
+        id: row[0],
+        label: row[1],
+        icon: row[2],
+        parent: "win",
+        scheme: row[3],
+        port: row[4],
+        samba: row[0] === "samba",
+        x: 8 + (i % 3) * COL,
+        y: 8 + Math.floor(i / 3) * ROW,
+        w: COL - 8,
+        h: 52,
+        homeX: 8 + (i % 3) * COL,
+        homeY: 8 + Math.floor(i / 3) * ROW
+      });
+    });
+
+    loadSnapshot();
+
+    var win = document.getElementById("win");
+    var desk = document.getElementById("desk");
+    var titlebar = document.getElementById("titlebar");
+
+    titlebar.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0 || e.target.closest(".gadget")) return;
+      var sx = e.clientX;
+      var sy = e.clientY;
+      var sl = win.offsetLeft;
+      var st = win.offsetTop;
+      function move(ev) {
+        var l = Math.round((sl + ev.clientX - sx) / U) * U;
+        var t = Math.round((st + ev.clientY - sy) / U) * U;
+        if (l < 0) l = 0;
+        if (t < 0) t = 0;
+        var maxL = desk.clientWidth - 48 * U;
+        var maxT = desk.clientHeight - 20 * U;
+        if (l > maxL) l = maxL;
+        if (t > maxT) t = maxT;
+        win.style.left = l + "px";
+        win.style.top = t + "px";
+      }
+      function up() {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      }
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+
+    document.getElementById("sizer").addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      var sx = e.clientX;
+      var sy = e.clientY;
+      var sw = win.offsetWidth;
+      var sh = win.offsetHeight;
+      function move(ev) {
+        var w = Math.round((sw + ev.clientX - sx) / U) * U;
+        var h = Math.round((sh + ev.clientY - sy) / U) * U;
+        if (w < 180 * U) w = 180 * U;
+        if (h < 120 * U) h = 120 * U;
+        win.style.width = w + "px";
+        win.style.height = h + "px";
+        updateScroll();
+      }
+      function up() {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+      }
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+
+    document.getElementById("win-close").addEventListener("click", function (e) {
+      e.stopPropagation();
+      closeWindow();
+    });
+
+    bindPot(document.getElementById("vpot"), true);
+    bindPot(document.getElementById("hpot"), false);
+    bindTrough(document.getElementById("vscroll"), true);
+    bindTrough(document.getElementById("hscroll"), false);
+
+    desk.addEventListener("pointerdown", function (e) {
+      if (e.button !== 0) return;
+      if (e.target.closest(".icon")) return;
+      if (e.target.closest("#win")) {
+        if (!e.target.closest("#layer .icon")) clearSel("win");
+        return;
+      }
+      clearSel("desk");
+    });
+
+    document.getElementById("screen").addEventListener("contextmenu", function (e) {
+      e.preventDefault();
+      if (document.getElementById("menus").hidden) openMenus();
+      else closeMenus();
+    });
+
+    document.getElementById("menus").addEventListener("mouseover", function (e) {
+      var menu = e.target.closest(".menu");
+      if (menu) showDrop(menu);
+    });
+    document.getElementById("menus").addEventListener("mouseout", function (e) {
+      document.querySelectorAll("#menus canvas.tx").forEach(paintText);
+    });
+    document.getElementById("menus").addEventListener("click", function (e) {
+      var btn = e.target.closest("button[data-act]");
+      if (!btn || btn.disabled) return;
+      runAct(btn.dataset.act);
+    });
+    document.addEventListener("mousedown", function (e) {
+      if (e.button !== 0) return;
+      var menus = document.getElementById("menus");
+      if (!menus.hidden && !e.target.closest("#menus")) closeMenus();
+    });
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape") return;
+      closeMenus();
+      hideReq();
+    });
+    document.getElementById("req-ok").addEventListener("click", hideReq);
+
+    if (location.search.indexOf("open=1") !== -1) openWindow();
+  }
+
+  atlas.onload = boot;
+  atlas.onerror = function () { document.title = "ATLAS-FAIL"; };
+  atlas.src = "topaz-atlas.png";
+})();
+</script>
+</body>
+</html>

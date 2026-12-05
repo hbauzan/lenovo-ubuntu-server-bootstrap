@@ -1,0 +1,19 @@
+# scumm-portal — TLS interno. La CA vive en el volumen /data, no en tmpfs.
+# :80 solo redirige. Este archivo no se carga junto con Caddyfile.acme:
+# al pasar a TLS_MODE=acme el proceso usa el otro archivo y :80 queda
+# libre para el HTTP-01. Sin HSTS: el certificado todavía no es público.
+{
+	auto_https off
+	admin off
+	skip_install_trust
+}
+
+:80 {
+	redir https://{host}{uri} 301
+}
+
+:443 {
+	tls internal
+	root * /srv
+	file_server
+}

@@ -1,0 +1,13 @@
+# scumm-portal — TLS público opt-in (threepwood.uy u otro PORTAL_DOMAIN).
+# Un .local no puede completar ACME. Este archivo reemplaza al interno:
+# Caddy abre :80 para HTTP-01 y redirige el resto a HTTPS. Sin HSTS
+# hasta que un humano lo pida con el certificado público ya en uso.
+{
+	admin off
+}
+
+{$PORTAL_DOMAIN} {
+	tls {$ACME_EMAIL}
+	root * /srv
+	file_server
+}

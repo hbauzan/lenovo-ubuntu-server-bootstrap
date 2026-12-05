@@ -329,6 +329,9 @@ create_directory_structure() {
     "${STACK_DIR}/config/bazarr"
     "${STACK_DIR}/config/recyclarr"
     "${STACK_DIR}/config/samba"
+    "${STACK_DIR}/config/scumm-portal"
+    "${STACK_DIR}/config/scumm-portal/data"
+    "${STACK_DIR}/config/scumm-portal/config"
     "${MEDIA_ROOT}"
     "${MEDIA_ROOT}/torrents"
     "${MEDIA_ROOT}/torrents/movies"
@@ -399,7 +402,7 @@ deploy_media_stack_files() {
   fi
 
   if is_dry_run; then
-    log_dry "Desplegaría docker-compose.yml, docker-compose.lenovo.yml, recyclarr.yml y .env en ${STACK_DIR}."
+    log_dry "Desplegaría docker-compose.yml, docker-compose.lenovo.yml, scumm-portal/, recyclarr.yml y .env en ${STACK_DIR}."
     return 0
   fi
 
@@ -414,6 +417,17 @@ deploy_media_stack_files() {
     fi
   done
   log_ok "Plantillas Compose desplegadas en ${STACK_DIR}."
+
+  # scumm-portal es código del borde, no config del operador. Cada [1] lo
+  # refresca. La CA queda en CONFIG_ROOT/scumm-portal y este rm no la toca.
+  if [[ -d "${src_stack}/scumm-portal" ]]; then
+    rm -rf "${STACK_DIR}/scumm-portal"
+    cp -a "${src_stack}/scumm-portal" "${STACK_DIR}/scumm-portal"
+    chown -R "${uid}:${gid}" "${STACK_DIR}/scumm-portal"
+    find "${STACK_DIR}/scumm-portal" -type d -exec chmod 0755 {} +
+    find "${STACK_DIR}/scumm-portal" -type f -exec chmod 0644 {} +
+    log_ok "scumm-portal desplegado en ${STACK_DIR}/scumm-portal (Caddyfiles + Workbench)."
+  fi
 
   # Copiar recyclarr.yml sin pisar si el usuario ya lo personalizó
   if [[ -f "${src_stack}/recyclarr/recyclarr.yml" ]]; then

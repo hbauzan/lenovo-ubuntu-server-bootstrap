@@ -1,0 +1,43 @@
+Topaz a500 — Workbench portal font
+
+Source: https://github.com/rewtnull/amigafonts
+Pack: Multi Platform Amiga Fonts v1.02 (TrueSchool / dMG)
+
+Upstream legal notice
+---------------------
+These fonts are released under the GPL-FE license:
+
+https://www.gnu.org/licenses/gpl-faq.html#FontException
+
+Topaz is © Amiga, Inc.
+The ttf, fon, eot, raw and psf v1/v2 conversions of Topaz are © dMG / t!s^dS!.
+
+GNU Font Exception
+------------------
+As a special exception, if you create a document which uses this font, and
+embed this font or unaltered portions of this font into the document, this
+font does not by itself cause the resulting document to be covered by the
+GNU General Public License. This exception does not however invalidate any
+other reasons why the document might be covered by the GNU General Public
+License. If you modify this font, you may extend this exception to your
+version of the font, but you are not obligated to do so. If you do not wish
+to do so, delete this exception statement from your version.
+
+The full GPL text is published by the Free Software Foundation:
+https://www.gnu.org/licenses/gpl-3.0.txt
+Upstream names the license "GPL-FE" and does not pin a GPL version in the
+README. This tree does not relicense the font.
+
+What is in this directory
+-------------------------
+Topaz_a500_v1.0.ttf
+    Unmodified file from rewtnull/amigafonts (identical bytes).
+    sha256: 1bc35eb880c3b35bc66e16f89f30d5a31163a5d5b11a351cba49b537223b2791
+
+What is not a second font
+-------------------------
+../site/topaz-atlas.png is not a redraw and it is not the Commodore ROM
+under another name. It is a 1-bit raster of the upstream PSF2
+Topaz_a500_v1.0 (8×16, Amiga aspect: the PSF already stores the tall
+pixel, so the atlas does not double the rows again). Glyphs U+0020
+through U+007E, 95 cells in one horizontal strip. Glyph bits were copied.
