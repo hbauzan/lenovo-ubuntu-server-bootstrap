@@ -22,9 +22,9 @@ curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootst
 
 ### Qué hace al arrancar
 1. **Autocuración previa:** adquiere lock exclusivo (`flock`) y repara cualquier `dpkg`/`apt` cortado (`dpkg --configure -a` + `apt-get install -f -y`).
-2. **Tablero "Dónde Estamos":** inspecciona el estado real de los 8 bloques (`[HECHO]`, `[PENDIENTE]`, `[REPARAR]`, `[LEGACY]`).
+2. **Tablero "Dónde Estamos":** inspecciona el estado real de los 9 bloques (`base-packages` + `00`..`07`: `[HECHO]`, `[PENDIENTE]`, `[REPARAR]`, `[LEGACY]`).
 3. **Selector de modo (si detecta instalación previa):**
-   * **`[0] Modo Catalejo` (`--info` / default si los 8/8 módulos están en `HECHO`):** solo lectura; reconstruye y muestra en vivo todos los accesos, puertos, credenciales (`.env`), estado del cableado `*arr`, hardware y backups sin modificar nada.
+   * **`[0] Modo Catalejo` (`--info` / default si los 9/9 bloques están en `HECHO`):** solo lectura; reconstruye y muestra en vivo todos los accesos, puertos, credenciales (`.env`), estado del cableado `*arr`, hardware y backups sin modificar nada.
    * **`[1] Modo Plaga Inmortal` (default si falta algo por instalar/reparar):** repara/actualiza lo que falte, retira el viejo `media-base`, migra pelis/series viejas por rename atómico y **conserva tu `.env` y configs**.
    * **`[2] Modo Caldero Vudú` (`--fresh-configs`):** wipea contenedores, configs y `.env` viejos y re-arma/re-cablea todo de cero **conservando intactas tus pelis/series en `/srv/media`**.
    * **`[3] Modo Pollo Diablo` (`--wipe-all --confirm-bigwhoop`):** wipea TODO (configs + `/srv/media`) previa confirmación explícita `BIGWHOOP`.
@@ -47,6 +47,12 @@ curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootst
 
 # Cambiar el usuario/contraseña único de todas las apps y SMB sin borrar tus configs
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --preserve --from 04 --set-credentials
+
+# Solo sincronizar paquetes base faltantes (red/diagnóstico/core, sin tocar Docker ni configs)
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --packages-only
+
+# Simular sincronización de paquetes base sin mutar el sistema
+curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --packages-only --dry-run
 
 # Solo correr la auditoría read-only
 curl -fsSL https://raw.githubusercontent.com/hbauzan/lenovo-ubuntu-server-bootstrap/main/murrayplagaimortal.sh | sudo bash -s -- --audit-only

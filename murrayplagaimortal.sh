@@ -42,6 +42,7 @@ readonly BASE_PACKAGES=(
   sqlite3
   iw
   avahi-daemon
+  avahi-utils
   rclone
   ntfs-3g
   exfatprogs
@@ -52,6 +53,26 @@ readonly BASE_PACKAGES=(
   iotop
   ncdu
   lvm2
+  # Red, diagnóstico L1-L7 y reparación SSH sin NetworkManager ni X11
+  net-tools
+  iproute2
+  bind9-dnsutils
+  traceroute
+  mtr-tiny
+  iputils-arping
+  netcat-openbsd
+  socat
+  tcpdump
+  ethtool
+  lsof
+  iftop
+  nethogs
+  iperf3
+  nmap
+  whois
+  pciutils
+  usbutils
+  tmux
 )
 
 readonly MODULES=(
@@ -73,6 +94,7 @@ SKIP_STACK="${SKIP_STACK:-0}"
 SKIP_WIRE="${SKIP_WIRE:-0}"
 AUDIT_ONLY=0
 INFO_ONLY=0
+PACKAGES_ONLY=0
 declare -a INFO_ARGS=()
 PREFLIGHT_ALL_DONE=0
 ONLY_MODULE=""
@@ -111,6 +133,7 @@ Control de ejecución:
   --from <NN>                Reanuda desde el módulo NN en adelante (ej: --from 04)
   --skip-stack               No ejecuta 'docker compose up -d' ni cableado API
   --skip-wire                Levanta contenedores pero omite scripts/wire-arr-stack.sh
+  --packages-only            Solo instala/sincroniza BASE_PACKAGES faltantes y sale (sin tocar Docker/configs)
   --audit-only               Solo corre la auditoría read-only y sale
   --non-interactive          No pregunta en /dev/tty (usa modo preserve por defecto)
   -h, --help                 Muestra esta ayuda
@@ -154,6 +177,9 @@ parse_args() {
       --audit-only)
         AUDIT_ONLY=1
         ;;
+      --packages-only)
+        PACKAGES_ONLY=1
+        ;;
       --info|--status)
         INFO_ONLY=1
         ;;
@@ -180,6 +206,17 @@ parse_args() {
     esac
     shift
   done
+
+  if [[ "${PACKAGES_ONLY}" -eq 1 ]]; then
+    if [[ "${INFO_ONLY}" -eq 1 || "${AUDIT_ONLY}" -eq 1 || -n "${ONLY_MODULE}" || -n "${FROM_MODULE}" ]]; then
+      _boot_log "ERROR" "--packages-only no puede combinarse con --info, --audit-only, --only ni --from."
+      exit 1
+    fi
+    if [[ "${MURRAY_REINSTALL_MODE}" == "fresh-configs" || "${MURRAY_REINSTALL_MODE}" == "wipe-all" ]]; then
+      _boot_log "ERROR" "--packages-only no puede combinarse con --fresh-configs ni --wipe-all."
+      exit 1
+    fi
+  fi
 }
 
 pre_require_root_and_ubuntu() {
@@ -245,17 +282,24 @@ bootstrap_git_and_repo() {
   BOOTSTRAP_ROOT="${TMP_WORKDIR}/repo"
 }
 
-install_base_packages() {
-  local -a missing=()
+missing_base_packages() {
   local pkg
   for pkg in "${BASE_PACKAGES[@]}"; do
     if ! is_pkg_installed "${pkg}"; then
-      missing+=("${pkg}")
+      printf '%s\n' "${pkg}"
     fi
   done
+}
+
+install_base_packages() {
+  local -a missing=()
+  local pkg
+  while IFS= read -r pkg; do
+    [[ -n "${pkg}" ]] && missing+=("${pkg}")
+  done < <(missing_base_packages)
 
   if [[ "${#missing[@]}" -eq 0 ]]; then
-    log_ok "Todos los paquetes base mínimos ya están instalados."
+    log_ok "Todos los paquetes base mínimos ya están instalados (${#BASE_PACKAGES[@]}/${#BASE_PACKAGES[@]})."
     return 0
   fi
 
@@ -278,6 +322,23 @@ install_base_packages() {
 probe_status() {
   local tag="$1"
   case "${tag}" in
+    base)
+      local -a missing_pkgs=()
+      local pkg
+      while IFS= read -r pkg; do
+        [[ -n "${pkg}" ]] && missing_pkgs+=("${pkg}")
+      done < <(missing_base_packages)
+      if [[ "${#missing_pkgs[@]}" -eq 0 ]]; then
+        printf 'HECHO|%s/%s paquetes base instalados' "${#BASE_PACKAGES[@]}" "${#BASE_PACKAGES[@]}"
+      else
+        local preview
+        preview="$(join_spaces "${missing_pkgs[@]:0:5}")"
+        if [[ "${#missing_pkgs[@]}" -gt 5 ]]; then
+          preview+=" (+$(( ${#missing_pkgs[@]} - 5 )) más)"
+        fi
+        printf 'PENDIENTE|faltan %s/%s (%s)' "${#missing_pkgs[@]}" "${#BASE_PACKAGES[@]}" "${preview}"
+      fi
+      ;;
     00)
       if command -v vgs >/dev/null 2>&1; then
         local free_ext
@@ -356,6 +417,7 @@ print_preflight_dashboard() {
     "Host: $(hostname -f 2>/dev/null || hostname) | RAM: $(free -h | awk '/^Mem:/ {print $2}') | /: $(df -h / | awk 'NR==2 {print $2 " (" $5 " usado)"}') | Usuario: ${TARGET_USER:-root}"
 
   local -a rows=(
+    "base:base-packages      "
     "00:00-storage-lvm     "
     "01:01-remove-snaps    "
     "02:02-disable-bloat   "
@@ -412,9 +474,9 @@ choose_reinstall_mode() {
   local tag_0="" tag_1=" (Recomendado)"
   if [[ "${PREFLIGHT_ALL_DONE}" -eq 1 ]]; then
     default_choice="0"
-    tag_0=" (Recomendado — todo 8/8 HECHO)"
+    tag_0=" (Recomendado — todo 9/9 HECHO)"
     tag_1=""
-    log_section "SISTEMA OPERATIVO (8/8 HECHO) — ELEGÍ QUÉ QUERÉS HACER" \
+    log_section "SISTEMA OPERATIVO (9/9 HECHO) — ELEGÍ QUÉ QUERÉS HACER" \
       "Todo figura instalado y corriendo. Enter muestra la ficha completa sin modificar nada:"
   else
     log_section "INSTALACIÓN PREVIA DETECTADA — ELEGÍ TU DESTINO" \
@@ -772,6 +834,13 @@ main() {
 
   if [[ "${AUDIT_ONLY}" -eq 1 ]]; then
     bash "${BOOTSTRAP_ROOT}/scripts/audit.sh"
+    exit $?
+  fi
+
+  if [[ "${PACKAGES_ONLY}" -eq 1 ]]; then
+    log_section "SINCRONIZACIÓN DE PAQUETES BASE (--packages-only)" \
+      "Instalando únicamente paquetes base faltantes sin tocar Docker, configs ni firewall (dry_run=${DRY_RUN})"
+    install_base_packages
     exit $?
   fi
 
