@@ -73,6 +73,7 @@
     </div>
   </div>
 </div>
+<script src="icons.js"></script>
 <script>
 (function () {
   "use strict";
@@ -80,9 +81,8 @@
   var U = 2;
   var GLYPH_W = 8;
   var GLYPH_H = 16;
-  var ICON = 32;
   var COL = 104;
-  var ROW = 64;
+  var ROW = 52;
   var KEY = "scumm-portal-wb13";
   var atlas = new Image();
   var icons = [];
@@ -90,233 +90,6 @@
   var scrollY = 0;
   var savedGeom = null;
   var busyTimer = 0;
-
-  var PENS = { K: "#000000", W: "#FFFFFF", O: "#FF8800", B: "#0055AA" };
-  var COMP = {
-    "0,0,0": [255, 255, 255],
-    "255,255,255": [0, 0, 0],
-    "255,136,0": [0, 85, 170],
-    "0,85,170": [255, 136, 0]
-  };
-
-  var ICONS = {
-    disk: [
-      "................",
-      ".KKKKKKKKKKKKK..",
-      ".KWWWWWWWWWWWK..",
-      ".KWOOOOOOOOOWK..",
-      ".KWOOOOOOOOOWK..",
-      ".KWWWWWWWWWWWK..",
-      ".KWWWWWWWWWWWK..",
-      ".KWWWWWWWWWWWK..",
-      ".KWKKKKKKKKKWK..",
-      ".KWWWWWWWWWWWK..",
-      ".KKKKKKKKKKKKK..",
-      ".KKWWWWWWWWWWK..",
-      ".KKWWWWWWWWWWK..",
-      ".KKKKKKKKKKKKK..",
-      "................",
-      "................"
-    ],
-    jellyfin: [
-      "................",
-      "..KKKKKKKKKKKK..",
-      "..KWWWWWWWWWWK..",
-      "..KWBOOOOOOBWK..",
-      "..KWBOOOOOOBWK..",
-      "..KWBOOOOOOBWK..",
-      "..KWWWWWWWWWWK..",
-      "..KKKKKKKKKKKK..",
-      "......KKKK......",
-      "......KKKK......",
-      "....KKKKKKKK....",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................"
-    ],
-    cockpit: [
-      "................",
-      "..KKKK....KKKK..",
-      "..KWWK....KWWK..",
-      "..KWWK....KWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWK....KWWK..",
-      "..KOOK....KOOK..",
-      "..KOOK....KOOK..",
-      "..KWWK....KWWK..",
-      "..KKKK....KKKK..",
-      "................",
-      "...KKKKKKKKKK...",
-      "...KWWWWWWWWK...",
-      "...KKKKKKKKKK...",
-      "................",
-      "................"
-    ],
-    portainer: [
-      "................",
-      ".....KKKKKK.....",
-      "...KKOOOOOOKK...",
-      "...KKOOKOOOKK...",
-      "...KKKKKKKKKK...",
-      "...KKWKKKKWKK...",
-      "...KKWKKKKWKK...",
-      "...KKWKKKKWKK...",
-      "...KKWKKKKWKK...",
-      "...KKKKKKKKKK...",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................"
-    ],
-    qbit: [
-      "................",
-      ".......KK.......",
-      ".......KK.......",
-      ".......KK.......",
-      ".....KKKKKK.....",
-      ".....KKKKKK.....",
-      ".......KK.......",
-      ".......KK.......",
-      "................",
-      "..KKKKKKKKKKKK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWOOOOOOWWK..",
-      "..KKKKKKKKKKKK..",
-      "................",
-      "................"
-    ],
-    prowlarr: [
-      "................",
-      ".......KK.......",
-      ".......KK.......",
-      "....KK.KK.KK....",
-      ".....K....K.....",
-      "..KK...KK...KK..",
-      "..KW...KK...WK..",
-      ".KKKKKK..KKKKKK.",
-      "..KW...KK...WK..",
-      "..KK...KK...KK..",
-      ".....K....K.....",
-      "....KK.KK.KK....",
-      ".......KK.......",
-      ".......KK.......",
-      "......KOOK......",
-      "................"
-    ],
-    sonarr: [
-      "..KKKKKKKKKKKK..",
-      "..KOOOOOOOOOOK..",
-      "..KKKKKKKKKKKK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWKWWWWKWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWWWWWWWWWK..",
-      "..KKKKKKKKKKKK..",
-      "................",
-      "....KKKKKKKKKK..",
-      "....KWWWWWWWWK..",
-      "....KWWKKKKWWK..",
-      "....KWWWWWWWWK..",
-      "....KKKKKKKKKK..",
-      "................"
-    ],
-    radarr: [
-      ".K.K.K.K.K.K.K.K",
-      "KKKKKKKKKKKKKKKK",
-      "KKWWKKKWWKKKWWKK",
-      "KKWWKKKWWKKKWWKK",
-      "KKWWOOKWWOOKWWKK",
-      "KKKKKKKKKKKKKKKK",
-      "KKWWKKKWWKKKWWKK",
-      "KKWWKKKWWKKKWWKK",
-      "KKWWOOKWWOOKWWKK",
-      "KKKKKKKKKKKKKKKK",
-      ".K.K.K.K.K.K.K.K",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................"
-    ],
-    lidarr: [
-      "................",
-      ".........KKKK...",
-      ".........KKKK...",
-      "...........KK...",
-      ".....KKKKKKKO...",
-      ".....KKKKKKKO...",
-      ".....KK...KK....",
-      ".....KK...KK....",
-      ".....KK...KK....",
-      "...KKKKKK.KK....",
-      "...KKKKKK.KK....",
-      "...KK..KK.......",
-      "...KKKKKK.......",
-      "...KKKKKK.......",
-      "................",
-      "................"
-    ],
-    bazarr: [
-      "..KKKKKKKKKKKK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWKKKKKKWWK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWWWKKWWWWK..",
-      "..KWWWWKKWWWWK..",
-      "..KWWWWWWWWWWK..",
-      "..KKKKKKKKKKKK..",
-      "................",
-      "................",
-      "................",
-      "................"
-    ],
-    plex: [
-      "................",
-      "..KKKKKKKKKKKK..",
-      "..KWWWWWWWWWWK..",
-      "..KWWKKWWWWWWK..",
-      "..KWWKKKWWWWWK..",
-      "..KWWKKKKWWWWK..",
-      "..KWWKKKWWWWWK..",
-      "..KWWKKWWWWWWK..",
-      "..KWWWWWWWWWWK..",
-      "..KKKKKKKKKKKK..",
-      "......KKKK......",
-      "....KKKKKKKK....",
-      "................",
-      "................",
-      "................",
-      "................"
-    ],
-    samba: [
-      "................",
-      "...KKKK.........",
-      "..KWWWWKKKKKKK..",
-      ".KWWWWWWWWWWWWK.",
-      ".KWWWWWWWWWWWWK.",
-      ".KWWOOOOOOOWWWK.",
-      ".KWWOOOOOOOWWWK.",
-      ".KWWWWWWWWWWWWK.",
-      ".KWWWWWWWWWWWWK.",
-      ".KKKKKKKKKKKKKK.",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................",
-      "................"
-    ]
-  };
 
   function dpr() {
     return (window.devicePixelRatio || 1) >= 1.5 ? 2 : 1;
@@ -403,38 +176,7 @@
   }
 
   function paintGlyph(ic) {
-    var rows = ICONS[ic.icon];
-    var canvas = ic.glyph;
-    var ratio = dpr();
-    var cell = ICON / 16;
-    var size = ICON * U;
-    canvas.width = size * ratio;
-    canvas.height = size * ratio;
-    canvas.style.width = size + "px";
-    canvas.style.height = size + "px";
-    var ctx = canvas.getContext("2d", { willReadFrequently: true });
-    ctx.imageSmoothingEnabled = false;
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-    for (var y = 0; y < 16; y++) {
-      for (var x = 0; x < 16; x++) {
-        var pen = PENS[rows[y].charAt(x)];
-        if (!pen) continue;
-        ctx.fillStyle = pen;
-        ctx.fillRect(x * cell * U * ratio, y * cell * U * ratio, cell * U * ratio, cell * U * ratio);
-      }
-    }
-    if (!ic.selected) return;
-    var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
-    var d = img.data;
-    for (var i = 0; i < d.length; i += 4) {
-      if (d[i + 3] < 128) continue;
-      var c = COMP[d[i] + "," + d[i + 1] + "," + d[i + 2]];
-      if (!c) continue;
-      d[i] = c[0];
-      d[i + 1] = c[1];
-      d[i + 2] = c[2];
-    }
-    ctx.putImageData(img, 0, 0);
+    window.SCUMM.icons.paintIcon(ic.glyph, ic.icon, ic.selected, U, dpr());
   }
 
   function syncLabel(ic) {
@@ -587,6 +329,10 @@
       openWindow();
       return;
     }
+    if (ic.kind === "drawer" || ic.kind === "trashcan" || ic.kind === "clock") {
+      showReq(ic.label, [ic.label + " ready", "Multi-window in Phase 3"]);
+      return;
+    }
     if (ic.samba) {
       var url = smbUrl();
       var note = "on screen";
@@ -619,7 +365,7 @@
       } else if (!win.style.width) {
         win.style.left = px(108);
         win.style.top = px(4);
-        win.style.width = px(360);
+        win.style.width = px(444);
         win.style.height = px(312);
       }
     }
@@ -868,14 +614,7 @@
   }
 
   function boot() {
-    Object.keys(ICONS).forEach(function (name) {
-      var rows = ICONS[name];
-      if (rows.length !== 16) throw new Error(name);
-      rows.forEach(function (row) {
-        if (row.length !== 16) throw new Error(name + " " + row.length);
-      });
-    });
-
+    window.SCUMM.icons.validateIcons();
     document.querySelectorAll(".t").forEach(bake);
 
     makeIcon({
@@ -885,40 +624,47 @@
       parent: "desk",
       x: 8,
       y: 8,
-      w: 80,
-      h: 50,
+      w: 88,
+      h: 46,
       homeX: 8,
       homeY: 8
     });
 
-    var tools = [
-      ["jellyfin", "Jellyfin", "jellyfin", "http", 8096],
-      ["cockpit", "Cockpit", "cockpit", "https", 9090],
-      ["portainer", "Portainer", "portainer", "https", 9443],
-      ["qbit", "qBittorrent", "qbit", "http", 8080],
-      ["prowlarr", "Prowlarr", "prowlarr", "http", 9696],
-      ["sonarr", "Sonarr", "sonarr", "http", 8989],
-      ["radarr", "Radarr", "radarr", "http", 7878],
-      ["lidarr", "Lidarr", "lidarr", "http", 8686],
-      ["bazarr", "Bazarr", "bazarr", "http", 6767],
-      ["plex", "Plex", "plex", "http", 32400],
-      ["samba", "Samba", "samba", "", 0]
+    var items = [
+      ["system", "System", "drawer", "drawer"],
+      ["utilities", "Utilities", "drawer", "drawer"],
+      ["media", "Media", "drawer_skull", "drawer"],
+      ["pirate", "Pirate", "drawer_skull", "drawer"],
+      ["clock", "Clock", "clock", "clock"],
+      ["trashcan", "Trashcan", "trashcan", "trashcan"],
+      ["jellyfin", "Jellyfin", "jellyfin", "service", "http", 8096],
+      ["cockpit", "Cockpit", "cockpit", "service", "https", 9090],
+      ["portainer", "Portainer", "portainer", "service", "https", 9443],
+      ["qbit", "qBittorrent", "qbit", "service", "http", 8080],
+      ["prowlarr", "Prowlarr", "prowlarr", "service", "http", 9696],
+      ["sonarr", "Sonarr", "sonarr", "service", "http", 8989],
+      ["radarr", "Radarr", "radarr", "service", "http", 7878],
+      ["lidarr", "Lidarr", "lidarr", "service", "http", 8686],
+      ["bazarr", "Bazarr", "bazarr", "service", "http", 6767],
+      ["plex", "Plex", "plex", "service", "http", 32400],
+      ["samba", "Samba", "samba", "service", "", 0]
     ];
-    tools.forEach(function (row, i) {
+    items.forEach(function (row, i) {
       makeIcon({
         id: row[0],
         label: row[1],
         icon: row[2],
+        kind: row[3],
         parent: "win",
-        scheme: row[3],
-        port: row[4],
+        scheme: row[4] || "",
+        port: row[5] || 0,
         samba: row[0] === "samba",
-        x: 8 + (i % 3) * COL,
-        y: 8 + Math.floor(i / 3) * ROW,
+        x: 8 + (i % 4) * COL,
+        y: 8 + Math.floor(i / 4) * ROW,
         w: COL - 8,
-        h: 52,
-        homeX: 8 + (i % 3) * COL,
-        homeY: 8 + Math.floor(i / 3) * ROW
+        h: 46,
+        homeX: 8 + (i % 4) * COL,
+        homeY: 8 + Math.floor(i / 4) * ROW
       });
     });
 
