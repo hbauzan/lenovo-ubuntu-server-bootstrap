@@ -104,16 +104,16 @@ canvas {
   visibility: hidden;
   pointer-events: none;
 }
-.clock-win .vscroller,
+.clock-win .vscroller {
+  width: calc(2 * var(--u));
+  visibility: hidden;
+}
 .clock-win .hscroller {
   visibility: hidden;
 }
-.clock-placeholder {
-  width: 100%;
-  height: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: center;
+.clock-canvas {
+  display: block;
+  margin: 0 auto;
 }
 #desk-icons { position: absolute; inset: 0; }
 
@@ -153,6 +153,7 @@ canvas {
   flex: 0 0 auto;
   background: #FFFFFF;
   border-bottom: var(--u) solid #0055AA;
+  overflow: hidden;
 }
 .win.active .titlebar {
   background: linear-gradient(
@@ -172,6 +173,8 @@ canvas {
   background: #FFFFFF;
   padding: 0 calc(4 * var(--u));
   height: 100%;
+  min-width: 0;
+  overflow: hidden;
   pointer-events: none;
 }
 

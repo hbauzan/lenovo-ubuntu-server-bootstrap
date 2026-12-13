@@ -321,6 +321,15 @@
     saveSnapshot();
   }
 
+  function setMenuLabel(act, text) {
+    var btn = document.querySelector('[data-act="' + act + '"]');
+    if (!btn) return;
+    var raw = btn.querySelector(".raw");
+    if (raw) raw.textContent = text;
+    var tx = btn.querySelector("canvas.tx");
+    if (tx) tx.dataset.text = text;
+  }
+
   function redraw() {
     icons.forEach(function (ic) {
       paintGlyph(ic);
@@ -328,6 +337,7 @@
     });
     document.querySelectorAll("canvas.tx").forEach(paintText);
     window.SCUMM.wm.updateAllScrolls();
+    if (window.SCUMM.clock && window.SCUMM.clock.render) window.SCUMM.clock.render();
   }
 
   function refreshMenu() {
@@ -337,6 +347,11 @@
     document.querySelector('[data-act="open"]').disabled = sel.length === 0;
     document.querySelector('[data-act="close"]').disabled = activeId === null;
     document.querySelector('[data-act="empty-trash"]').disabled = !trashSelected;
+    var clockMenu = document.getElementById("menu-clock");
+    if (clockMenu) clockMenu.hidden = activeId !== "clock";
+    setMenuLabel("clock-analog", (clockState.mode === "analog" ? "* " : "  ") + "Analog");
+    setMenuLabel("clock-digital", (clockState.mode === "digital" ? "* " : "  ") + "Digital");
+    setMenuLabel("clock-seconds", (clockState.seconds ? "* " : "  ") + "Seconds");
     document.querySelectorAll("#menus canvas.tx").forEach(paintText);
   }
 
@@ -393,6 +408,18 @@
       showReq("Last Error", ["No error"]);
     } else if (act === "version") {
       showReq("Version", ["scumm-portal", "Workbench release 1.3", "fandango3.local", "murray.local"]);
+    } else if (act === "clock-analog") {
+      clockState.mode = "analog";
+      saveSnapshot();
+      if (window.SCUMM.clock && window.SCUMM.clock.render) window.SCUMM.clock.render();
+    } else if (act === "clock-digital") {
+      clockState.mode = "digital";
+      saveSnapshot();
+      if (window.SCUMM.clock && window.SCUMM.clock.render) window.SCUMM.clock.render();
+    } else if (act === "clock-seconds") {
+      clockState.seconds = !clockState.seconds;
+      saveSnapshot();
+      if (window.SCUMM.clock && window.SCUMM.clock.render) window.SCUMM.clock.render();
     }
   }
 
@@ -529,7 +556,7 @@
       scrollable: false,
       minW: 110,
       minH: 110,
-      defaultGeom: { x: 400, y: 24, w: 156, h: 166 },
+      defaultGeom: { x: 400, y: 24, w: 192, h: 176 },
       onOpen: function (rec) {
         if (window.SCUMM.clock && window.SCUMM.clock.start) window.SCUMM.clock.start(rec);
       },
@@ -541,17 +568,6 @@
       }
     });
     clockRec.el.classList.add("clock-win");
-    var placeholder = document.createElement("div");
-    placeholder.className = "clock-placeholder";
-    var phText = document.createElement("span");
-    phText.className = "t";
-    phText.dataset.ink = "#FFFFFF";
-    var phRaw = document.createElement("span");
-    phRaw.className = "raw";
-    phRaw.textContent = "Clock";
-    phText.appendChild(phRaw);
-    placeholder.appendChild(phText);
-    clockRec.view.appendChild(placeholder);
 
     // Desktop icon
     makeIcon({
@@ -716,6 +732,7 @@
   window.SCUMM = window.SCUMM || {};
   window.SCUMM.app = {
     dpr: dpr,
+    getAtlas: function () { return atlas; },
     bake: bake,
     paintText: paintText,
     showReq: showReq,

@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="styles.css">
 <script defer src="icons.js"></script>
 <script defer src="wm.js"></script>
+<script defer src="clock.js"></script>
 <script defer src="app.js"></script>
 </head>
 <body>
@@ -43,6 +44,14 @@
           <button type="button" data-act="redraw"><span class="t" data-ink="#0055AA"><span class="raw">Redraw</span></span></button>
           <button type="button" data-act="snapshot"><span class="t" data-ink="#0055AA"><span class="raw">Snapshot</span></span></button>
           <button type="button" data-act="version"><span class="t" data-ink="#0055AA"><span class="raw">Version</span></span></button>
+        </div>
+      </div>
+      <div class="menu" id="menu-clock" data-menu="clock" role="menuitem" tabindex="0" aria-label="Clock" hidden>
+        <span class="t" data-ink="#0055AA"><span class="raw">Clock</span></span>
+        <div class="drop" hidden>
+          <button type="button" data-act="clock-analog"><span class="t" data-ink="#0055AA"><span class="raw">* Analog</span></span></button>
+          <button type="button" data-act="clock-digital"><span class="t" data-ink="#0055AA"><span class="raw">  Digital</span></span></button>
+          <button type="button" data-act="clock-seconds"><span class="t" data-ink="#0055AA"><span class="raw">* Seconds</span></span></button>
         </div>
       </div>
     </nav>
