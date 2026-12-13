@@ -5,300 +5,54 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workbench release 1.3</title>
-<style>
-  :root { --u: 2px; }
-  * { box-sizing: border-box; }
-  html, body {
-    margin: 0;
-    height: 100%;
-    background: #0055AA;
-    color-scheme: dark;
-  }
-  html { cursor: auto; }
-  button, .icon, .pot, .size, .menu { cursor: inherit; }
-  button {
-    appearance: none;
-    -webkit-appearance: none;
-    background: transparent;
-    border: 0;
-    padding: 0;
-    border-radius: 0;
-    font: inherit;
-    color: inherit;
-  }
-  :focus { outline: none; }
-  [hidden] { display: none !important; }
-  canvas {
-    display: block;
-    image-rendering: pixelated;
-    image-rendering: crisp-edges;
-  }
-  #screen {
-    height: 100%;
-    display: flex;
-    flex-direction: column;
-    background: #0055AA;
-    position: relative;
-    user-select: none;
-    -webkit-user-select: none;
-  }
-  #bar {
-    height: calc(16 * var(--u));
-    display: flex;
-    align-items: center;
-    background: #fff;
-    border-bottom: var(--u) solid #000;
-    padding: 0 calc(2 * var(--u));
-    position: relative;
-    z-index: 30;
-    flex: 0 0 auto;
-  }
-  #menus { display: flex; align-items: stretch; height: 100%; }
-  .menu {
-    position: relative;
-    display: flex;
-    align-items: center;
-    padding: 0 calc(6 * var(--u));
-    height: 100%;
-  }
-  .menu:hover, .menu.open { background: #000; }
-  .drop {
-    position: absolute;
-    top: 100%;
-    left: 0;
-    background: #fff;
-    border: var(--u) solid #000;
-    z-index: 40;
-    min-width: max-content;
-  }
-  .drop button {
-    display: flex;
-    width: 100%;
-    text-align: left;
-    padding: calc(1 * var(--u)) calc(8 * var(--u));
-    background: #fff;
-  }
-  .drop button:hover:not(:disabled) { background: #000; }
-  #screen-depth { margin-left: auto; }
-  #desk { flex: 1; position: relative; min-height: 0; background: #0055AA; }
-  #desk-icons { position: absolute; inset: 0; }
-  .icon {
-    position: absolute;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-  }
-  .label { line-height: 0; }
-  .t { position: relative; display: inline-flex; line-height: 0; }
-  .t .raw {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    margin: -1px;
-    padding: 0;
-    overflow: hidden;
-    clip: rect(0 0 0 0);
-    white-space: nowrap;
-    border: 0;
-  }
-  .win {
-    position: absolute;
-    z-index: 2;
-    background: #fff;
-    border-style: solid;
-    border-width: var(--u);
-    border-color: #fff #000 #000 #fff;
-    display: flex;
-    flex-direction: column;
-  }
-  .titlebar {
-    height: calc(16 * var(--u));
-    display: flex;
-    align-items: stretch;
-    flex: 0 0 auto;
-    background: repeating-linear-gradient(
-      to bottom,
-      #FF8800 0 var(--u),
-      #000 var(--u) calc(var(--u) * 2)
-    );
-  }
-  .title-label {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    pointer-events: none;
-    min-width: calc(64 * var(--u));
-  }
-  .gadget {
-    width: calc(14 * var(--u));
-    height: calc(14 * var(--u));
-    margin: calc(1 * var(--u));
-    flex: 0 0 auto;
-    background: #fff;
-    border-style: solid;
-    border-width: var(--u);
-    border-color: #fff #000 #000 #fff;
-    position: relative;
-    padding: 0;
-  }
-  .gadget:active { border-color: #000 #fff #fff #000; }
-  .gadget.close i {
-    display: block;
-    width: calc(6 * var(--u));
-    height: calc(6 * var(--u));
-    margin: calc(2 * var(--u)) auto 0;
-    border: var(--u) solid #000;
-    box-sizing: border-box;
-  }
-  .gadget.depth i {
-    position: absolute;
-    width: calc(6 * var(--u));
-    height: calc(6 * var(--u));
-    border: var(--u) solid #000;
-    background: #fff;
-    box-sizing: border-box;
-  }
-  .gadget.depth .back { right: calc(1 * var(--u)); top: calc(1 * var(--u)); }
-  .gadget.depth .front { left: calc(1 * var(--u)); bottom: calc(1 * var(--u)); }
-  .frame { display: flex; flex: 1; min-height: 0; }
-  .view { flex: 1; position: relative; overflow: hidden; background: #fff; min-width: 0; }
-  .layer { position: absolute; left: 0; top: 0; }
-  .vscroller, .hscroller {
-    background: #0055AA;
-    border-style: solid;
-    border-width: var(--u);
-    border-color: #000 #fff #fff #000;
-    position: relative;
-    box-sizing: border-box;
-  }
-  .vscroller { width: calc(16 * var(--u)); flex: 0 0 auto; }
-  .bottom { display: flex; height: calc(16 * var(--u)); flex: 0 0 auto; }
-  .hscroller { flex: 1; height: 100%; }
-  .pot {
-    position: absolute;
-    background: #fff;
-    border-style: solid;
-    border-width: var(--u);
-    border-color: #fff #000 #000 #fff;
-    box-sizing: border-box;
-  }
-  .vscroller .pot { left: 0; right: 0; }
-  .hscroller .pot { top: 0; bottom: 0; }
-  .size {
-    width: calc(16 * var(--u));
-    height: calc(16 * var(--u));
-    flex: 0 0 auto;
-    background: #fff;
-    border-style: solid;
-    border-width: var(--u);
-    border-color: #fff #000 #000 #fff;
-    box-sizing: border-box;
-    padding: 0;
-  }
-  .size::after {
-    content: "";
-    display: block;
-    width: calc(6 * var(--u));
-    height: calc(6 * var(--u));
-    margin: calc(3 * var(--u)) 0 0 calc(3 * var(--u));
-    border-right: var(--u) solid #000;
-    border-bottom: var(--u) solid #000;
-    box-sizing: border-box;
-  }
-  .size:active { border-color: #000 #fff #fff #000; }
-  #shade {
-    position: absolute;
-    inset: 0;
-    z-index: 45;
-    background: transparent;
-  }
-  .requester {
-    position: absolute;
-    z-index: 50;
-    background: #fff;
-    border-style: solid;
-    border-width: calc(2 * var(--u));
-    border-color: #fff #000 #000 #fff;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: calc(6 * var(--u));
-    padding: calc(4 * var(--u));
-  }
-  .req-title {
-    align-self: stretch;
-    height: calc(16 * var(--u));
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    background: repeating-linear-gradient(
-      to bottom,
-      #FF8800 0 var(--u),
-      #000 var(--u) calc(var(--u) * 2)
-    );
-  }
-  .req-body {
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    gap: calc(2 * var(--u));
-    padding: calc(4 * var(--u)) calc(8 * var(--u));
-  }
-  .action {
-    background: #fff;
-    border-style: solid;
-    border-width: var(--u);
-    border-color: #fff #000 #000 #fff;
-    padding: calc(2 * var(--u)) calc(12 * var(--u));
-    margin-bottom: calc(4 * var(--u));
-  }
-  .action:active { border-color: #000 #fff #fff #000; }
-</style>
+<link rel="icon" type="image/png" href="pointer.png">
+<link rel="stylesheet" href="styles.css">
 </head>
 <body>
 <div id="screen">
   <header id="bar">
-    <div id="bar-title" class="t" data-ink="#000000"><span class="raw">Workbench release 1.3</span></div>
+    <div id="bar-title" class="t" data-ink="#0055AA"><span class="raw">Workbench release 1.3</span></div>
+    <div id="bar-mem" class="t" data-ink="#0055AA"><span class="raw">884736 free memory</span></div>
     <nav id="menus" hidden>
-      <div class="menu" data-menu="wb">
-        <span class="t" data-ink="#000000"><span class="raw">Workbench</span></span>
+      <div class="menu" data-menu="wb" role="menuitem" tabindex="0" aria-label="Workbench">
+        <span class="t" data-ink="#0055AA"><span class="raw">Workbench</span></span>
         <div class="drop" hidden>
-          <button type="button" data-act="open"><span class="t" data-ink="#000000"><span class="raw">Open</span></span></button>
-          <button type="button" data-act="close"><span class="t" data-ink="#000000"><span class="raw">Close</span></span></button>
-          <button type="button" data-act="dup" disabled><span class="t" data-ink="#000000"><span class="raw">Duplicate</span></span></button>
-          <button type="button" data-act="rename" disabled><span class="t" data-ink="#000000"><span class="raw">Rename</span></span></button>
-          <button type="button" data-act="info" disabled><span class="t" data-ink="#000000"><span class="raw">Info</span></span></button>
-          <button type="button" data-act="discard" disabled><span class="t" data-ink="#000000"><span class="raw">Discard</span></span></button>
+          <button type="button" data-act="open"><span class="t" data-ink="#0055AA"><span class="raw">Open</span></span></button>
+          <button type="button" data-act="close"><span class="t" data-ink="#0055AA"><span class="raw">Close</span></span></button>
+          <button type="button" data-act="dup" disabled><span class="t" data-ink="#0055AA"><span class="raw">Duplicate</span></span></button>
+          <button type="button" data-act="rename" disabled><span class="t" data-ink="#0055AA"><span class="raw">Rename</span></span></button>
+          <button type="button" data-act="info" disabled><span class="t" data-ink="#0055AA"><span class="raw">Info</span></span></button>
+          <button type="button" data-act="discard" disabled><span class="t" data-ink="#0055AA"><span class="raw">Discard</span></span></button>
         </div>
       </div>
-      <div class="menu" data-menu="disk">
-        <span class="t" data-ink="#000000"><span class="raw">Disk</span></span>
+      <div class="menu" data-menu="disk" role="menuitem" tabindex="0" aria-label="Disk">
+        <span class="t" data-ink="#0055AA"><span class="raw">Disk</span></span>
         <div class="drop" hidden>
-          <button type="button" disabled><span class="t" data-ink="#000000"><span class="raw">Empty Trash</span></span></button>
-          <button type="button" disabled><span class="t" data-ink="#000000"><span class="raw">Initialize</span></span></button>
+          <button type="button" disabled><span class="t" data-ink="#0055AA"><span class="raw">Empty Trash</span></span></button>
+          <button type="button" disabled><span class="t" data-ink="#0055AA"><span class="raw">Initialize</span></span></button>
         </div>
       </div>
-      <div class="menu" data-menu="special">
-        <span class="t" data-ink="#000000"><span class="raw">Special</span></span>
+      <div class="menu" data-menu="special" role="menuitem" tabindex="0" aria-label="Special">
+        <span class="t" data-ink="#0055AA"><span class="raw">Special</span></span>
         <div class="drop" hidden>
-          <button type="button" data-act="cleanup"><span class="t" data-ink="#000000"><span class="raw">Clean Up</span></span></button>
-          <button type="button" data-act="lasterr"><span class="t" data-ink="#000000"><span class="raw">Last Error</span></span></button>
-          <button type="button" data-act="redraw"><span class="t" data-ink="#000000"><span class="raw">Redraw</span></span></button>
-          <button type="button" data-act="snapshot"><span class="t" data-ink="#000000"><span class="raw">Snapshot</span></span></button>
-          <button type="button" data-act="version"><span class="t" data-ink="#000000"><span class="raw">Version</span></span></button>
+          <button type="button" data-act="cleanup"><span class="t" data-ink="#0055AA"><span class="raw">Clean Up</span></span></button>
+          <button type="button" data-act="lasterr"><span class="t" data-ink="#0055AA"><span class="raw">Last Error</span></span></button>
+          <button type="button" data-act="redraw"><span class="t" data-ink="#0055AA"><span class="raw">Redraw</span></span></button>
+          <button type="button" data-act="snapshot"><span class="t" data-ink="#0055AA"><span class="raw">Snapshot</span></span></button>
+          <button type="button" data-act="version"><span class="t" data-ink="#0055AA"><span class="raw">Version</span></span></button>
         </div>
       </div>
     </nav>
-    <button type="button" class="gadget depth" id="screen-depth" aria-label="Depth"><i class="back"></i><i class="front"></i></button>
+    <button type="button" class="gadget to-back" id="screen-depth" aria-label="Screen Depth"><i class="back"></i><i class="front"></i></button>
   </header>
   <div id="desk">
     <div id="desk-icons"></div>
-    <section class="win" id="win" hidden>
+    <section class="win active" id="win" hidden>
       <div class="titlebar" id="titlebar">
         <button type="button" class="gadget close" id="win-close" aria-label="Close"><i></i></button>
-        <div class="title-label"><span class="t" data-ink="#000000"><span class="raw">fandango3</span></span></div>
-        <button type="button" class="gadget depth" id="win-depth" aria-label="Depth"><i class="back"></i><i class="front"></i></button>
+        <div class="title-label"><span class="t" data-ink="#0055AA"><span class="raw">fandango3</span></span></div>
+        <button type="button" class="gadget to-back" id="win-back" aria-label="To Back"><i class="back"></i><i class="front"></i></button>
+        <button type="button" class="gadget to-front" id="win-front" aria-label="To Front"><i class="back"></i><i class="front"></i></button>
       </div>
       <div class="frame">
         <div class="view" id="view"><div class="layer" id="layer"></div></div>
@@ -312,9 +66,11 @@
   </div>
   <div id="shade" hidden></div>
   <div class="requester" id="req" hidden>
-    <div class="req-title"><span class="t" id="req-title" data-ink="#000000"><span class="raw">About</span></span></div>
-    <div class="req-body" id="req-body"></div>
-    <button type="button" class="action" id="req-ok"><span class="t" data-ink="#000000"><span class="raw">OK</span></span></button>
+    <div class="req-box">
+      <div class="req-title"><span class="t" id="req-title" data-ink="#0055AA"><span class="raw">About</span></span></div>
+      <div class="req-body" id="req-body"></div>
+      <button type="button" class="action" id="req-ok"><span class="t" data-ink="#0055AA"><span class="raw">OK</span></span></button>
+    </div>
   </div>
 </div>
 <script>
@@ -333,7 +89,7 @@
   var scrollX = 0;
   var scrollY = 0;
   var savedGeom = null;
-  var dragPot = null;
+  var busyTimer = 0;
 
   var PENS = { K: "#000000", W: "#FFFFFF", O: "#FF8800", B: "#0055AA" };
   var COMP = {
@@ -574,6 +330,15 @@
 
   function px(n) { return (n * U) + "px"; }
 
+  function flashBusy() {
+    document.documentElement.classList.add("busy");
+    if (busyTimer) clearTimeout(busyTimer);
+    busyTimer = setTimeout(function () {
+      document.documentElement.classList.remove("busy");
+      busyTimer = 0;
+    }, 350);
+  }
+
   function glyphIndex(ch) {
     var c = ch.charCodeAt(0);
     if (c < 32 || c > 126) return 0;
@@ -584,7 +349,7 @@
     var text = canvas.dataset.text || "";
     var btn = canvas.closest(".drop button");
     var menu = canvas.closest(".menu");
-    var color = canvas.dataset.ink || "#000000";
+    var color = canvas.dataset.ink || "#0055AA";
     if (btn && !btn.disabled && btn.matches(":hover")) color = "#FFFFFF";
     else if (!btn && menu && (menu.matches(":hover") || menu.classList.contains("open"))) color = "#FFFFFF";
     var ratio = dpr();
@@ -594,7 +359,7 @@
     canvas.height = h * ratio;
     canvas.style.width = w + "px";
     canvas.style.height = h + "px";
-    var ctx = canvas.getContext("2d");
+    var ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     ctx.globalCompositeOperation = "source-over";
@@ -614,7 +379,7 @@
   }
 
   function ghost(canvas) {
-    var ctx = canvas.getContext("2d");
+    var ctx = canvas.getContext("2d", { willReadFrequently: true });
     var img = ctx.getImageData(0, 0, canvas.width, canvas.height);
     var d = img.data;
     for (var y = 0; y < canvas.height; y++) {
@@ -631,7 +396,7 @@
     var canvas = document.createElement("canvas");
     canvas.className = "tx";
     canvas.dataset.text = raw.textContent;
-    canvas.dataset.ink = el.dataset.ink || "#000000";
+    canvas.dataset.ink = el.dataset.ink || "#0055AA";
     canvas.setAttribute("aria-hidden", "true");
     el.appendChild(canvas);
     paintText(canvas);
@@ -647,7 +412,7 @@
     canvas.height = size * ratio;
     canvas.style.width = size + "px";
     canvas.style.height = size + "px";
-    var ctx = canvas.getContext("2d");
+    var ctx = canvas.getContext("2d", { willReadFrequently: true });
     ctx.imageSmoothingEnabled = false;
     ctx.clearRect(0, 0, canvas.width, canvas.height);
     for (var y = 0; y < 16; y++) {
@@ -674,14 +439,17 @@
 
   function syncLabel(ic) {
     var canvas = ic.text.querySelector("canvas.tx");
-    var ink = ic.selected ? "#FFFFFF" : "#000000";
+    var ink = "#FFFFFF";
+    var bg = "transparent";
+    if (ic.selected) {
+      bg = ic.parent === "desk" ? "#FF8800" : "#FFFFFF";
+      ink = ic.parent === "desk" ? "#FFFFFF" : "#000000";
+    }
     ic.text.dataset.ink = ink;
     if (canvas) {
       canvas.dataset.ink = ink;
       paintText(canvas);
     }
-    var bg = "transparent";
-    if (ic.selected) bg = ic.parent === "desk" ? "#FF8800" : "#000000";
     ic.el.querySelector(".label").style.background = bg;
   }
 
@@ -822,6 +590,7 @@
     if (ic.samba) {
       var url = smbUrl();
       var note = "on screen";
+      flashBusy();
       if (navigator.clipboard && navigator.clipboard.writeText) {
         navigator.clipboard.writeText(url).then(function () {
           showReq("Samba", [url, "copied"]);
@@ -833,11 +602,13 @@
       }
       return;
     }
+    flashBusy();
     window.open(serviceUrl(ic), "_blank", "noopener,noreferrer");
   }
 
   function openWindow() {
     var win = document.getElementById("win");
+    win.classList.add("active");
     if (win.hidden) {
       win.hidden = false;
       if (savedGeom) {
@@ -856,7 +627,9 @@
   }
 
   function closeWindow() {
-    document.getElementById("win").hidden = true;
+    var win = document.getElementById("win");
+    win.hidden = true;
+    win.classList.remove("active");
     clearSel("win");
   }
 
@@ -894,6 +667,7 @@
       };
       savedGeom = data.geom;
     }
+    flashBusy();
     try {
       localStorage.setItem(KEY, JSON.stringify(data));
     } catch (err) {
@@ -928,6 +702,7 @@
   function openMenus() {
     closeDrops();
     document.getElementById("bar-title").hidden = true;
+    document.getElementById("bar-mem").hidden = true;
     document.getElementById("menus").hidden = false;
     refreshMenu();
   }
@@ -936,6 +711,7 @@
     closeDrops();
     document.getElementById("menus").hidden = true;
     document.getElementById("bar-title").hidden = false;
+    document.getElementById("bar-mem").hidden = false;
   }
 
   function closeDrops() {
@@ -971,6 +747,7 @@
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    if (ic.parent === "win") document.getElementById("win").classList.add("active");
     if (e.shiftKey) {
       ic.selected = !ic.selected;
       syncLabel(ic);
@@ -1015,6 +792,9 @@
   function makeIcon(spec) {
     var el = document.createElement("div");
     el.className = "icon";
+    el.setAttribute("role", "button");
+    el.setAttribute("tabindex", "0");
+    el.setAttribute("aria-label", spec.label);
     var glyph = document.createElement("canvas");
     glyph.className = "glyph";
     el.appendChild(glyph);
@@ -1022,7 +802,7 @@
     label.className = "label";
     var text = document.createElement("span");
     text.className = "t";
-    text.dataset.ink = "#000000";
+    text.dataset.ink = "#FFFFFF";
     var raw = document.createElement("span");
     raw.className = "raw";
     raw.textContent = spec.label;
@@ -1096,7 +876,6 @@
       });
     });
 
-    document.documentElement.style.cursor = 'url("pointer.png") 0 0, auto';
     document.querySelectorAll(".t").forEach(bake);
 
     makeIcon({
@@ -1151,6 +930,7 @@
 
     titlebar.addEventListener("pointerdown", function (e) {
       if (e.button !== 0 || e.target.closest(".gadget")) return;
+      win.classList.add("active");
       var sx = e.clientX;
       var sy = e.clientY;
       var sl = win.offsetLeft;
@@ -1179,6 +959,7 @@
       if (e.button !== 0) return;
       e.preventDefault();
       e.stopPropagation();
+      win.classList.add("active");
       var sx = e.clientX;
       var sy = e.clientY;
       var sw = win.offsetWidth;
@@ -1204,6 +985,18 @@
       e.stopPropagation();
       closeWindow();
     });
+    document.getElementById("win-back").addEventListener("click", function (e) {
+      e.stopPropagation();
+      win.classList.remove("active");
+    });
+    document.getElementById("win-front").addEventListener("click", function (e) {
+      e.stopPropagation();
+      win.classList.add("active");
+    });
+    document.getElementById("screen-depth").addEventListener("click", function (e) {
+      e.stopPropagation();
+      if (!win.hidden) win.classList.toggle("active");
+    });
 
     bindPot(document.getElementById("vpot"), true);
     bindPot(document.getElementById("hpot"), false);
@@ -1214,9 +1007,11 @@
       if (e.button !== 0) return;
       if (e.target.closest(".icon")) return;
       if (e.target.closest("#win")) {
+        win.classList.add("active");
         if (!e.target.closest("#layer .icon")) clearSel("win");
         return;
       }
+      win.classList.remove("active");
       clearSel("desk");
     });
 
