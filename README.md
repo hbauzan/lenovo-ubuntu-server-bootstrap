@@ -132,7 +132,12 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 
 ### Portal Workbench
 
-`scumm-portal` entra en el mismo `docker compose up -d` que el resto, sin profile. **[1] Plaga Inmortal** lo instala en un host que ya existe. **[2] Caldero Vudú** y **[3] Pollo Diablo** no tienen nada que ver con habilitarlo.
+`scumm-portal` entra en el mismo `docker compose up -d` que el resto, sin profile. **[1] Plaga Inmortal** lo instala y refresca `/opt/stacks/media/scumm-portal/` en un host que ya existe. **[2] Caldero Vudú** y **[3] Pollo Diablo** no tienen nada que ver con habilitarlo.
+
+La interfaz emula **Amiga Workbench 1.3 (1988)** en 4 tintas estrictas (`#0055AA`, `#FFFFFF`, `#000000`, `#FF8800`) y puntero `Sprite 0` rojo-coral a `2×`:
+- **Escritorio limpio:** arranca con el disco `fandango3`, que contiene `System` (`Cockpit`, `Portainer`), `Utilities` (`Clock` analógico/digital en vivo), `Media` con calaverita (`Jellyfin`, `Plex`, `Bazarr`, `Samba`), `Pirate` con calaverita (`qBittorrent`, `Prowlarr`, `Sonarr`, `Radarr`, `Lidarr`) y `Trashcan`.
+- **Multi-ventana y persistencia:** el clic enfoca sin alterar el Z-order (`To-Back` / `To-Front` dedicados), y el estado de ventanas, íconos y modo de `Clock` se guarda automáticamente en `localStorage` (`scumm-portal-wb13-v2`).
+- **Menú contextual (clic derecho):** incluye `Special → Restart`, que limpia el snapshot y ejecuta la secuencia **Guru Meditation → mano Kickstart 1.3 → AmigaDOS → escritorio limpio**.
 
 En el homelab, UFW deja entrar a `:80` y `:443` solo desde RFC1918 (`10/8`, `172.16/12`, `192.168/16`). Eso no contiene el portal en un VPS: Docker publica los puertos en `nat PREROUTING` / `DOCKER-USER` y se salta ufw. Ahí el cerrojo es el firewall de la nube, y `PORTAL_MDNS=0`.
 
