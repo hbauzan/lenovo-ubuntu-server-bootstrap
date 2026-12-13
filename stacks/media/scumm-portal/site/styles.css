@@ -52,12 +52,16 @@ canvas {
   z-index: 30;
   flex: 0 0 auto;
 }
-#bar-title { flex: 0 0 auto; }
+#bar-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
 #bar-mem {
   margin-left: calc(12 * var(--u));
   flex: 0 0 auto;
 }
-@media (max-width: 720px) {
+@media (max-width: 1120px) {
   #bar-mem { display: none; }
 }
 #menus { display: flex; align-items: stretch; height: 100%; }
