@@ -10,6 +10,7 @@
 <script defer src="icons.js"></script>
 <script defer src="wm.js"></script>
 <script defer src="clock.js"></script>
+<script defer src="boot.js"></script>
 <script defer src="app.js"></script>
 </head>
 <body>
@@ -44,6 +45,7 @@
           <button type="button" data-act="redraw"><span class="t" data-ink="#0055AA"><span class="raw">Redraw</span></span></button>
           <button type="button" data-act="snapshot"><span class="t" data-ink="#0055AA"><span class="raw">Snapshot</span></span></button>
           <button type="button" data-act="version"><span class="t" data-ink="#0055AA"><span class="raw">Version</span></span></button>
+          <button type="button" class="menu-sep" data-act="restart"><span class="t" data-ink="#0055AA"><span class="raw">Restart</span></span></button>
         </div>
       </div>
       <div class="menu" id="menu-clock" data-menu="clock" role="menuitem" tabindex="0" aria-label="Clock" hidden>
@@ -68,6 +70,7 @@
       <button type="button" class="action" id="req-ok"><span class="t" data-ink="#0055AA"><span class="raw">OK</span></span></button>
     </div>
   </div>
+  <div id="boot-overlay" hidden></div>
 </div>
 </body>
 </html>

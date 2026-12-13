@@ -420,6 +420,8 @@
       clockState.seconds = !clockState.seconds;
       saveSnapshot();
       if (window.SCUMM.clock && window.SCUMM.clock.render) window.SCUMM.clock.render();
+    } else if (act === "restart") {
+      if (window.SCUMM.boot && window.SCUMM.boot.restart) window.SCUMM.boot.restart();
     }
   }
 
@@ -699,6 +701,7 @@
 
     document.getElementById("screen").addEventListener("contextmenu", function (e) {
       e.preventDefault();
+      if (window.SCUMM.boot && window.SCUMM.boot.isRunning()) return;
       if (document.getElementById("menus").hidden) openMenus();
       else closeMenus();
     });

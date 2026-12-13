@@ -396,3 +396,76 @@ canvas {
 }
 .action:active { background: #FF8800; }
 
+.menu-sep {
+  border-top: var(--u) solid #0055AA;
+}
+
+/* Boot / Restart Sequence Overlay (#boot-overlay) */
+#boot-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  user-select: none;
+  -webkit-user-select: none;
+}
+#boot-overlay.boot-guru {
+  background: #000000;
+  padding: calc(12 * var(--u)) calc(8 * var(--u));
+}
+.guru-box {
+  border: var(--u) solid #FF0000;
+  background: #000000;
+  padding: calc(6 * var(--u)) calc(12 * var(--u));
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: calc(4 * var(--u));
+  max-width: 100%;
+}
+.guru-box.blink-off {
+  border-color: transparent;
+}
+.guru-box canvas.tx {
+  max-width: 100%;
+  height: auto !important;
+}
+#boot-overlay.boot-kickstart {
+  background: #FFFFFF;
+  justify-content: center;
+}
+.kickstart-canvas {
+  display: block;
+}
+#boot-overlay.boot-amigados {
+  background: #0055AA;
+  justify-content: center;
+  padding: calc(12 * var(--u));
+}
+.boot-cli {
+  position: relative;
+  width: min(calc(480 * var(--u)), calc(100% - 16 * var(--u)));
+  height: calc(160 * var(--u));
+}
+.boot-cli .frame {
+  padding-right: calc(2 * var(--u));
+  padding-bottom: calc(2 * var(--u));
+}
+.boot-cli-view {
+  padding: calc(8 * var(--u));
+  display: flex;
+  flex-direction: column;
+  gap: calc(4 * var(--u));
+  overflow: hidden;
+}
+.cli-line {
+  line-height: 0;
+}
+.cli-line canvas.tx {
+  max-width: 100%;
+  height: auto !important;
+}
+
