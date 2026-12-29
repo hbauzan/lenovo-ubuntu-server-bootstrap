@@ -1,0 +1,6 @@
+# Minimal pinned Phase 2 KB builder dependencies.
+# sqlite-vec 0.1.9 ships wheels for linux x86_64 and macOS arm64/x86_64.
+sqlite-vec==0.1.9
+onnxruntime==1.32.0
+tokenizers==1.0.1
+PyYAML==6.0.5

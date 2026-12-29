@@ -6,6 +6,13 @@ roadmap/
 *.swo
 *~
 
+# Phase 2 KB binaries / harvest caches (NEVER commit)
+*.sqlite
+*.sqlite.zst
+*.gguf
+*.onnx
+kb-builder/.cache/
+
 # Secrets & runtime environment files (NEVER commit)
 .env
 .env.*
@@ -18,3 +25,6 @@ secrets.yml
 *.key
 *.pem
 *.enc
+
+__pycache__/
+*.pyc

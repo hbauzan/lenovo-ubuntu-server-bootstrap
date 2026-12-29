@@ -84,6 +84,7 @@ readonly MODULES=(
   "04-setup-docker.sh:Docker CE oficial, hardlinks, stack multimedia y MOTD"
   "05-hardware-cockpit.sh:Wi-Fi Ideapad, tapa headless, Avahi, Cockpit modular y UFW"
   "06-config-backups.sh:Timer diario SQLite online + sync Google Drive (rclone)"
+  "07-local-ai.sh:Host AI local (dirs, murray-llm-ctl, watchdog idle, boot-restore; 0 MB idle)"
 )
 
 DRY_RUN="${DRY_RUN:-0}"
@@ -410,6 +411,13 @@ probe_status() {
         printf 'PENDIENTE|Docker aún no instalado'
       fi
       ;;
+    ai)
+      if [[ -x /usr/local/bin/murray-llm-ctl ]] && systemctl is-enabled --quiet murray-llm-idle-watchdog.timer 2>/dev/null && [[ -d /srv/ai-kb/models ]]; then
+        printf 'HECHO|ctl + watchdog idle; murray-llm permanece 0 MB hasta ensure-up'
+      else
+        printf 'PENDIENTE|falta modulo 07-local-ai (dirs/ctl/timer)'
+      fi
+      ;;
   esac
 }
 
@@ -426,6 +434,7 @@ print_preflight_dashboard() {
     "04:04-setup-docker    "
     "05:05-hardware-cockpit"
     "06:06-config-backups  "
+    "ai:07-local-ai        "
     "07:07-media-stack-up  "
   )
 
@@ -475,9 +484,9 @@ choose_reinstall_mode() {
   local tag_0="" tag_1=" (Recomendado)"
   if [[ "${PREFLIGHT_ALL_DONE}" -eq 1 ]]; then
     default_choice="0"
-    tag_0=" (Recomendado — todo 9/9 HECHO)"
+    tag_0=" (Recomendado — todo 10/10 HECHO)"
     tag_1=""
-    log_section "SISTEMA OPERATIVO (9/9 HECHO) — ELEGÍ QUÉ QUERÉS HACER" \
+    log_section "SISTEMA OPERATIVO (10/10 HECHO) — ELEGÍ QUÉ QUERÉS HACER" \
       "Todo figura instalado y corriendo. Enter muestra la ficha completa sin modificar nada:"
   else
     log_section "INSTALACIÓN PREVIA DETECTADA — ELEGÍ TU DESTINO" \
@@ -862,7 +871,7 @@ main() {
   log_info "Plan confirmado: modo='${MURRAY_REINSTALL_MODE}' | usuario='${TARGET_USER:-root}' | dry_run=${DRY_RUN}"
   install_base_packages
 
-  local total_steps=9
+  local total_steps=10
   local idx=1
   local entry mod_file mod_desc mod_path
   for entry in "${MODULES[@]}"; do

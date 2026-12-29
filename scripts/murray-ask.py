@@ -1,0 +1,2058 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# scripts/murray-ask.py — Motor Option A: retrieval hibrido, handoffs, persona
+# Importable por Phase 5: Retriever, HandoffStore, PromptBuilder, LLMClient,
+# QuipRotator. Runtime settings come from env vars only; query vectors use ONNX.
+# "El conocimiento entra por el foramen magnum; las respuestas salen con citas."
+# ==============================================================================
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import signal
+import sqlite3
+import struct
+import subprocess
+import sys
+import threading
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import quote
+
+SCHEMA_VERSION = "1"
+EMBED_DIM = 384
+ONNX_FILENAME = "multilingual-e5-small-model_O4.onnx"
+TOKENIZER_FILENAME = "multilingual-e5-small-tokenizer.json"
+RRF_K = 60
+FTS_TOP_K = 20
+VEC_TOP_K = 20
+SHORT_START = "<!-- MURRAY:SHORT:START -->"
+SHORT_END = "<!-- MURRAY:SHORT:END -->"
+SHORT_CHAR_CAP = 1600
+SHORT_FALLBACK_CHARS = 1400
+SLUG_RE = re.compile(r"^[a-z0-9-]{1,48}$")
+DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+HANDOFF_NAME_RE = re.compile(r"^v(\d{4})-(\d{4}-\d{2}-\d{2})-([a-z0-9-]+)\.md$")
+RESUME_RE = re.compile(r"^(?:(v\d{4}):)?(short|full)$")
+TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÿ_]+", re.UNICODE)
+FTS_STOPWORDS = {
+    "and",
+    "or",
+    "not",
+    "near",
+    "the",
+    "a",
+    "an",
+    "de",
+    "la",
+    "el",
+    "los",
+    "las",
+    "un",
+    "una",
+    "y",
+    "o",
+    "en",
+    "que",
+    "por",
+    "con",
+    "del",
+    "al",
+}
+HOST_HINTS = {
+    "fandango3",
+    "ram",
+    "disco",
+    "contenedores",
+    "contenedor",
+    "backup",
+    "wifi",
+    "puerto",
+    "jellyfin",
+    "swap",
+    "smart",
+    "ufw",
+    "mdns",
+    "docker",
+    "srv",
+    "media",
+    "lenovo",
+    "ideapad",
+}
+CANONICAL_SCOPES = [
+    "fandango3",
+    "status",
+    "ubuntu",
+    "docker",
+    "caddy",
+    "portainer",
+    "jellyfin",
+    "plex",
+    "qbittorrent",
+    "arr",
+    "recyclarr",
+    "byparr",
+    "samba",
+    "cockpit",
+]
+QUIPS = [
+    "Murray: inyeccion por la nuca — {scopes} entra por el foramen magnum. Aguanta, calavera.",
+    "Murray: puerta trasera craneal abierta. {scopes} viaja directo al occipucio.",
+    "Murray: no leo manuales, me los embuten por el foramen. Hoy toca {scopes}.",
+    "Murray: DMA occipital activado. {scopes} entra mas rapido que el 104 a Pocitos... casi.",
+    "Murray: Stan te venderia un craneo usado; yo cargo {scopes} por la nuca y listo.",
+    "Murray: LeChuck nunca tuvo este contexto. {scopes} por el occipucio, sin drama.",
+    "Murray: el Pollo de Goma no hace falta; {scopes} ya esta en la puerta trasera craneal.",
+    "Murray: ceba un amargo, que {scopes} entra por el foramen magnum y no es magia.",
+    "Murray: Big Whoop era un mapa; esto es {scopes} clavado en el occipucio.",
+    "Murray: Largo cobraba peaje en Scabb; yo cobro {scopes} por la nuca.",
+    "Murray: cuidado con el pampero, {scopes} ya cruzo el foramen magnum.",
+    "Murray: MI3 me enseno a hablar; vos me ensenas a tragar {scopes} por atras.",
+    "Murray: inyeccion occipital de {scopes}. Si duele, es porque el manual es denso, botija.",
+    "Murray: cartucho SCUMM por la nuca — {scopes} adentro. A laburar.",
+]
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def utc_stamp() -> str:
+    return utc_now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def token_est(text: str) -> int:
+    return max(1, (len(text) + 3) // 4) if text else 0
+
+
+def eprint(*args: Any, **kwargs: Any) -> None:
+    kwargs.setdefault("file", sys.stderr)
+    print(*args, **kwargs)
+
+
+def serialize_f32(vec: list[float]) -> bytes:
+    return struct.pack(f"{len(vec)}f", *vec)
+
+
+def sqlite_ro_uri(path: Path) -> str:
+    resolved = path.resolve()
+    return f"file:{quote(str(resolved), safe='/')}?mode=ro"
+
+
+def sanitize_fts_query(raw: str) -> str:
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for tok in TOKEN_RE.findall(raw or ""):
+        low = tok.lower()
+        if low in FTS_STOPWORDS or len(low) < 2:
+            continue
+        if low in seen:
+            continue
+        seen.add(low)
+        tokens.append(low)
+        if len(tokens) >= 12:
+            break
+    if not tokens:
+        return ""
+    return " OR ".join(tokens)
+
+
+def sanitize_slug(slug: str) -> str:
+    value = (slug or "").strip().lower()
+    if not SLUG_RE.fullmatch(value) or ".." in value or "/" in value:
+        raise ValueError(
+            "slug invalido: usa solo [a-z0-9-], max 48 chars, sin '/' ni '..'"
+        )
+    return value
+
+
+def normalize_repl_slug(raw: str) -> str:
+    value = (raw or "").strip()
+    if not value or ".." in value or "/" in value:
+        raise ValueError("slug invalido: vacio o contiene '/' / '..'")
+    value = value.lower().replace(" ", "-").replace("_", "-")
+    value = re.sub(r"[^a-z0-9-]", "", value)
+    value = re.sub(r"-{2,}", "-", value).strip("-")
+    if not value:
+        raise ValueError("slug invalido: no quedaron caracteres [a-z0-9-]")
+    return sanitize_slug(value[:48].rstrip("-") or value[:48])
+
+
+def validate_status_date(value: str) -> str:
+    if not DATE_RE.fullmatch(value or ""):
+        raise ValueError("status-date debe ser YYYY-MM-DD")
+    return value
+
+
+@dataclass
+class Config:
+    ai_root: Path
+    bind_addr: str
+    port: int
+    ctx_size: int
+    kb_dir: Path
+    ctl_bin: Path
+    snapshot_bin: Path
+    quip_state: Path
+
+    @classmethod
+    def from_env(cls) -> "Config":
+        ai_root = Path(os.environ.get("AI_ROOT", "/srv/ai-kb"))
+        return cls(
+            ai_root=ai_root,
+            bind_addr=os.environ.get("AI_BIND_ADDR", "127.0.0.1"),
+            port=int(os.environ.get("AI_PORT", "11435")),
+            ctx_size=int(os.environ.get("LLM_CTX_SIZE", "4096")),
+            kb_dir=Path(os.environ.get("MURRAY_KB_DIR", "/opt/stacks/media/kb")),
+            ctl_bin=Path(os.environ.get("MURRAY_CTL_BIN", "/usr/local/bin/murray-llm-ctl")),
+            snapshot_bin=Path(
+                os.environ.get("MURRAY_SNAPSHOT_BIN", "/usr/local/bin/murray-daily-snapshot")
+            ),
+            quip_state=Path(os.environ.get("QUIP_STATE_FILE", "/run/murray-llm/quip-idx")),
+        )
+
+    @property
+    def db_dir(self) -> Path:
+        return self.ai_root / "db"
+
+    @property
+    def models_dir(self) -> Path:
+        return self.ai_root / "models"
+
+    @property
+    def status_dir(self) -> Path:
+        return self.ai_root / "status"
+
+    @property
+    def sessions_dir(self) -> Path:
+        return self.ai_root / "sessions"
+
+    @property
+    def handoffs_dir(self) -> Path:
+        return self.sessions_dir / "handoffs"
+
+    @property
+    def llm_base(self) -> str:
+        return f"http://{self.bind_addr}:{self.port}"
+
+
+@dataclass
+class ChunkHit:
+    bundle: str
+    chunk_id: int
+    scope: str
+    citation: str
+    heading_path: str
+    content: str
+    score: float = 0.0
+    source: str = ""
+
+
+@dataclass
+class BundleHandle:
+    path: Path
+    bundle_id: str
+    con: sqlite3.Connection
+    has_vec: bool
+    scopes: dict[str, int]
+
+
+class E5QueryEmbedder:
+    def __init__(self, onnx_path: Path, tokenizer_path: Path):
+        import numpy as np
+        import onnxruntime as ort
+        from tokenizers import Tokenizer
+
+        self.np = np
+        self.tokenizer = Tokenizer.from_file(str(tokenizer_path)).compile()
+        self.session = ort.InferenceSession(
+            str(onnx_path), providers=["CPUExecutionProvider"]
+        )
+        self.input_names = {i.name for i in self.session.get_inputs()}
+
+    def embed_query(self, text: str) -> list[float]:
+        np = self.np
+        encoded = self.tokenizer.encode(f"query: {text}")
+        ids_list = list(encoded.ids)[:512]
+        mask_list = list(encoded.attention_mask)[:512]
+        n = max(1, len(ids_list))
+        ids = np.zeros((1, n), dtype=np.int64)
+        mask = np.zeros((1, n), dtype=np.int64)
+        types = np.zeros((1, n), dtype=np.int64)
+        ids[0, : len(ids_list)] = ids_list
+        mask[0, : len(mask_list)] = mask_list
+        if getattr(encoded, "type_ids", None):
+            type_ids = list(encoded.type_ids)[:n]
+            types[0, : len(type_ids)] = type_ids
+        feeds: dict[str, Any] = {}
+        if "input_ids" in self.input_names:
+            feeds["input_ids"] = ids
+        if "attention_mask" in self.input_names:
+            feeds["attention_mask"] = mask
+        if "token_type_ids" in self.input_names:
+            feeds["token_type_ids"] = types
+        hidden = self.session.run(None, feeds)[0]
+        mask_f = mask.astype(np.float32)[:, :, None]
+        summed = (hidden * mask_f).sum(axis=1)
+        counts = np.clip(mask_f.sum(axis=1), 1e-9, None)
+        pooled = summed / counts
+        norms = np.linalg.norm(pooled, axis=1, keepdims=True)
+        pooled = pooled / np.clip(norms, 1e-12, None)
+        vec = pooled.astype(np.float32)[0].tolist()
+        if len(vec) != EMBED_DIM:
+            raise RuntimeError(f"embedding dim {len(vec)} != {EMBED_DIM}")
+        return vec
+
+
+class Retriever:
+    def __init__(self, cfg: Config, json_mode: bool = False):
+        self.cfg = cfg
+        self.json_mode = json_mode
+        self.bundles: list[BundleHandle] = []
+        self.embedder: E5QueryEmbedder | None = None
+        self.vector_ready = False
+        self.fallback_reason = ""
+        self._fallback_emitted = False
+        self._sqlite_vec = None
+        self._embedder_paths: tuple[str, str] | None = None
+
+    def close(self) -> None:
+        for bundle in self.bundles:
+            try:
+                bundle.con.close()
+            except sqlite3.Error:
+                pass
+        self.bundles = []
+
+    def _try_load_sqlite_vec(self, con: sqlite3.Connection) -> bool:
+        if self._sqlite_vec is False:
+            return False
+        try:
+            import sqlite_vec
+        except ImportError:
+            self._sqlite_vec = False
+            return False
+        if not hasattr(con, "enable_load_extension"):
+            self._sqlite_vec = False
+            return False
+        try:
+            con.enable_load_extension(True)
+            sqlite_vec.load(con)
+            con.enable_load_extension(False)
+            self._sqlite_vec = sqlite_vec
+            return True
+        except (sqlite3.Error, OSError, AttributeError):
+            try:
+                con.enable_load_extension(False)
+            except sqlite3.Error:
+                pass
+            return False
+
+    def _open_bundle(self, path: Path) -> BundleHandle | None:
+        try:
+            con = sqlite3.connect(sqlite_ro_uri(path), uri=True)
+            con.row_factory = sqlite3.Row
+        except sqlite3.Error:
+            return None
+        try:
+            tables = {
+                r[0]
+                for r in con.execute(
+                    "SELECT name FROM sqlite_master WHERE type IN ('table','view')"
+                )
+            }
+            required = {"bundle_meta", "documents", "chunks", "chunks_fts"}
+            if not required.issubset(tables):
+                con.close()
+                return None
+            meta = {
+                r["key"]: r["value"]
+                for r in con.execute("SELECT key, value FROM bundle_meta")
+            }
+            if meta.get("schema_version") != SCHEMA_VERSION:
+                con.close()
+                return None
+            has_vec = "chunks_vec" in tables and self._try_load_sqlite_vec(con)
+            scopes = {
+                str(r["scope"]): int(r["n"])
+                for r in con.execute(
+                    "SELECT scope, COUNT(*) AS n FROM chunks GROUP BY scope"
+                )
+            }
+            return BundleHandle(
+                path=path,
+                bundle_id=str(meta.get("bundle_id") or path.stem),
+                con=con,
+                has_vec=has_vec,
+                scopes=scopes,
+            )
+        except sqlite3.Error:
+            try:
+                con.close()
+            except sqlite3.Error:
+                pass
+            return None
+
+    def discover(self) -> list[BundleHandle]:
+        self.close()
+        db_dir = self.cfg.db_dir
+        if not db_dir.is_dir():
+            return []
+        found: list[BundleHandle] = []
+        for path in sorted(db_dir.glob("*.sqlite")):
+            if not path.is_file():
+                continue
+            handle = self._open_bundle(path)
+            if handle is not None:
+                found.append(handle)
+        self.bundles = found
+        self._init_embedder()
+        return found
+
+    def reload_bundles(self) -> list[BundleHandle]:
+        """Refresh SQLite connections after --fresh without reloading ONNX."""
+        return self.discover()
+
+    def _init_embedder(self) -> None:
+        onnx = self.cfg.models_dir / ONNX_FILENAME
+        tok = self.cfg.models_dir / TOKENIZER_FILENAME
+        paths = (str(onnx), str(tok))
+        any_vec = any(b.has_vec for b in self.bundles)
+        if self.embedder is not None and self._embedder_paths == paths:
+            self.vector_ready = bool(any_vec)
+            if not any_vec:
+                self.fallback_reason = "no vector tables in installed bundles"
+            elif self.vector_ready:
+                self.fallback_reason = ""
+            return
+        self.embedder = None
+        self.vector_ready = False
+        self._embedder_paths = None
+        if not any_vec:
+            self.fallback_reason = "no vector tables in installed bundles"
+            return
+        missing = []
+        try:
+            import sqlite_vec  # noqa: F401
+        except ImportError:
+            missing.append("sqlite_vec")
+        try:
+            import onnxruntime  # noqa: F401
+        except ImportError:
+            missing.append("onnxruntime")
+        try:
+            import tokenizers  # noqa: F401
+        except ImportError:
+            missing.append("tokenizers")
+        if not onnx.is_file() or not os.access(onnx, os.R_OK):
+            missing.append(ONNX_FILENAME)
+        if not tok.is_file() or not os.access(tok, os.R_OK):
+            missing.append(TOKENIZER_FILENAME)
+        if missing:
+            self.fallback_reason = "missing " + ", ".join(missing)
+            return
+        try:
+            self.embedder = E5QueryEmbedder(onnx, tok)
+            self._embedder_paths = paths
+            self.vector_ready = True
+            self.fallback_reason = ""
+        except Exception as exc:  # noqa: BLE001 — degrade to R2
+            self.embedder = None
+            self._embedder_paths = None
+            self.vector_ready = False
+            self.fallback_reason = f"embedder init failed: {exc}"
+
+    def emit_fallback_notice(self) -> None:
+        if self.json_mode or self._fallback_emitted or self.vector_ready:
+            return
+        if not self.fallback_reason:
+            return
+        eprint(f"murray-ask: vector retrieval unavailable ({self.fallback_reason}); using FTS5 BM25 only")
+        self._fallback_emitted = True
+
+    def scope_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {}
+        for bundle in self.bundles:
+            for scope, n in bundle.scopes.items():
+                counts[scope] = counts.get(scope, 0) + n
+        return counts
+
+    def available_scopes(self) -> list[str]:
+        counts = self.scope_counts()
+        ordered = [s for s in CANONICAL_SCOPES if s in counts]
+        extra = sorted(s for s in counts if s not in CANONICAL_SCOPES)
+        return ordered + extra
+
+    def parse_scopes(self, raw: str | None) -> list[str] | None:
+        if raw is None or raw.strip() == "":
+            return None
+        parts = [p.strip().lower() for p in raw.split(",") if p.strip()]
+        if not parts:
+            return None
+        if "all" in parts:
+            return None
+        known = set(self.available_scopes()) | set(CANONICAL_SCOPES)
+        unknown = [p for p in parts if p not in known]
+        if unknown:
+            suggestion = ", ".join(self.available_scopes() or CANONICAL_SCOPES)
+            raise ValueError(
+                f"scope desconocido: {', '.join(unknown)}. Disponibles: {suggestion}, all. Proba murray-ask --contexts"
+            )
+        # preserve order, unique
+        out: list[str] = []
+        for p in parts:
+            if p not in out:
+                out.append(p)
+        return out
+
+    def auto_route(self, question: str) -> list[str] | None:
+        index_path = self.cfg.kb_dir / "INDEX.md"
+        text = (question or "").lower()
+        selected: list[str] = []
+        matched_docs = 0
+        if index_path.is_file():
+            try:
+                index_text = index_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                index_text = ""
+            rows = []
+            for line in index_text.splitlines():
+                if not line.startswith("| `"):
+                    continue
+                cols = [c.strip() for c in line.strip("|").split("|")]
+                if len(cols) < 4:
+                    continue
+                related = cols[1].replace("`", "")
+                triggers = cols[3]
+                score = 0
+                blob = f"{cols[0]} {cols[2]} {triggers}".lower()
+                for tok in TOKEN_RE.findall(text):
+                    if len(tok) >= 3 and tok.lower() in blob:
+                        score += 1
+                for hint in HOST_HINTS:
+                    if hint in text and hint in blob:
+                        score += 1
+                if score:
+                    rows.append((score, related))
+            rows.sort(key=lambda x: x[0], reverse=True)
+            for _, related in rows[:2]:
+                matched_docs += 1
+                for scope in [s.strip() for s in related.split(",") if s.strip()]:
+                    if scope not in selected and scope != "all":
+                        selected.append(scope)
+        hostish = any(h in text for h in HOST_HINTS)
+        if matched_docs or hostish:
+            if "fandango3" not in selected:
+                selected.insert(0, "fandango3")
+            if hostish and "status" not in selected:
+                selected.append("status")
+            return selected
+        return None
+
+    def _scope_sql(self, scopes: list[str] | None, alias: str) -> tuple[str, list[Any]]:
+        if not scopes:
+            return "", []
+        if len(scopes) == 1:
+            return f" AND {alias}.scope = ?", [scopes[0]]
+        placeholders = ", ".join("?" for _ in scopes)
+        return f" AND {alias}.scope IN ({placeholders})", list(scopes)
+
+    def _fts_bundle(
+        self, bundle: BundleHandle, match: str, scopes: list[str] | None
+    ) -> list[ChunkHit]:
+        if not match:
+            return []
+        scope_sql, scope_params = self._scope_sql(scopes, "c")
+        sql = f"""
+            SELECT c.chunk_id, c.scope, c.citation, c.heading_path, c.content,
+                   bm25(chunks_fts) AS rank
+            FROM chunks_fts
+            JOIN chunks c ON c.chunk_id = chunks_fts.rowid
+            WHERE chunks_fts MATCH ? {scope_sql}
+            ORDER BY rank
+            LIMIT ?
+        """
+        try:
+            rows = bundle.con.execute(sql, [match, *scope_params, FTS_TOP_K]).fetchall()
+        except sqlite3.OperationalError:
+            return []
+        hits = []
+        for row in rows:
+            hits.append(
+                ChunkHit(
+                    bundle=bundle.path.name,
+                    chunk_id=int(row["chunk_id"]),
+                    scope=str(row["scope"]),
+                    citation=str(row["citation"]),
+                    heading_path=str(row["heading_path"]),
+                    content=str(row["content"]),
+                    source="r2",
+                )
+            )
+        return hits
+
+    def _vec_bundle(
+        self,
+        bundle: BundleHandle,
+        embedding: list[float],
+        scopes: list[str] | None,
+    ) -> list[ChunkHit]:
+        if not bundle.has_vec:
+            return []
+        blob = serialize_f32(embedding)
+        # sqlite-vec 0.1.9 applies k per partition when filtering PARTITION KEY.
+        k = VEC_TOP_K
+        scope_sql, scope_params = self._scope_sql(scopes, "v")
+        sql = f"""
+            SELECT v.chunk_id, v.distance, v.scope
+            FROM chunks_vec v
+            WHERE v.embedding MATCH ? AND k = ? {scope_sql}
+            ORDER BY v.distance
+        """
+        try:
+            rows = bundle.con.execute(sql, [blob, k, *scope_params]).fetchall()
+        except sqlite3.Error:
+            return []
+        rows = sorted(rows, key=lambda r: float(r["distance"]))[:VEC_TOP_K]
+        hits: list[ChunkHit] = []
+        for row in rows:
+            chunk = bundle.con.execute(
+                "SELECT scope, citation, heading_path, content FROM chunks WHERE chunk_id = ?",
+                (int(row["chunk_id"]),),
+            ).fetchone()
+            if chunk is None:
+                continue
+            hits.append(
+                ChunkHit(
+                    bundle=bundle.path.name,
+                    chunk_id=int(row["chunk_id"]),
+                    scope=str(chunk["scope"]),
+                    citation=str(chunk["citation"]),
+                    heading_path=str(chunk["heading_path"]),
+                    content=str(chunk["content"]),
+                    source="r3",
+                )
+            )
+        return hits
+
+    def search(
+        self,
+        question: str,
+        scopes: list[str] | None,
+        extra_chunks: list[ChunkHit] | None = None,
+    ) -> list[ChunkHit]:
+        if not self.bundles:
+            self.discover()
+        self.emit_fallback_notice()
+        match = sanitize_fts_query(question)
+        r2: list[ChunkHit] = []
+        r3: list[ChunkHit] = []
+        query_vec: list[float] | None = None
+        if self.vector_ready and self.embedder is not None:
+            try:
+                query_vec = self.embedder.embed_query(question)
+            except Exception as exc:  # noqa: BLE001
+                self.vector_ready = False
+                self.fallback_reason = f"query embed failed: {exc}"
+                self.emit_fallback_notice()
+                query_vec = None
+        for bundle in self.bundles:
+            r2.extend(self._fts_bundle(bundle, match, scopes))
+            if query_vec is not None:
+                r3.extend(self._vec_bundle(bundle, query_vec, scopes))
+        fused = self._rrf(r2, r3)
+        if extra_chunks:
+            fused = extra_chunks + fused
+        return fused
+
+    def _rrf(self, r2: list[ChunkHit], r3: list[ChunkHit]) -> list[ChunkHit]:
+        scores: dict[tuple[str, int], float] = {}
+        best: dict[tuple[str, int], ChunkHit] = {}
+        for rank, hit in enumerate(r2, start=1):
+            key = (hit.bundle, hit.chunk_id)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
+            best[key] = hit
+        for rank, hit in enumerate(r3, start=1):
+            key = (hit.bundle, hit.chunk_id)
+            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
+            best.setdefault(key, hit)
+        out: list[ChunkHit] = []
+        for key, score in scores.items():
+            hit = best[key]
+            if hit.scope in {"fandango3", "status"}:
+                score += 0.008
+            hit.score = score
+            out.append(hit)
+        out.sort(key=lambda h: h.score, reverse=True)
+        # dedupe by citation+content prefix
+        seen: set[str] = set()
+        deduped: list[ChunkHit] = []
+        for hit in out:
+            stamp = f"{hit.citation}|{hit.content[:80]}"
+            if stamp in seen:
+                continue
+            seen.add(stamp)
+            deduped.append(hit)
+        return deduped
+
+
+def _status_date_from_latest(cfg: Config) -> str:
+    latest = cfg.status_dir / "latest.md"
+    try:
+        if latest.is_symlink():
+            stem = Path(os.readlink(latest)).name
+            if stem.endswith(".md") and DATE_RE.fullmatch(stem[:-3]):
+                return stem[:-3]
+    except OSError:
+        pass
+    return "latest"
+
+
+def split_status_sections(text: str, date: str) -> list[ChunkHit]:
+    sections: list[tuple[str, list[str]]] = []
+    heading = "snapshot"
+    buf: list[str] = []
+    for line in text.splitlines():
+        if line.startswith("## "):
+            if buf:
+                sections.append((heading, buf))
+            heading = line[3:].strip() or heading
+            buf = [line]
+        else:
+            buf.append(line)
+    if buf:
+        sections.append((heading, buf))
+    hits: list[ChunkHit] = []
+    for idx, (heading_path, lines) in enumerate(sections):
+        content = "\n".join(lines).strip()
+        if not content:
+            continue
+        hits.append(
+            ChunkHit(
+                bundle="status-file",
+                chunk_id=idx,
+                scope="status",
+                citation=f"[status:{date}#{heading_path}]",
+                heading_path=heading_path,
+                content=content,
+                score=0.0,
+                source="status-file",
+            )
+        )
+    return hits
+
+
+def rank_status_sections(hits: list[ChunkHit], question: str) -> list[ChunkHit]:
+    tokens = {t.lower() for t in TOKEN_RE.findall(question or "") if len(t) >= 2}
+
+    def overlap(hit: ChunkHit) -> int:
+        blob = f"{hit.heading_path} {hit.content}".lower()
+        return sum(1 for tok in tokens if tok in blob)
+
+    ranked = sorted(hits, key=lambda h: (overlap(h), -h.chunk_id), reverse=True)
+    for hit in ranked:
+        hit.score = float(overlap(hit))
+    return ranked
+
+
+def cap_status_chunks(hits: list[ChunkHit], token_cap: int) -> list[ChunkHit]:
+    kept: list[ChunkHit] = []
+    spent = 0
+    for hit in hits:
+        block = f"{hit.citation}\n{hit.content.strip()}\n"
+        cost = token_est(block)
+        if spent + cost <= token_cap:
+            kept.append(hit)
+            spent += cost
+            continue
+        remain = token_cap - spent
+        if remain < 40:
+            break
+        trimmed = ChunkHit(
+            bundle=hit.bundle,
+            chunk_id=hit.chunk_id,
+            scope=hit.scope,
+            citation=hit.citation,
+            heading_path=hit.heading_path,
+            content=hit.content[: max(0, remain * 4)],
+            score=hit.score,
+            source=hit.source,
+        )
+        kept.append(trimmed)
+        break
+    return kept
+
+
+def load_status_sections(
+    cfg: Config, path: Path, date: str, question: str, token_cap: int
+) -> list[ChunkHit]:
+    try:
+        if not path.is_file():
+            return []
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return []
+    if not text.strip():
+        return []
+    ranked = rank_status_sections(split_status_sections(text, date), question)
+    return cap_status_chunks(ranked, token_cap)
+
+
+class HandoffStore:
+    def __init__(self, handoffs_dir: Path):
+        self.dir = Path(handoffs_dir)
+
+    def ensure_dir(self) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+
+    def list_versions(self) -> list[Path]:
+        if not self.dir.is_dir():
+            return []
+        files = []
+        for path in self.dir.iterdir():
+            if path.is_symlink():
+                continue
+            if path.is_file() and HANDOFF_NAME_RE.fullmatch(path.name):
+                files.append(path)
+        files.sort(key=lambda p: p.name)
+        return files
+
+    def last_used_path(self) -> Path:
+        return self.dir / "last-used.md"
+
+    def resolve_ref(self, ref: str | None) -> Path:
+        versions = self.list_versions()
+        if not versions:
+            raise FileNotFoundError("no hay handoffs versionados")
+        if not ref or ref in {"last-used", "latest", "short", "full"}:
+            last = self.last_used_path()
+            if last.is_symlink() or last.is_file():
+                target = last.resolve() if last.exists() else None
+                if target and target.is_file():
+                    return target
+            return versions[-1]
+        m = re.fullmatch(r"v(\d{1,4})", ref)
+        if not m:
+            raise ValueError(f"referencia de handoff invalida: {ref}")
+        wanted = f"v{int(m.group(1)):04d}-"
+        for path in versions:
+            if path.name.startswith(wanted):
+                return path
+        raise FileNotFoundError(f"no existe handoff {ref}")
+
+    def extract_short(self, text: str) -> tuple[str, bool]:
+        start = text.find(SHORT_START)
+        end = text.find(SHORT_END)
+        if start != -1 and end != -1 and end > start:
+            body = text[start + len(SHORT_START) : end].strip()
+            return body, True
+        return text[:SHORT_FALLBACK_CHARS], False
+
+    def load(self, spec: str) -> str:
+        spec = (spec or "").strip()
+        if spec in {"", "none"}:
+            return ""
+        version = None
+        mode = spec
+        m = RESUME_RE.fullmatch(spec)
+        if spec in {"short", "full"}:
+            mode = spec
+        elif m:
+            version = m.group(1)
+            mode = m.group(2)
+        else:
+            raise ValueError("resume debe ser short|full|v000N:short|v000N:full|none")
+        path = self.resolve_ref(version)
+        text = path.read_text(encoding="utf-8", errors="replace")
+        short, marked = self.extract_short(text)
+        if not marked:
+            eprint(
+                f"murray-ask: {path.name} sin marcadores SHORT; usando fallback de {SHORT_FALLBACK_CHARS} chars"
+            )
+        if mode == "short":
+            return short[:SHORT_CHAR_CAP]
+        return text
+
+    def next_version(self) -> int:
+        versions = self.list_versions()
+        if not versions:
+            return 1
+        last = versions[-1].name
+        m = HANDOFF_NAME_RE.fullmatch(last)
+        return int(m.group(1)) + 1 if m else len(versions) + 1
+
+    def _atomic_write(self, dest: Path, content: str) -> None:
+        self.ensure_dir()
+        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, dest)
+        os.chmod(dest, 0o644)
+
+    def _atomic_relative_symlink(self, link_path: Path, target_name: str) -> None:
+        if "/" in target_name or target_name in {".", ".."} or ".." in target_name:
+            raise ValueError("symlink target must be a basename")
+        tmp = link_path.with_name(f".{link_path.name}.tmp.{os.getpid()}")
+        if tmp.exists() or tmp.is_symlink():
+            tmp.unlink()
+        os.symlink(target_name, tmp)
+        os.replace(tmp, link_path)
+
+    def render(
+        self,
+        version: int,
+        slug: str,
+        profile: str,
+        scopes: str,
+        goal: str,
+        facts: list[str],
+        blocker: str,
+        next_step: str,
+        extended: str,
+        session_id: str,
+        status_date: str,
+    ) -> str:
+        fact_lines = "\n".join(f"  - {f}" for f in facts[:5]) or "  - None"
+        short = (
+            f"{SHORT_START}\n"
+            f"## SHORT CONTEXT\n"
+            f"- **Version:** v{version:04d}\n"
+            f"- **Date (UTC):** {utc_stamp()}\n"
+            f"- **Profile / Scopes:** {profile} | {scopes}\n"
+            f"- **Current Goal:** {goal.strip() or 'None'}\n"
+            f"- **Verified Facts:**\n{fact_lines}\n"
+            f"- **Open Blocker / Question:** {blocker.strip() or 'None'}\n"
+            f"- **Immediate Next Step:** {next_step.strip() or 'None'}\n"
+            f"{SHORT_END}\n"
+        )
+        short_body, _ = self.extract_short(short)
+        if len(short_body) > SHORT_CHAR_CAP:
+            clipped = short_body[: SHORT_CHAR_CAP - 3] + "..."
+            short = f"{SHORT_START}\n{clipped}\n{SHORT_END}\n"
+        sessions_dir = self.dir.parent
+        ai_root = sessions_dir.parent
+        companion_status = (
+            ai_root / "status" / f"{status_date}.md"
+            if status_date
+            else ai_root / "status" / "latest.md"
+        )
+        session_transcript = sessions_dir / f"{session_id}.md"
+        body = (
+            f"{short}\n"
+            f"## EXTENDED CONTEXT\n"
+            f"{extended.strip()}\n\n"
+            f"### Companion Files\n"
+            f"- Session transcript: `{session_transcript}`\n"
+            f"- Latest host status at save time: `{companion_status}`\n"
+        )
+        return body
+
+    def save(
+        self,
+        slug: str,
+        *,
+        profile: str,
+        scopes: str,
+        goal: str,
+        facts: list[str],
+        blocker: str,
+        next_step: str,
+        extended: str,
+        session_id: str = "session",
+        status_date: str = "",
+    ) -> Path:
+        slug = sanitize_slug(slug)
+        self.ensure_dir()
+        version = self.next_version()
+        date = utc_now().strftime("%Y-%m-%d")
+        name = f"v{version:04d}-{date}-{slug}.md"
+        dest = self.dir / name
+        if dest.exists():
+            raise FileExistsError(f"handoff already exists: {name}")
+        content = self.render(
+            version,
+            slug,
+            profile,
+            scopes,
+            goal,
+            facts,
+            blocker,
+            next_step,
+            extended,
+            session_id,
+            status_date,
+        )
+        short, marked = self.extract_short(content)
+        if not marked:
+            raise ValueError("handoff missing SHORT markers")
+        if len(short) > SHORT_CHAR_CAP:
+            raise ValueError(f"SHORT CONTEXT exceeds {SHORT_CHAR_CAP} chars")
+        self._atomic_write(dest, content)
+        self._atomic_relative_symlink(self.last_used_path(), name)
+        return dest
+
+    def format_list(self) -> str:
+        versions = self.list_versions()
+        lines = [f"{len(versions)} versioned handoffs available"]
+        if versions:
+            lines[0] += f": {versions[-1].name.split('-')[0]} (last-used) .. {versions[0].name.split('-')[0]}"
+        for path in reversed(versions):
+            text = path.read_text(encoding="utf-8", errors="replace")
+            short, marked = self.extract_short(text)
+            flag = "" if marked else " [fallback]"
+            lines.append(f"\n## {path.name}{flag}\n{short}")
+        return "\n".join(lines) + "\n"
+
+
+class PromptBuilder:
+    def __init__(self, ctx_size: int = 4096):
+        self.ctx_size = ctx_size
+        self.reserve = 900
+        self.system_cap = 350
+        self.history_cap = 600
+        self.short_cap = 400
+        self.full_cap = 900
+        self.evidence_min = 1800
+        self.evidence_max = 2200
+
+    def system_prompt(self, concise: bool) -> str:
+        if concise:
+            text = (
+                "Sos un sysadmin senior en espanol rioplatense (voseo). "
+                "Responde seco, denso y exacto. Cita fuentes como [kb:...], [manual:...], [status:...]. "
+                "No inventes flags, paths ni claves ausentes de la evidencia. "
+                "Si falta evidencia, decilo y sugeri un scope -c. Cero teatralidad."
+            )
+        else:
+            text = (
+                "Sos Murray, calavera demoniaca sysadmin (Monkey Island + Montevideo), "
+                "espanol rioplatense con voseo. Formato sandwich obligatorio: "
+                "1 frase teatral de apertura, luego respuesta tecnica fria y densa "
+                "(tablas/bullets/comandos/citas [kb:...] [manual:...] [status:...]), "
+                "luego 1 frase corta de cierre. Nunca monologos. "
+                "Nunca inventes flags, paths o config keys ausentes de la evidencia. "
+                "Si falta evidencia, decilo y sugeri que scope -c agregar."
+            )
+        return self._trim_tokens(text, self.system_cap)
+
+    def _trim_tokens(self, text: str, cap: int) -> str:
+        if token_est(text) <= cap:
+            return text
+        max_chars = max(1, cap * 4)
+        return text[:max_chars]
+
+    def pack_evidence(self, hits: list[ChunkHit], budget: int) -> tuple[str, list[ChunkHit]]:
+        parts: list[str] = []
+        used: list[ChunkHit] = []
+        spent = 0
+        for hit in hits:
+            block = f"{hit.citation}\n{hit.content.strip()}\n"
+            cost = token_est(block)
+            if spent + cost > budget:
+                remain_chars = max(0, (budget - spent) * 4)
+                if remain_chars < 80:
+                    break
+                block = f"{hit.citation}\n{hit.content.strip()[:remain_chars]}\n"
+                cost = token_est(block)
+                if spent + cost > budget:
+                    break
+            parts.append(block)
+            used.append(hit)
+            spent += cost
+        return "\n".join(parts).strip(), used
+
+    def evidence_budget(self, system: str, handoff: str, history: str, question: str) -> int:
+        used = (
+            token_est(system)
+            + token_est(handoff)
+            + token_est(history)
+            + token_est(question)
+            + 48
+        )
+        available = self.ctx_size - used - self.reserve
+        cap = min(self.evidence_max, max(0, available))
+        return cap
+
+    def _assemble_user(self, handoff_txt: str, evidence: str, question: str) -> str:
+        user_parts = []
+        if handoff_txt:
+            user_parts.append("HANDOFF CONTEXT:\n" + handoff_txt)
+        if evidence:
+            user_parts.append("EVIDENCE:\n" + evidence)
+        user_parts.append("QUESTION:\n" + question)
+        return "\n\n".join(user_parts)
+
+    def build(
+        self,
+        *,
+        question: str,
+        concise: bool,
+        hits: list[ChunkHit],
+        handoff: str = "",
+        history: list[dict[str, str]] | None = None,
+        resume_mode: str = "short",
+    ) -> dict[str, Any]:
+        system = self.system_prompt(concise)
+        handoff_cap = self.full_cap if resume_mode == "full" else self.short_cap
+        handoff_txt = self._trim_tokens(handoff, handoff_cap) if handoff else ""
+        hist_msgs = history or []
+        hist_txt = ""
+        kept_hist: list[dict[str, str]] = []
+        for msg in reversed(hist_msgs):
+            piece = f"{msg.get('role', 'user')}: {msg.get('content', '')}"
+            if token_est(hist_txt + piece) > self.history_cap:
+                break
+            kept_hist.append(msg)
+            hist_txt = piece + "\n" + hist_txt
+        kept_hist.reverse()
+        ev_budget = self.evidence_budget(system, handoff_txt, hist_txt, question)
+        evidence, used_hits = self.pack_evidence(hits, ev_budget)
+        user = self._assemble_user(handoff_txt, evidence, question)
+        messages = [{"role": "system", "content": system}]
+        messages.extend(kept_hist)
+        messages.append({"role": "user", "content": user})
+        prompt_tokens = sum(token_est(m["content"]) for m in messages)
+        max_prompt = self.ctx_size - self.reserve
+        while prompt_tokens > max_prompt and (evidence or handoff_txt):
+            overflow = prompt_tokens - max_prompt
+            trim_chars = max(4, overflow * 4)
+            if evidence:
+                evidence = evidence[: max(0, len(evidence) - trim_chars)].rstrip()
+                if len(evidence) < 40:
+                    evidence = ""
+                    used_hits = []
+            elif handoff_txt:
+                handoff_txt = handoff_txt[: max(0, len(handoff_txt) - trim_chars)].rstrip()
+                if len(handoff_txt) < 20:
+                    handoff_txt = ""
+            user = self._assemble_user(handoff_txt, evidence, question)
+            messages[-1]["content"] = user
+            prompt_tokens = sum(token_est(m["content"]) for m in messages)
+        return {
+            "messages": messages,
+            "hits": used_hits,
+            "prompt_tokens": prompt_tokens,
+            "max_prompt_tokens": max_prompt,
+            "evidence_budget": ev_budget,
+            "generation_headroom": self.ctx_size - prompt_tokens,
+        }
+
+
+class Heartbeat:
+    def __init__(self, ctl_bin: Path, interval: float = 60.0):
+        self.ctl_bin = ctl_bin
+        self.interval = interval
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def _touch(self) -> None:
+        if not self.ctl_bin.exists():
+            return
+        try:
+            subprocess.run(
+                [str(self.ctl_bin), "touch"],
+                check=False,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+    def start(self) -> None:
+        self._touch()
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, name="murray-heartbeat", daemon=True)
+        self._thread.start()
+
+    def _loop(self) -> None:
+        while not self._stop.wait(self.interval):
+            self._touch()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=2)
+            self._thread = None
+
+
+class LLMClient:
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+
+    def health_ok(self) -> bool:
+        try:
+            with urllib.request.urlopen(self.cfg.llm_base + "/health", timeout=3) as resp:
+                return 200 <= resp.status < 300
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
+    def stream_chat(
+        self,
+        messages: list[dict[str, str]],
+        *,
+        think: bool,
+        profile: str,
+        max_tokens: int,
+    ) -> Iterator[str]:
+        enable_thinking = bool(think) and profile == "normal"
+        payload = {
+            "model": "murray-llm",
+            "messages": messages,
+            "stream": True,
+            "max_tokens": max(128, max_tokens),
+            "chat_template_kwargs": {"enable_thinking": enable_thinking},
+        }
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            self.cfg.llm_base + "/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=600) as resp:
+            while True:
+                raw = resp.readline()
+                if not raw:
+                    break
+                line = raw.strip()
+                if not line:
+                    continue
+                if not line.startswith(b"data:"):
+                    continue
+                payload_s = line[5:].strip()
+                if payload_s == b"[DONE]":
+                    return
+                try:
+                    obj = json.loads(payload_s.decode("utf-8"))
+                except json.JSONDecodeError:
+                    continue
+                choices = obj.get("choices") or []
+                if not choices:
+                    continue
+                delta = choices[0].get("delta") or {}
+                text = delta.get("content") or ""
+                if text:
+                    yield text
+
+
+class QuipRotator:
+    def __init__(
+        self,
+        state_file: Path,
+        quips: list[str] | None = None,
+        fallback_state_file: Path | None = None,
+    ):
+        self.state_file = Path(state_file)
+        self.fallback_state_file = Path(fallback_state_file) if fallback_state_file else None
+        self.quips = quips or QUIPS
+        self._memory_recent: list[int] = []
+
+    def muted(self, args: argparse.Namespace | None = None) -> bool:
+        if os.environ.get("MURRAY_SILENT_LORE", "") == "1":
+            return True
+        if args is None:
+            return False
+        return bool(
+            getattr(args, "quiet_lore", False)
+            or getattr(args, "no_quips", False)
+            or getattr(args, "concise", False)
+            or getattr(args, "json", False)
+        )
+
+    def _parse_recent(self, raw: str) -> list[int]:
+        recent: list[int] = []
+        for part in raw.split(","):
+            part = part.strip()
+            if part.isdigit():
+                recent.append(int(part))
+        return recent[-5:]
+
+    def _load_recent(self) -> list[int]:
+        for path in (self.state_file, self.fallback_state_file):
+            if path is None:
+                continue
+            try:
+                raw = path.read_text(encoding="utf-8").strip()
+            except OSError:
+                continue
+            parsed = self._parse_recent(raw)
+            if parsed:
+                return parsed
+        return list(self._memory_recent)
+
+    def _write_state(self, path: Path, recent: list[int]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+        tmp.write_text(",".join(str(i) for i in recent) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _save_recent(self, recent: list[int]) -> None:
+        self._memory_recent = recent[-5:]
+        try:
+            self._write_state(self.state_file, self._memory_recent)
+            return
+        except OSError:
+            pass
+        if self.fallback_state_file is not None:
+            try:
+                self._write_state(self.fallback_state_file, self._memory_recent)
+            except OSError:
+                pass
+
+    def next_quip(self, scopes: str) -> str:
+        recent = self._load_recent()
+        n = len(self.quips)
+        idx = 0
+        for candidate in range(n):
+            probe = (recent[-1] + 1 + candidate) % n if recent else candidate
+            if probe not in recent[-5:]:
+                idx = probe
+                break
+        recent.append(idx)
+        self._save_recent(recent[-5:])
+        return self.quips[idx].format(scopes=scopes or "all")
+
+    def emit(self, scopes: str, args: argparse.Namespace | None = None) -> str:
+        if self.muted(args):
+            return ""
+        quip = self.next_quip(scopes)
+        eprint(quip)
+        return quip
+
+
+@dataclass
+class SessionState:
+    session_id: str
+    history: list[dict[str, str]] = field(default_factory=list)
+    last_hits: list[ChunkHit] = field(default_factory=list)
+    last_answer: str = ""
+    last_question: str = ""
+    scopes_label: str = "auto"
+    profile: str = "normal"
+
+
+class SessionStore:
+    def __init__(self, sessions_dir: Path):
+        self.dir = Path(sessions_dir)
+
+    def path_json(self, session_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "", session_id)[:64] or "session"
+        return self.dir / f"{safe}.json"
+
+    def path_md(self, session_id: str) -> Path:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "", session_id)[:64] or "session"
+        return self.dir / f"{safe}.md"
+
+    def load(self, session_id: str) -> SessionState:
+        path = self.path_json(session_id)
+        state = SessionState(session_id=session_id)
+        if not path.is_file():
+            return state
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return state
+        state.history = list(data.get("history") or [])
+        state.last_answer = str(data.get("last_answer") or "")
+        state.last_question = str(data.get("last_question") or "")
+        state.scopes_label = str(data.get("scopes_label") or "auto")
+        state.profile = str(data.get("profile") or "normal")
+        return state
+
+    def save(self, state: SessionState) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "session_id": state.session_id,
+            "history": state.history,
+            "last_answer": state.last_answer,
+            "last_question": state.last_question,
+            "scopes_label": state.scopes_label,
+            "profile": state.profile,
+            "updated_utc": utc_stamp(),
+        }
+        jp = self.path_json(state.session_id)
+        tmp = jp.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.chmod(tmp, 0o644)
+        os.replace(tmp, jp)
+        lines = [f"# Session {state.session_id}", ""]
+        for msg in state.history:
+            lines.append(f"## {msg.get('role')}")
+            lines.append(msg.get("content") or "")
+            lines.append("")
+        mp = self.path_md(state.session_id)
+        mp.write_text("\n".join(lines), encoding="utf-8")
+        os.chmod(mp, 0o644)
+
+
+def run_ctl(cfg: Config, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(cfg.ctl_bin), *args],
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+
+
+def refresh_snapshot(cfg: Config) -> None:
+    bin_path = cfg.snapshot_bin
+    if not bin_path.exists():
+        eprint(f"murray-ask: snapshot binary missing: {bin_path}")
+        return
+    try:
+        subprocess.run(
+            [str(bin_path), "--now"],
+            check=False,
+            timeout=180,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        eprint(f"murray-ask: snapshot refresh failed: {exc}")
+
+
+def synthesize_handoff_fields(state: SessionState) -> dict[str, Any]:
+    facts = []
+    for hit in state.last_hits[:5]:
+        facts.append(f"{hit.citation} score={hit.score:.4f}")
+    if state.last_answer:
+        facts.append(state.last_answer.replace("\n", " ")[:180])
+    if not facts:
+        facts = ["Sin respuesta LLM; handoff sintetizado offline desde el estado de sesion."]
+    extended = [
+        "### Detailed Technical Findings",
+        state.last_answer or "(sin respuesta LLM; servidor offline o no invocado)",
+        "",
+        "### Commands Run / Recommended",
+        "- murray-ask --status",
+        "- murray-ask --contexts",
+        "",
+        "### Files, Configs & Manual Citations",
+    ]
+    for hit in state.last_hits[:12]:
+        extended.append(f"- {hit.citation}")
+    return {
+        "goal": state.last_question or "Continuar diagnostico local",
+        "facts": facts[:5],
+        "blocker": "None",
+        "next_step": "Reanudar con murray-ask --resume short",
+        "extended": "\n".join(extended),
+    }
+
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="murray-ask",
+        description="Option A SSH CLI for the local Murray assistant",
+    )
+    p.add_argument("question", nargs="*", help="one-shot question")
+    p.add_argument("-i", "--interactive", action="store_true")
+    p.add_argument("--solo", action="store_true")
+    p.add_argument("--normal", action="store_true")
+    p.add_argument("--think", action="store_true")
+    p.add_argument("--stop", "--sleep", dest="stop", action="store_true")
+    p.add_argument("--status", action="store_true")
+    p.add_argument("-c", "--context", dest="context", default=None)
+    p.add_argument("--contexts", action="store_true")
+    p.add_argument("--fresh", action="store_true")
+    p.add_argument("--status-date", default=None)
+    p.add_argument("--list-handoffs", action="store_true")
+    p.add_argument("--show-short", nargs="?", const="last-used", default=None)
+    p.add_argument("--resume", default=None)
+    p.add_argument("--save-handoff", default=None)
+    p.add_argument("--session", default=None)
+    p.add_argument("--murray", action="store_true")
+    p.add_argument("--concise", "-q", action="store_true")
+    p.add_argument("--quiet-lore", action="store_true")
+    p.add_argument("--no-quips", action="store_true")
+    p.add_argument("--show-sources", action="store_true")
+    p.add_argument("--json", action="store_true")
+    return p
+
+
+def emit_json(payload: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+
+
+def cmd_status(cfg: Config, retriever: Retriever, store: HandoffStore, json_mode: bool) -> int:
+    retriever.discover()
+    ctl = {"state": "unknown"}
+    if cfg.ctl_bin.exists():
+        proc = run_ctl(cfg, ["status", "--json"], timeout=30)
+        if proc.returncode == 0 and proc.stdout.strip():
+            try:
+                ctl = json.loads(proc.stdout)
+            except json.JSONDecodeError:
+                ctl = {"raw": proc.stdout.strip()}
+        else:
+            proc = run_ctl(cfg, ["status"], timeout=30)
+            ctl = {"raw": (proc.stdout or proc.stderr).strip(), "rc": proc.returncode}
+    payload = {
+        "ok": True,
+        "ctl": ctl,
+        "bundles": [
+            {"file": b.path.name, "bundle_id": b.bundle_id, "scopes": b.scopes, "vectors": b.has_vec}
+            for b in retriever.bundles
+        ],
+        "handoffs": len(store.list_versions()),
+        "vector_ready": retriever.vector_ready,
+    }
+    if json_mode:
+        emit_json(payload)
+    else:
+        print(f"handoffs={payload['handoffs']} vector_ready={payload['vector_ready']}")
+        print(json.dumps(ctl, ensure_ascii=False))
+        for b in payload["bundles"]:
+            print(f"db {b['file']} id={b['bundle_id']} vectors={b['vectors']} scopes={b['scopes']}")
+    return 0
+
+
+def cmd_contexts(retriever: Retriever, json_mode: bool) -> int:
+    retriever.discover()
+    counts = retriever.scope_counts()
+    rows = [{"scope": s, "chunks": counts.get(s, 0)} for s in retriever.available_scopes()]
+    if json_mode:
+        emit_json({"ok": True, "scopes": rows, "bundles": [b.path.name for b in retriever.bundles]})
+    else:
+        print("scopes:")
+        for row in rows:
+            print(f"  {row['scope']:12} {row['chunks']}")
+        print("bundles: " + ", ".join(b.path.name for b in retriever.bundles) or "(none)")
+    return 0
+
+
+def resolve_scopes(
+    retriever: Retriever, context: str | None, question: str
+) -> tuple[list[str] | None, str]:
+    if context:
+        scopes = retriever.parse_scopes(context)
+        label = "all" if scopes is None else ",".join(scopes)
+        return scopes, label
+    routed = retriever.auto_route(question)
+    if routed:
+        return routed, ",".join(routed)
+    return None, "all"
+
+
+def retrieve_for_question(
+    cfg: Config,
+    retriever: Retriever,
+    question: str,
+    context: str | None,
+    status_date: str | None,
+) -> tuple[list[ChunkHit], str]:
+    if not retriever.bundles:
+        retriever.discover()
+    scopes, label = resolve_scopes(retriever, context, question)
+    extra: list[ChunkHit] = []
+    if status_date:
+        extra = load_status_sections(
+            cfg,
+            cfg.status_dir / f"{status_date}.md",
+            status_date,
+            question,
+            800,
+        )
+    hits = retriever.search(question, scopes, extra_chunks=extra or None)
+    if (
+        not status_date
+        and scopes is not None
+        and "status" in scopes
+        and not any(h.scope == "status" for h in hits)
+    ):
+        date = _status_date_from_latest(cfg)
+        fallback = load_status_sections(
+            cfg, cfg.status_dir / "latest.md", date, question, 900
+        )
+        if fallback:
+            hits = fallback + hits
+    return hits, label
+
+
+def ask_llm(
+    cfg: Config,
+    builder: PromptBuilder,
+    client: LLMClient,
+    *,
+    question: str,
+    concise: bool,
+    think: bool,
+    profile: str,
+    hits: list[ChunkHit],
+    handoff: str,
+    history: list[dict[str, str]],
+    resume_mode: str,
+    stream: bool,
+) -> tuple[str, dict[str, Any]]:
+    packed = builder.build(
+        question=question,
+        concise=concise,
+        hits=hits,
+        handoff=handoff,
+        history=history,
+        resume_mode=resume_mode,
+    )
+    heartbeat = Heartbeat(cfg.ctl_bin, interval=60.0)
+    pieces: list[str] = []
+    heartbeat.start()
+    try:
+        for token in client.stream_chat(
+            packed["messages"],
+            think=think,
+            profile=profile,
+            max_tokens=max(128, packed["generation_headroom"]),
+        ):
+            pieces.append(token)
+            if stream:
+                sys.stdout.write(token)
+                sys.stdout.flush()
+        if stream:
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+    finally:
+        heartbeat.stop()
+    return "".join(pieces), packed
+
+
+def ensure_profile(cfg: Config, profile: str) -> None:
+    if not cfg.ctl_bin.exists():
+        raise RuntimeError(f"murray-llm-ctl missing: {cfg.ctl_bin}")
+    proc = run_ctl(cfg, ["ensure-up", "--profile", profile], timeout=300)
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "ensure-up failed").strip()
+        raise RuntimeError(err)
+
+
+def save_handoff_now(
+    store: HandoffStore,
+    slug: str,
+    state: SessionState,
+    status_date: str,
+) -> Path:
+    fields = synthesize_handoff_fields(state)
+    return store.save(
+        slug,
+        profile=state.profile,
+        scopes=state.scopes_label,
+        goal=fields["goal"],
+        facts=fields["facts"],
+        blocker=fields["blocker"],
+        next_step=fields["next_step"],
+        extended=fields["extended"],
+        session_id=state.session_id,
+        status_date=status_date,
+    )
+
+
+def run_repl(
+    cfg: Config,
+    args: argparse.Namespace,
+    retriever: Retriever,
+    store: HandoffStore,
+    builder: PromptBuilder,
+    client: LLMClient,
+    quips: QuipRotator,
+    sessions: SessionStore,
+    state: SessionState,
+) -> int:
+    resume_spec = args.resume
+    last = store.last_used_path()
+    if resume_spec is None and (last.exists() or last.is_symlink()) and sys.stdin.isatty():
+        versions = store.list_versions()
+        print(
+            f"{len(versions)} versioned handoffs available: "
+            f"{versions[-1].name.split('-')[0] if versions else 'n/a'} (last-used) .. "
+            f"{versions[0].name.split('-')[0] if versions else 'n/a'}"
+        )
+        try:
+            path = store.resolve_ref(None)
+            short, _ = store.extract_short(path.read_text(encoding="utf-8", errors="replace"))
+            print(short)
+        except (OSError, FileNotFoundError, ValueError):
+            pass
+        print("[1] Load last-used (SHORT context)  [2] Load last-used (FULL context)  "
+              "[3] List & pick older version  [4] Start clean")
+        choice = input("> ").strip() or "4"
+        if choice == "1":
+            resume_spec = "short"
+        elif choice == "2":
+            resume_spec = "full"
+        elif choice == "3":
+            try:
+                print(store.format_list())
+                pick = input("version (v000N): ").strip()
+                if pick.isdigit():
+                    pick = f"v{int(pick):04d}"
+                mode = input("short|full [short]: ").strip() or "short"
+                resume_spec = f"{pick}:{mode}"
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                eprint(f"murray-ask: {exc}")
+                resume_spec = "none"
+        else:
+            resume_spec = "none"
+    handoff = ""
+    resume_mode = "short"
+    if resume_spec and resume_spec != "none":
+        resume_mode = "full" if resume_spec.endswith("full") or resume_spec == "full" else "short"
+        try:
+            handoff = store.load(resume_spec)
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            eprint(f"murray-ask: {exc}")
+            handoff = ""
+            resume_spec = "none"
+    context = args.context
+    concise = bool(args.concise)
+    quiet = bool(args.quiet_lore or args.no_quips)
+    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /fresh /handoffs /handoff /sources /sleep")
+    while True:
+        try:
+            line = input("murray> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            break
+        if not line:
+            continue
+        if line in {"/quit", "/exit"}:
+            if sys.stdin.isatty():
+                ans = input("Save handoff before exiting? [y/N] ").strip().lower()
+                if ans == "y":
+                    path = save_handoff_now(store, "repl-exit", state, args.status_date or "")
+                    print(f"saved {path.name}")
+            break
+        if line == "/sleep":
+            if cfg.ctl_bin.exists():
+                run_ctl(cfg, ["stop"], timeout=120)
+            break
+        if line.startswith("/context "):
+            new_context = line.split(None, 1)[1]
+            try:
+                if not retriever.bundles:
+                    retriever.discover()
+                retriever.parse_scopes(new_context)
+            except ValueError as exc:
+                eprint(f"murray-ask: {exc}")
+                continue
+            context = new_context
+            ns = argparse.Namespace(
+                quiet_lore=quiet, no_quips=False, concise=concise, json=False
+            )
+            quips.emit(context, ns)
+            continue
+        if line == "/contexts":
+            cmd_contexts(retriever, json_mode=False)
+            continue
+        if line == "/concise":
+            concise = True
+            continue
+        if line == "/murray":
+            concise = False
+            continue
+        if line == "/quiet-lore":
+            quiet = not quiet
+            continue
+        if line == "/fresh":
+            refresh_snapshot(cfg)
+            retriever.reload_bundles()
+            continue
+        if line == "/handoffs":
+            print(store.format_list())
+            continue
+        if line.startswith("/handoff"):
+            parts = line.split(None, 1)
+            raw_slug = parts[1] if len(parts) > 1 else "repl"
+            try:
+                slug = normalize_repl_slug(raw_slug)
+                path = save_handoff_now(store, slug, state, args.status_date or "")
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                eprint(f"murray-ask: {exc}")
+                continue
+            print(f"saved {path.name}")
+            continue
+        if line == "/sources":
+            for hit in state.last_hits:
+                print(f"{hit.score:.4f} {hit.citation}")
+            continue
+        question = line
+        if args.fresh:
+            refresh_snapshot(cfg)
+            retriever.reload_bundles()
+            args.fresh = False
+        try:
+            hits, label = retrieve_for_question(
+                cfg, retriever, question, context, args.status_date
+            )
+        except (ValueError, FileNotFoundError, OSError) as exc:
+            eprint(f"murray-ask: {exc}")
+            continue
+        state.scopes_label = label
+        ns = argparse.Namespace(
+            quiet_lore=quiet, no_quips=False, concise=concise, json=False
+        )
+        quips.emit(label, ns)
+        profile = "solo" if args.solo else "normal"
+        state.profile = profile
+        try:
+            ensure_profile(cfg, profile)
+            answer, _packed = ask_llm(
+                cfg,
+                builder,
+                client,
+                question=question,
+                concise=concise,
+                think=bool(args.think),
+                profile=profile,
+                hits=hits,
+                handoff=handoff,
+                history=state.history,
+                resume_mode=resume_mode,
+                stream=True,
+            )
+        except Exception as exc:  # noqa: BLE001
+            eprint(f"murray-ask: {exc}")
+            continue
+        state.last_hits = hits
+        state.last_answer = answer
+        state.last_question = question
+        state.history.append({"role": "user", "content": question})
+        state.history.append({"role": "assistant", "content": answer})
+        sessions.save(state)
+        if args.show_sources:
+            for hit in hits[:12]:
+                eprint(f"{hit.score:.4f} {hit.citation}")
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    cfg = Config.from_env()
+    retriever = Retriever(cfg, json_mode=bool(args.json))
+    store = HandoffStore(cfg.handoffs_dir)
+    builder = PromptBuilder(cfg.ctx_size)
+    client = LLMClient(cfg)
+    quips = QuipRotator(
+        cfg.quip_state, fallback_state_file=cfg.sessions_dir / ".quip-idx"
+    )
+    sessions = SessionStore(cfg.sessions_dir)
+    session_id = args.session or utc_now().strftime("s%Y%m%dT%H%M%SZ")
+    state = sessions.load(session_id) if args.session else SessionState(session_id=session_id)
+    profile = "solo" if args.solo else "normal"
+    state.profile = profile
+
+    def _on_sigint(_sig: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, _on_sigint)
+
+    try:
+        if args.status_date:
+            validate_status_date(args.status_date)
+        if args.stop:
+            if cfg.ctl_bin.exists():
+                proc = run_ctl(cfg, ["stop"], timeout=180)
+                if args.json:
+                    emit_json({"ok": proc.returncode == 0, "action": "stop"})
+                elif proc.stdout:
+                    sys.stdout.write(proc.stdout)
+                return proc.returncode
+            if args.json:
+                emit_json({"ok": False, "error": "murray-llm-ctl missing"})
+            return 1
+        if args.status:
+            return cmd_status(cfg, retriever, store, args.json)
+        if args.contexts:
+            return cmd_contexts(retriever, args.json)
+        if args.list_handoffs:
+            versions = store.list_versions()
+            if args.json:
+                items = []
+                for path in versions:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                    short, marked = store.extract_short(text)
+                    items.append({"file": path.name, "short": short, "marked": marked})
+                emit_json({"ok": True, "count": len(versions), "handoffs": items})
+            else:
+                sys.stdout.write(store.format_list())
+            return 0
+        if args.show_short is not None:
+            path = store.resolve_ref(None if args.show_short == "last-used" else args.show_short)
+            text = path.read_text(encoding="utf-8", errors="replace")
+            short, marked = store.extract_short(text)
+            if not marked and not args.json:
+                eprint(
+                    f"murray-ask: {path.name} sin marcadores SHORT; fallback {SHORT_FALLBACK_CHARS} chars"
+                )
+            if args.json:
+                emit_json({"ok": True, "file": path.name, "short": short, "marked": marked})
+            else:
+                sys.stdout.write(short + "\n")
+            return 0
+        if args.fresh and not args.interactive and not args.question and not args.save_handoff:
+            refresh_snapshot(cfg)
+            if args.json:
+                emit_json({"ok": True, "action": "fresh"})
+            return 0
+
+        question = " ".join(args.question).strip()
+        if args.interactive:
+            return run_repl(
+                cfg, args, retriever, store, builder, client, quips, sessions, state
+            )
+
+        if args.resume and not question and not args.save_handoff:
+            text = store.load(args.resume)
+            if args.json:
+                emit_json({"ok": True, "resume": args.resume, "handoff": text})
+            else:
+                sys.stdout.write(text + ("\n" if not text.endswith("\n") else ""))
+            return 0
+
+        if args.save_handoff and not question:
+            path = save_handoff_now(store, args.save_handoff, state, args.status_date or "")
+            if args.json:
+                emit_json({"ok": True, "saved": path.name, "last_used": path.name})
+            else:
+                print(f"saved {path}")
+            return 0
+
+        if not question:
+            parser.print_help()
+            return 2
+
+        if args.fresh:
+            refresh_snapshot(cfg)
+            retriever.reload_bundles()
+
+        try:
+            hits, label = retrieve_for_question(
+                cfg, retriever, question, args.context, args.status_date
+            )
+        except ValueError as exc:
+            if args.json:
+                emit_json({"ok": False, "error": str(exc)})
+            else:
+                eprint(f"murray-ask: {exc}")
+            return 2
+        state.scopes_label = label
+        quips.emit(label, args)
+
+        handoff = ""
+        resume_mode = "short"
+        if args.resume and args.resume != "none":
+            resume_mode = (
+                "full" if args.resume == "full" or args.resume.endswith(":full") else "short"
+            )
+            try:
+                handoff = store.load(args.resume)
+            except (OSError, ValueError, FileNotFoundError) as exc:
+                if args.json:
+                    emit_json({"ok": False, "error": str(exc)})
+                else:
+                    eprint(f"murray-ask: {exc}")
+                return 2
+
+        answer = ""
+        packed: dict[str, Any] = {}
+        llm_error = ""
+        try:
+            ensure_profile(cfg, profile)
+            answer, packed = ask_llm(
+                cfg,
+                builder,
+                client,
+                question=question,
+                concise=bool(args.concise),
+                think=bool(args.think),
+                profile=profile,
+                hits=hits,
+                handoff=handoff,
+                history=state.history,
+                resume_mode=resume_mode,
+                stream=not args.json,
+            )
+        except Exception as exc:  # noqa: BLE001
+            llm_error = str(exc)
+            packed = builder.build(
+                question=question,
+                concise=bool(args.concise),
+                hits=hits,
+                handoff=handoff,
+                history=state.history,
+                resume_mode=resume_mode,
+            )
+            if args.save_handoff:
+                answer = ""
+            elif args.json:
+                emit_json(
+                    {
+                        "ok": False,
+                        "error": llm_error,
+                        "scopes": label,
+                        "sources": [
+                            {"citation": h.citation, "score": h.score, "scope": h.scope}
+                            for h in packed.get("hits", hits)[:20]
+                        ],
+                    }
+                )
+                return 1
+            else:
+                eprint(f"murray-ask: LLM unavailable: {llm_error}")
+                return 1
+
+        state.last_hits = hits
+        state.last_answer = answer
+        state.last_question = question
+        if answer:
+            state.history.append({"role": "user", "content": question})
+            state.history.append({"role": "assistant", "content": answer})
+            sessions.save(state)
+
+        saved_name = None
+        if args.save_handoff:
+            path = save_handoff_now(store, args.save_handoff, state, args.status_date or "")
+            saved_name = path.name
+
+        sources = [
+            {"citation": h.citation, "score": round(h.score, 6), "scope": h.scope}
+            for h in (packed.get("hits") or hits)[:20]
+        ]
+        if args.show_sources and not args.json:
+            for src in sources:
+                eprint(f"{src['score']:.4f} {src['citation']}")
+        if args.json:
+            emit_json(
+                {
+                    "ok": not llm_error,
+                    "answer": answer,
+                    "scopes": label,
+                    "profile": profile,
+                    "sources": sources,
+                    "saved_handoff": saved_name,
+                    "prompt_tokens": packed.get("prompt_tokens"),
+                    "error": llm_error or None,
+                }
+            )
+        elif saved_name:
+            eprint(f"saved handoff {saved_name}")
+        return 0 if not llm_error else 1
+    except KeyboardInterrupt:
+        eprint("murray-ask: interrupted")
+        return 130
+    except ValueError as exc:
+        if args.json:
+            emit_json({"ok": False, "error": str(exc)})
+        else:
+            eprint(f"murray-ask: {exc}")
+        return 2
+    finally:
+        retriever.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

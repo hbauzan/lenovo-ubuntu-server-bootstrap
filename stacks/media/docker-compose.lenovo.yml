@@ -26,3 +26,7 @@ services:
     volumes:
       - /dev/shm:/transcode
 
+  # i7-7500U (2C/4T): media/SSH ganan contencion de CPU frente a llama-server.
+  murray-llm:
+    cpu_shares: 512
+

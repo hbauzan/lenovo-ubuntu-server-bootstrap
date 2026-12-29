@@ -349,7 +349,7 @@ print_host_section() {
   wifi_iface="$(detect_wifi_iface || true)"
   if [[ -n "${wifi_iface}" ]]; then
     wifi_ps="$(iw dev "${wifi_iface}" get power_save 2>/dev/null | awk '{print $NF}' || printf 'n/a')"
-    if lsmod 2>/dev/null | awk '{print $1}' | grep -Fxq "ideapad_laptop"; then
+    if lsmod 2>/dev/null | awk '$1=="ideapad_laptop" {found=1} END {exit found ? 0 : 1}'; then
       ideapad_state="ideapad_laptop=CARGADO (requiere reboot)"
     elif [[ -f /etc/modprobe.d/blacklist-ideapad.conf ]]; then
       ideapad_state="ideapad_laptop=blacklisted"
@@ -588,6 +588,48 @@ print_wiring_and_backups_section() {
   fi
 }
 
+print_local_ai_section() {
+  section_hdr "Local AI (murray-ask)"
+
+  local ai_root ask_bin profile_file profile_label manifest bundle_id schema chunks ask_state llm_state
+  ai_root="/srv/ai-kb"
+  if [[ -r "${ENV_FILE}" ]]; then
+    ai_root="$(read_env_var "${ENV_FILE}" "AI_ROOT" "/srv/ai-kb")"
+  fi
+  ask_bin="/usr/local/bin/murray-ask"
+  if [[ -x "${ask_bin}" ]]; then
+    ask_state="${I_GREEN}instalado${I_RESET} (${ask_bin})"
+  else
+    ask_state="${I_YELLOW}ausente${I_RESET} (correr modulo 07)"
+  fi
+  kv "murray-ask" "${ask_state}"
+
+  profile_file="/run/murray-llm/active-profile"
+  profile_label="idle (0 MB)"
+  llm_state=""
+  if [[ "${DOCKER_OK}" -eq 1 ]]; then
+    llm_state="$(docker inspect -f '{{.State.Status}}' murray-llm 2>/dev/null || true)"
+  fi
+  if [[ "${llm_state}" == "running" ]]; then
+    if [[ -r "${profile_file}" ]]; then
+      profile_label="activo profile=$(tr -d '[:space:]' < "${profile_file}")"
+    else
+      profile_label="activo (profile desconocido)"
+    fi
+  fi
+  kv "Dual-Profile" "${profile_label}"
+
+  manifest="${ai_root}/db/manuals-manifest.json"
+  if [[ -r "${manifest}" ]]; then
+    bundle_id="$(awk -F'"' '/"bundle_id"/ {print $4; exit}' "${manifest}")"
+    schema="$(awk -F'"' '/"schema_version"/ {print $4; exit}' "${manifest}")"
+    chunks="$(awk -F'[:,]' '/"total_chunks"/ {gsub(/[^0-9]/,"",$2); print $2; exit}' "${manifest}")"
+    kv "KB manifest" "bundle=${bundle_id:-?} schema=${schema:-?} chunks=${chunks:-?}"
+  else
+    kv "KB manifest" "${I_YELLOW}aun no sincronizado${I_RESET} (${manifest})"
+  fi
+}
+
 print_quick_commands() {
   section_hdr "Comandos Rápidos"
   printf '  • Ver esta ficha sin contraseñas:  murray-info --no-secrets\n'
@@ -595,6 +637,7 @@ print_quick_commands() {
   printf '  • Re-cablear stack *arr:           sudo %s/wire-arr-stack.sh\n' "${STACK_DIR}"
   printf '  • Sincronizar perfiles Recyclarr:  cd %s && docker compose --profile tools run --rm recyclarr sync\n' "${STACK_DIR}"
   printf '  • Backup manual inmediato:         sudo systemctl start media-config-backup.service\n'
+  printf '  • Preguntarle a Murray (Option A):  murray-ask -c fandango3,status \"tu pregunta\"\n'
   printf '\n'
 }
 
@@ -622,6 +665,7 @@ main() {
   print_services_section
   print_credentials_section
   print_wiring_and_backups_section
+  print_local_ai_section
   print_quick_commands
 }
 

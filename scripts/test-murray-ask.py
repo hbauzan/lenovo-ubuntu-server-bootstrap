@@ -1,0 +1,721 @@
+#!/usr/bin/env python3
+"""Deterministic offline unit + integration tests for Phase 4 murray-ask."""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import io
+import json
+import os
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+ENGINE = REPO_ROOT / "scripts" / "murray-ask.py"
+WRAPPER = REPO_ROOT / "scripts" / "murray-ask"
+
+
+def load_engine():
+    spec = importlib.util.spec_from_file_location("murray_ask", ENGINE)
+    if spec is None or spec.loader is None:
+        raise RuntimeError("cannot load murray-ask.py")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["murray_ask"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+MA = load_engine()
+
+SCHEMA_SQL = """
+CREATE TABLE bundle_meta (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE documents (
+  doc_id INTEGER PRIMARY KEY,
+  bundle_id TEXT NOT NULL,
+  scope TEXT NOT NULL,
+  source_name TEXT NOT NULL,
+  rel_path TEXT NOT NULL,
+  title TEXT NOT NULL,
+  source_ref TEXT NOT NULL,
+  UNIQUE(bundle_id, scope, rel_path)
+);
+CREATE TABLE chunks (
+  chunk_id INTEGER PRIMARY KEY,
+  doc_id INTEGER NOT NULL REFERENCES documents(doc_id) ON DELETE CASCADE,
+  scope TEXT NOT NULL,
+  heading_path TEXT NOT NULL,
+  chunk_index INTEGER NOT NULL,
+  token_est INTEGER NOT NULL,
+  content TEXT NOT NULL,
+  citation TEXT NOT NULL
+);
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+  heading_path,
+  content,
+  scope UNINDEXED,
+  citation UNINDEXED,
+  content='chunks',
+  content_rowid='chunk_id',
+  tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+  INSERT INTO chunks_fts(rowid, heading_path, content, scope, citation)
+  VALUES (new.chunk_id, new.heading_path, new.content, new.scope, new.citation);
+END;
+"""
+
+INDEX_MD = """# fandango3 KB
+
+| File | Related Manual Scope(s) | Summary / When to Load | Key Triggers |
+| :--- | :--- | :--- | :--- |
+| `04-arr-byparr-recyclarr.md` | `arr` | Prowlarr 429 | 429, indexer |
+| `05-media-jellyfin-plex-samba.md` | `samba` | Samba vfs_fruit | SMB, vfs_fruit |
+"""
+
+
+def write_bundle(path: Path, bundle_id: str, rows: list[tuple[str, str, str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if path.exists():
+        path.unlink()
+    con = sqlite3.connect(str(path))
+    con.executescript(SCHEMA_SQL)
+    con.execute(
+        "INSERT INTO bundle_meta(key, value) VALUES ('schema_version', '1')"
+    )
+    con.execute(
+        "INSERT INTO bundle_meta(key, value) VALUES ('bundle_id', ?)", (bundle_id,)
+    )
+    docs: dict[tuple[str, str], int] = {}
+    chunk_id = 1
+    for scope, rel, heading, content in rows:
+        key = (scope, rel)
+        if key not in docs:
+            cur = con.execute(
+                """
+                INSERT INTO documents(bundle_id, scope, source_name, rel_path, title, source_ref)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (bundle_id, scope, rel, rel, rel, rel),
+            )
+            docs[key] = int(cur.lastrowid)
+        citation = (
+            f"[kb:{rel}#{heading}]"
+            if scope == "fandango3"
+            else f"[status:{Path(rel).stem}#{heading}]"
+            if scope == "status"
+            else f"[manual:{scope}/{rel}#{heading}]"
+        )
+        con.execute(
+            """
+            INSERT INTO chunks(chunk_id, doc_id, scope, heading_path, chunk_index, token_est, content, citation)
+            VALUES (?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (
+                chunk_id,
+                docs[key],
+                scope,
+                heading,
+                MA.token_est(content),
+                content,
+                citation,
+            ),
+        )
+        chunk_id += 1
+    con.commit()
+    con.close()
+
+
+class Fixture:
+    def __init__(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(prefix="murray-ask-test-")
+        self.root = Path(self.tmp.name)
+        self.ai_root = self.root / "ai-kb"
+        self.kb_dir = self.root / "kb"
+        self.db_dir = self.ai_root / "db"
+        self.models_dir = self.ai_root / "models"
+        self.status_dir = self.ai_root / "status"
+        self.sessions_dir = self.ai_root / "sessions"
+        self.handoffs_dir = self.sessions_dir / "handoffs"
+        self.quip_state = self.root / "quip-idx"
+        for d in (
+            self.db_dir,
+            self.models_dir,
+            self.status_dir,
+            self.handoffs_dir,
+            self.kb_dir,
+        ):
+            d.mkdir(parents=True, exist_ok=True)
+        (self.kb_dir / "INDEX.md").write_text(INDEX_MD, encoding="utf-8")
+        (self.status_dir / "2026-12-29.md").write_text(
+            "# Status\n\n## Hardware\nRAM libre 12 GiB. Disco /srv/media 400G.\n",
+            encoding="utf-8",
+        )
+        os.symlink("2026-12-29.md", self.status_dir / "latest.md")
+        write_bundle(
+            self.db_dir / "manuals-bundle.sqlite",
+            "manuals-core",
+            [
+                (
+                    "ubuntu",
+                    "netplan/cli.md",
+                    "Netplan CLI",
+                    "Use netplan apply after editing 50-wifi.yaml on Ubuntu Server.",
+                ),
+                (
+                    "portainer",
+                    "portainer/install.md",
+                    "Install",
+                    "Portainer CE listens on 9443 and manages local Docker environments.",
+                ),
+                (
+                    "samba",
+                    "vfs_fruit.8.xml.txt",
+                    "vfs_fruit",
+                    "vfs_fruit enables Apple SMB fruit extensions including streams_xattr.",
+                ),
+                (
+                    "arr",
+                    "prowlarr.md",
+                    "Indexers",
+                    "Prowlarr 429 responses need backoff when Cloudflare challenges 1337x.",
+                ),
+            ],
+        )
+        write_bundle(
+            self.db_dir / "local-state.sqlite",
+            "local-state",
+            [
+                (
+                    "fandango3",
+                    "04-arr-byparr-recyclarr.md",
+                    "Prowlarr",
+                    "fandango3 Prowlarr uses Byparr for Cloudflare 429 recovery.",
+                ),
+                (
+                    "status",
+                    "2026-12-29.md",
+                    "Hardware",
+                    "Daily snapshot RAM libre 12 GiB disk /srv/media.",
+                ),
+            ],
+        )
+        (self.db_dir / "broken.sqlite").write_bytes(b"not a database")
+        self.env = {
+            "AI_ROOT": str(self.ai_root),
+            "AI_BIND_ADDR": "127.0.0.1",
+            "AI_PORT": "11435",
+            "LLM_CTX_SIZE": "4096",
+            "MURRAY_KB_DIR": str(self.kb_dir),
+            "MURRAY_CTL_BIN": str(self.root / "missing-ctl"),
+            "MURRAY_SNAPSHOT_BIN": str(self.root / "missing-snapshot"),
+            "QUIP_STATE_FILE": str(self.quip_state),
+            "MURRAY_SILENT_LORE": "",
+        }
+
+    def close(self) -> None:
+        self.tmp.cleanup()
+
+    def cfg(self):
+        with mock.patch.dict(os.environ, self.env, clear=False):
+            return MA.Config.from_env()
+
+    def run_cli(self, args: list[str], extra_env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.update(self.env)
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, str(ENGINE), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+
+
+class MurrayAskTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = Fixture()
+
+    def tearDown(self) -> None:
+        self.fx.close()
+
+    def test_combinable_scope_filter(self) -> None:
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        retriever.discover()
+        scopes = retriever.parse_scopes("ubuntu,portainer")
+        hits = retriever.search("netplan portainer docker", scopes)
+        self.assertTrue(hits)
+        self.assertTrue(all(h.scope in {"ubuntu", "portainer"} for h in hits))
+        all_hits = retriever.search("vfs_fruit netplan portainer", None)
+        scopes_seen = {h.scope for h in all_hits}
+        self.assertTrue({"ubuntu", "portainer", "samba"} & scopes_seen)
+        retriever.close()
+
+    def test_invalid_scope_fails_cleanly(self) -> None:
+        proc = self.fx.run_cli(["-c", "not-a-scope", "hola"])
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("scope desconocido", proc.stderr)
+        self.assertIn("--contexts", proc.stderr)
+
+    def test_fts_special_chars_never_raise(self) -> None:
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        retriever.discover()
+        nasty = '"vfs_fruit" OR NOT (foo:bar)* NEAR(a b) foo-bar AND samba'
+        sanitized = MA.sanitize_fts_query(nasty)
+        self.assertNotIn("NOT", sanitized.split())
+        self.assertNotIn(":", sanitized)
+        hits = retriever.search(nasty, ["samba"])
+        self.assertTrue(any("vfs_fruit" in h.content for h in hits))
+        retriever.close()
+
+    def test_r2_only_fallback_without_vectors(self) -> None:
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=False)
+        retriever.discover()
+        self.assertFalse(retriever.vector_ready)
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf):
+            retriever.emit_fallback_notice()
+        notice = buf.getvalue()
+        self.assertIn("FTS5 BM25 only", notice)
+        hits = retriever.search("vfs_fruit", ["samba"])
+        self.assertTrue(hits)
+        retriever.close()
+
+        quiet = MA.Retriever(cfg, json_mode=True)
+        quiet.discover()
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf):
+            quiet.emit_fallback_notice()
+        self.assertEqual(buf.getvalue(), "")
+        quiet.close()
+
+    def test_multi_bundle_discovers_extra_sqlite(self) -> None:
+        write_bundle(
+            self.fx.db_dir / "extra-bundle.sqlite",
+            "extra",
+            [
+                (
+                    "cockpit",
+                    "cockpit.md",
+                    "Cockpit",
+                    "Cockpit storaged mounts USB disks on port 9090.",
+                )
+            ],
+        )
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        bundles = retriever.discover()
+        names = {b.path.name for b in bundles}
+        self.assertIn("manuals-bundle.sqlite", names)
+        self.assertIn("local-state.sqlite", names)
+        self.assertIn("extra-bundle.sqlite", names)
+        self.assertNotIn("broken.sqlite", names)
+        hits = retriever.search("Cockpit storaged USB", ["cockpit"])
+        self.assertTrue(any(h.bundle == "extra-bundle.sqlite" for h in hits))
+        retriever.close()
+
+        proc = self.fx.run_cli(["--contexts", "--json"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertIn("extra-bundle.sqlite", payload["bundles"])
+        scopes = {row["scope"] for row in payload["scopes"]}
+        self.assertIn("cockpit", scopes)
+
+    def test_token_budget_cap(self) -> None:
+        builder = MA.PromptBuilder(4096)
+        hits = []
+        for i in range(40):
+            hits.append(
+                MA.ChunkHit(
+                    bundle="manuals-bundle.sqlite",
+                    chunk_id=i,
+                    scope="ubuntu",
+                    citation=f"[manual:ubuntu/doc.md#H{i}]",
+                    heading_path=f"H{i}",
+                    content=("lorem ipsum dolor sit amet " * 80),
+                    score=1.0 - i * 0.01,
+                )
+            )
+        packed = builder.build(
+            question="como aplico netplan?",
+            concise=True,
+            hits=hits,
+            handoff="short handoff " * 20,
+            history=[{"role": "user", "content": "hola " * 50}],
+            resume_mode="short",
+        )
+        self.assertLessEqual(packed["prompt_tokens"], packed["max_prompt_tokens"])
+        self.assertGreaterEqual(packed["generation_headroom"], 900)
+        self.assertLessEqual(MA.token_est(builder.system_prompt(False)), 350)
+        self.assertLessEqual(MA.token_est(builder.system_prompt(True)), 350)
+
+    def test_handoff_three_versions_resume_and_list(self) -> None:
+        store = MA.HandoffStore(self.fx.handoffs_dir)
+        paths = []
+        for slug in ("alpha", "bravo", "charlie"):
+            paths.append(
+                store.save(
+                    slug,
+                    profile="normal",
+                    scopes="fandango3,arr",
+                    goal=f"goal {slug}",
+                    facts=[f"fact {slug}"],
+                    blocker="None",
+                    next_step="seguir",
+                    extended=f"EXTENDED BODY {slug} unique-token-{slug}",
+                    session_id="sess",
+                    status_date="2026-12-29",
+                )
+            )
+        names = [p.name for p in store.list_versions()]
+        self.assertEqual(len(names), 3)
+        self.assertTrue(names[0].startswith("v0001-"))
+        self.assertTrue(names[1].startswith("v0002-"))
+        self.assertTrue(names[2].startswith("v0003-"))
+        self.assertTrue(paths[0].exists() and paths[1].exists())
+        last = store.last_used_path()
+        self.assertTrue(last.is_symlink())
+        self.assertEqual(os.readlink(last), paths[2].name)
+        self.assertFalse(os.readlink(last).startswith("/"))
+
+        listed = self.fx.run_cli(["--list-handoffs"])
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertIn("3 versioned handoffs", listed.stdout)
+        self.assertIn("goal alpha", listed.stdout)
+        self.assertIn("goal bravo", listed.stdout)
+        self.assertIn("goal charlie", listed.stdout)
+
+        short = store.load("short")
+        self.assertIn("goal charlie", short)
+        self.assertNotIn("EXTENDED BODY charlie", short)
+        self.assertNotIn(MA.SHORT_START, short)
+
+        full = store.load("full")
+        self.assertIn("SHORT CONTEXT", full)
+        self.assertIn("EXTENDED BODY charlie", full)
+
+        v1 = store.load("v0001:short")
+        self.assertIn("goal alpha", v1)
+        self.assertNotIn("EXTENDED BODY alpha", v1)
+
+        cli_short = self.fx.run_cli(["--resume", "short"])
+        self.assertEqual(cli_short.returncode, 0, cli_short.stderr)
+        self.assertIn("goal charlie", cli_short.stdout)
+        self.assertNotIn("EXTENDED BODY charlie", cli_short.stdout)
+
+        cli_full = self.fx.run_cli(["--resume", "full"])
+        self.assertIn("EXTENDED BODY charlie", cli_full.stdout)
+
+        cli_v1 = self.fx.run_cli(["--resume", "v0001:short"])
+        self.assertIn("goal alpha", cli_v1.stdout)
+
+        save = self.fx.run_cli(["--save-handoff", "offline-save", "--json"])
+        self.assertEqual(save.returncode, 0, save.stderr)
+        payload = json.loads(save.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["saved"].startswith("v0004-"))
+        self.assertEqual(os.readlink(store.last_used_path()), payload["saved"])
+
+        bad = self.fx.run_cli(["--save-handoff", "../etc/passwd"])
+        self.assertEqual(bad.returncode, 2)
+
+    def test_short_fallback_without_markers(self) -> None:
+        store = MA.HandoffStore(self.fx.handoffs_dir)
+        path = store.save(
+            "marked",
+            profile="normal",
+            scopes="all",
+            goal="g",
+            facts=["f"],
+            blocker="None",
+            next_step="n",
+            extended="ext",
+        )
+        raw = "manual edit without markers\n" + ("x" * 2000)
+        path.write_text(raw, encoding="utf-8")
+        short, marked = store.extract_short(raw)
+        self.assertFalse(marked)
+        self.assertEqual(len(short), MA.SHORT_FALLBACK_CHARS)
+
+    def test_quip_rotation_and_mute_paths(self) -> None:
+        rotator = MA.QuipRotator(self.fx.quip_state)
+        self.assertGreaterEqual(len(MA.QUIPS), 12)
+        first = rotator.next_quip("ubuntu,portainer")
+        second = rotator.next_quip("ubuntu,portainer")
+        self.assertNotEqual(first, second)
+        self.assertIn("ubuntu,portainer", first)
+
+        args_base = dict(
+            quiet_lore=False, no_quips=False, concise=False, json=False
+        )
+        mute_cases = [
+            {"quiet_lore": True},
+            {"no_quips": True},
+            {"concise": True},
+            {"json": True},
+        ]
+        for extra in mute_cases:
+            ns = argparse.Namespace(**{**args_base, **extra})
+            buf = io.StringIO()
+            with mock.patch("sys.stderr", buf):
+                emitted = rotator.emit("arr", ns)
+            self.assertEqual(emitted, "")
+            self.assertEqual(buf.getvalue(), "")
+
+        with mock.patch.dict(os.environ, {"MURRAY_SILENT_LORE": "1"}):
+            ns = argparse.Namespace(**args_base)
+            buf = io.StringIO()
+            with mock.patch("sys.stderr", buf):
+                emitted = rotator.emit("arr", ns)
+            self.assertEqual(emitted, "")
+            self.assertEqual(buf.getvalue(), "")
+
+        proc = self.fx.run_cli(["-c", "samba", "--json", "vfs_fruit"])
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertIn("ok", payload)
+
+        for flag in ("--quiet-lore", "--no-quips", "--concise"):
+            proc = self.fx.run_cli(["-c", "samba", flag, "vfs_fruit"])
+            self.assertNotIn("Murray:", proc.stderr)
+            self.assertNotIn("foramen magnum", proc.stderr)
+
+        proc = self.fx.run_cli(
+            ["-c", "samba", "vfs_fruit"], extra_env={"MURRAY_SILENT_LORE": "1"}
+        )
+        self.assertNotIn("Murray:", proc.stderr)
+
+        proc = self.fx.run_cli(["-c", "samba", "vfs_fruit"])
+        self.assertIn("Murray:", proc.stderr)
+
+    def test_status_date_rejects_path_traversal(self) -> None:
+        proc = self.fx.run_cli(["--status-date", "../etc/passwd", "ram"])
+        self.assertEqual(proc.returncode, 2)
+        proc_ok = self.fx.run_cli(["--status-date", "2026-12-29", "--contexts"])
+        self.assertEqual(proc_ok.returncode, 0)
+
+    def test_security_negative_scan(self) -> None:
+        src = ENGINE.read_text(encoding="utf-8")
+        forbidden = [
+            "samba.env",
+            "config.xml",
+            "docker.sock",
+            "media-backup.env",
+            "/opt/stacks/media/.env",
+            "Bazarr",
+        ]
+        for needle in forbidden:
+            self.assertNotIn(needle, src)
+
+        opened: list[str] = []
+        real_open = io.open
+
+        def guarded_open(file, *args, **kwargs):
+            path = str(file)
+            opened.append(path)
+            lowered = path.lower()
+            for needle in (
+                "samba.env",
+                "config.xml",
+                "docker.sock",
+                "media-backup.env",
+                "/opt/stacks/media/.env",
+            ):
+                if needle in lowered:
+                    raise AssertionError(f"forbidden open: {path}")
+            return real_open(file, *args, **kwargs)
+
+        cfg = self.fx.cfg()
+        with mock.patch("io.open", guarded_open), mock.patch("builtins.open", guarded_open):
+            retriever = MA.Retriever(cfg, json_mode=True)
+            retriever.discover()
+            retriever.search("vfs_fruit", ["samba"])
+            (cfg.kb_dir / "INDEX.md").read_text(encoding="utf-8")
+            retriever.auto_route("429 prowlarr")
+            retriever.close()
+            store = MA.HandoffStore(cfg.handoffs_dir)
+            store.save(
+                "sec",
+                profile="normal",
+                scopes="samba",
+                goal="g",
+                facts=["f"],
+                blocker="None",
+                next_step="n",
+                extended="e",
+            )
+        self.assertTrue(opened)
+        joined = "\n".join(opened).lower()
+        self.assertNotIn("samba.env", joined)
+        self.assertNotIn("config.xml", joined)
+        self.assertNotIn("docker.sock", joined)
+
+        proc = self.fx.run_cli(["--contexts"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_wrapper_prefers_python_and_is_executable(self) -> None:
+        self.assertTrue(WRAPPER.is_file())
+        self.assertTrue(os.access(WRAPPER, os.X_OK))
+        env = os.environ.copy()
+        env.update(self.fx.env)
+        env["MURRAY_KB_PYTHON"] = sys.executable
+        proc = subprocess.run(
+            [str(WRAPPER), "--contexts", "--json"],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        json.loads(proc.stdout)
+
+    def test_large_latest_md_does_not_starve_manual_chunks(self) -> None:
+        huge = (
+            "# Status\n\n## Hardware\nRAM libre 12 GiB.\n\n## Docker\n"
+            + ("container stats filler line for starvation test\n" * 400)
+        )
+        self.assertGreaterEqual(len(huge.encode("utf-8")), 15 * 1024)
+        (self.fx.status_dir / "2026-12-29.md").write_text(huge, encoding="utf-8")
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        builder = MA.PromptBuilder(4096)
+        question = "Prowlarr 429 vfs_fruit netplan RAM"
+
+        hits_combo, _ = MA.retrieve_for_question(
+            cfg, retriever, question, "arr,status", None
+        )
+        packed_combo = builder.build(
+            question=question, concise=True, hits=hits_combo, resume_mode="short"
+        )
+        combo_scopes = {h.scope for h in packed_combo["hits"]}
+        self.assertIn("status", combo_scopes)
+        self.assertIn("arr", combo_scopes)
+        self.assertFalse(
+            any(h.source == "status-file" and len(h.content) > 4000 for h in packed_combo["hits"])
+        )
+
+        hits_all, _ = MA.retrieve_for_question(cfg, retriever, question, "all", None)
+        packed_all = builder.build(
+            question=question, concise=True, hits=hits_all, resume_mode="short"
+        )
+        all_scopes = {h.scope for h in packed_all["hits"]}
+        self.assertIn("status", all_scopes)
+        self.assertTrue({"arr", "ubuntu", "samba"} & all_scopes)
+        self.assertFalse(
+            any(h.source == "status-file" and len(h.content) > 4000 for h in packed_all["hits"])
+        )
+        retriever.close()
+
+    def test_question_preserved_on_prompt_overflow(self) -> None:
+        builder = MA.PromptBuilder(4096)
+        question = "DISTINCTIVE_QUESTION_TOKEN_vfs_fruit_1337x_keep_me"
+        hits = []
+        for i in range(50):
+            hits.append(
+                MA.ChunkHit(
+                    bundle="manuals-bundle.sqlite",
+                    chunk_id=i,
+                    scope="ubuntu",
+                    citation=f"[manual:ubuntu/doc.md#H{i}]",
+                    heading_path=f"H{i}",
+                    content=("overflow evidence payload " * 120),
+                    score=1.0 - i * 0.01,
+                )
+            )
+        packed = builder.build(
+            question=question,
+            concise=False,
+            hits=hits,
+            handoff=("HANDOFF BLOCK " * 200),
+            history=[{"role": "user", "content": "historial previo " * 80}],
+            resume_mode="full",
+        )
+        user = packed["messages"][-1]["content"]
+        self.assertIn("QUESTION:\n" + question, user)
+        self.assertTrue(user.rstrip().endswith(question))
+        self.assertLessEqual(packed["prompt_tokens"], packed["max_prompt_tokens"])
+        self.assertGreaterEqual(packed["generation_headroom"], 900)
+
+    def test_quip_rotator_falls_back_when_primary_unwritable(self) -> None:
+        blocked = self.fx.root / "blocked-quips"
+        blocked.mkdir()
+        primary = blocked / "quip-idx"
+        fallback = self.fx.sessions_dir / ".quip-idx"
+        os.chmod(blocked, 0o555)
+        try:
+            rotator = MA.QuipRotator(primary, fallback_state_file=fallback)
+            first = rotator.next_quip("arr")
+            second = rotator.next_quip("arr")
+            self.assertNotEqual(first, second)
+            self.assertTrue(fallback.is_file())
+            self.assertFalse(primary.exists())
+        finally:
+            os.chmod(blocked, 0o755)
+
+    def test_embedder_not_reinitialized_across_reload(self) -> None:
+        cfg = self.fx.cfg()
+        onnx = cfg.models_dir / MA.ONNX_FILENAME
+        tok = cfg.models_dir / MA.TOKENIZER_FILENAME
+        onnx.write_bytes(b"fake-onnx")
+        tok.write_text("{}", encoding="utf-8")
+        calls: list[tuple[str, str]] = []
+
+        class FakeEmbedder:
+            def __init__(self, onnx_path, tokenizer_path):
+                calls.append((str(onnx_path), str(tokenizer_path)))
+
+            def embed_query(self, text: str) -> list[float]:
+                return [0.0] * MA.EMBED_DIM
+
+        retriever = MA.Retriever(cfg, json_mode=True)
+        retriever.discover()
+        retriever.bundles[0].has_vec = True
+        fake_mods = {
+            "sqlite_vec": mock.MagicMock(),
+            "onnxruntime": mock.MagicMock(),
+            "tokenizers": mock.MagicMock(),
+        }
+        with mock.patch.dict(sys.modules, fake_mods), mock.patch.object(
+            MA, "E5QueryEmbedder", FakeEmbedder
+        ):
+            retriever._init_embedder()
+            first = retriever.embedder
+            self.assertIsNotNone(first)
+            retriever.search("vfs_fruit", ["samba"])
+            retriever.reload_bundles()
+            retriever.bundles[0].has_vec = True
+            retriever._init_embedder()
+            retriever.search("netplan apply", ["ubuntu"])
+            self.assertIs(retriever.embedder, first)
+            self.assertEqual(len(calls), 1)
+        retriever.close()
+
+    def test_auto_route_uses_index(self) -> None:
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        retriever.discover()
+        routed = retriever.auto_route("por que Prowlarr tira 429 en 1337x")
+        self.assertIsNotNone(routed)
+        assert routed is not None
+        self.assertIn("fandango3", routed)
+        self.assertIn("arr", routed)
+        retriever.close()
+
+
+if __name__ == "__main__":
+    suite = unittest.defaultTestLoader.loadTestsFromTestCase(MurrayAskTests)
+    result = unittest.TextTestRunner(verbosity=2).run(suite)
+    print(f"{result.testsRun - len(result.failures) - len(result.errors)} PASS / {len(result.failures) + len(result.errors)} FAIL")
+    sys.exit(0 if result.wasSuccessful() else 1)

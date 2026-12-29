@@ -20,6 +20,8 @@
 # Perfiles opcionales:
 #   Plex:      docker compose --profile plex up -d plex
 #   Recyclarr: docker compose run --rm recyclarr sync
+#   AI/LLM:    docker compose --profile ai up -d murray-llm
+#              (0 MB idle: `docker compose up -d` NO arranca murray-llm)
 # ==============================================================================
 
 networks:
@@ -414,4 +416,68 @@ services:
     labels:
       org.murray.role: "smb-share"
       org.murray.lore: "Tan hermetico como el ataud de segunda mano de Stan, listo para macOS Finder"
+
+  # Inferencia local CPU-only (llama-server). Profile `ai`: `docker compose up -d`
+  # lo deja en 0 MB. Loopback only. Sin docker.sock, sin .env, sin /srv/media.
+  murray-llm:
+    image: ghcr.io/ggml-org/llama.cpp:server-b13741@sha256:f4f011fbe563d864a1cac994d9f12962c58ce6b2cc62eaf75da758a85e2fb6b2
+    container_name: murray-llm
+    profiles:
+      - ai
+    restart: "no"
+    user: "${PUID:-1000}:${PGID:-1000}"
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: ${LLM_MEM_LIMIT:-10g}
+    memswap_limit: ${LLM_MEM_LIMIT:-10g}
+    cpus: ${LLM_CPUS:-2.0}
+    networks:
+      - media_net
+    ports:
+      - "${AI_BIND_ADDR:-127.0.0.1}:${AI_PORT:-11435}:8080"
+    volumes:
+      - ${AI_ROOT:-/srv/ai-kb}/models:/models:ro
+    command:
+      - --model
+      - /models/${LLM_ACTIVE_MODEL:-Qwen3-14B-Q4_K_M.gguf}
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+      - --ctx-size
+      - ${LLM_CTX_SIZE:-4096}
+      - --threads
+      - ${LLM_THREADS:-2}
+      - --threads-batch
+      - ${LLM_THREADS_BATCH:-2}
+      - --parallel
+      - "1"
+      - --n-gpu-layers
+      - "0"
+      - --load-mode
+      - mmap
+      - --cache-reuse
+      - "256"
+      - --cache-ram
+      - "0"
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --jinja
+      - --reasoning
+      - "off"
+      - --reasoning-budget
+      - "0"
+      - --fit
+      - "off"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 24
+      start_period: 180s
+    labels:
+      org.murray.role: "local-llm"
+      org.murray.lore: "El craneo de Murray habla solo cuando lo invocan; en reposo no gasta ni un doblon de RAM"
 

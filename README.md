@@ -268,3 +268,30 @@ El archivo `stacks/media/docker-compose.yml` no contiene ni una sola referencia 
 5. El portal no sigue a `BIND_ADDR`. En el VPS poné `PORTAL_MDNS=0` y, si el firewall de la nube es el cerrojo, `EDGE_BIND_IP` en la IP pública o en `0.0.0.0`. ufw no lo contiene. Un `.local` no saca certificado público; para el dominio real, `TLS_MODE=acme`.
 
 *(Si corrés `murrayplagaimortal.sh` en un VPS Ubuntu, podés pasar `KEEP_CLOUD_INIT=1 SKIP_BARE_METAL_HW=1 ENABLE_LENOVO_OVERRIDE=0` para respetar `cloud-init` y omitir el hardening físico de la laptop).*
+
+---
+
+## 9. Asistente local Option A (`murray-ask`)
+
+Murray habla solo por SSH, en loopback, sin abrir puertos nuevos. El módulo 07 deja `murray-ask` en `/usr/local/bin`. El LLM (`murray-llm`) sigue en **0 MB** hasta que lo invocás.
+
+```bash
+# Ver scopes y chunks de los SQLite instalados
+murray-ask --contexts
+
+# Pregunta one-shot (perfil normal 14B; el media stack sigue arriba)
+murray-ask -c fandango3,arr "¿por qué Prowlarr a veces tira 429?"
+
+# Modo seco, sin quips
+murray-ask --concise --quiet-lore -c ubuntu,samba "¿qué hace vfs_fruit?"
+
+# Full power 30B (pausa el media pesado; --stop lo restaura)
+murray-ask --solo --concise -c fandango3 "resumí la arquitectura de hardlinks"
+murray-ask --stop
+
+# Handoffs versionados
+murray-ask --list-handoffs
+murray-ask --resume short "seguí desde el último contexto"
+```
+
+`-c` acepta scopes combinables (`ubuntu,portainer`, `arr,status`, `all`). Si lo omitís, Murray auto-rutea con `/opt/stacks/media/kb/INDEX.md`. `--fresh` refresca el snapshot diario sin sudo. Los handoffs viven en `/srv/ai-kb/sessions/handoffs/` con `last-used.md` apuntando al último `v000N-...md`.

@@ -49,7 +49,7 @@ extract_xml_key() {
 }
 
 check_storage_and_memory() {
-  local root_line root_size root_used
+  local root_line root_used
   root_line="$(df -h / | awk 'NR==2 {print $2 " total, " $4 " libres (" $5 " usado)"}')"
   root_used="$(df -P / | awk 'NR==2 {gsub(/%/,"",$5); print $5}')"
   if [[ "${root_used:-0}" -ge 90 ]]; then
@@ -102,7 +102,7 @@ check_storage_and_memory() {
 
 check_hardware_and_os() {
   # ideapad_laptop
-  if lsmod 2>/dev/null | awk '{print $1}' | grep -Fxq "ideapad_laptop"; then
+  if grep -Fxq "ideapad_laptop" <<<"$(lsmod 2>/dev/null | awk '{print $1}')"; then
     emit_check "WARN" "ideapad_laptop" "Módulo aún cargado en memoria (requiere reboot o modprobe -r)"
   elif [[ -f /etc/modprobe.d/blacklist-ideapad.conf ]]; then
     emit_check "PASS" "ideapad_laptop" "Blacklisted y no cargado"
@@ -157,19 +157,19 @@ check_hardware_and_os() {
   fi
 
   # Ausencia de Snap, NetworkManager, cockpit-pcp
-  if dpkg-query -W -f='${Status}' snapd 2>/dev/null | grep -Fxq "install ok installed"; then
+  if grep -Fxq "install ok installed" <<<"$(dpkg-query -W -f='${Status}' snapd 2>/dev/null || true)"; then
     emit_check "FAIL" "Snap / snapd" "snapd sigue instalado"
   else
     emit_check "PASS" "Snap / snapd" "Ausente + pin APT: $([[ -f /etc/apt/preferences.d/nosnap.pref ]] && printf 'activo' || printf 'faltante')"
   fi
 
-  if dpkg-query -W -f='${Status}' network-manager 2>/dev/null | grep -Fxq "install ok installed"; then
+  if grep -Fxq "install ok installed" <<<"$(dpkg-query -W -f='${Status}' network-manager 2>/dev/null || true)"; then
     emit_check "WARN" "NetworkManager" "Instalado (verificar que no interfiera con systemd-networkd)"
   else
     emit_check "PASS" "NetworkManager" "Ausente (Netplan/systemd-networkd intacto)"
   fi
 
-  if dpkg-query -W -f='${Status}' cockpit-pcp 2>/dev/null | grep -Fxq "install ok installed"; then
+  if grep -Fxq "install ok installed" <<<"$(dpkg-query -W -f='${Status}' cockpit-pcp 2>/dev/null || true)"; then
     emit_check "WARN" "cockpit-pcp" "Instalado (escribe métricas continuas al HDD)"
   else
     emit_check "PASS" "cockpit-pcp" "Ausente (cero escrituras de telemetría)"
@@ -349,6 +349,130 @@ check_docker_and_apis() {
   fi
 }
 
+check_local_ai() {
+  local compose_file="${STACK_DIR}/docker-compose.yml"
+  if [[ ! -f "${compose_file}" ]]; then
+    emit_check "WARN" "murray-llm compose" "No existe ${compose_file}"
+    return 0
+  fi
+
+  if grep -Eq '^[[:space:]]*murray-llm:' "${compose_file}"; then
+    emit_check "PASS" "murray-llm compose" "servicio presente en docker-compose.yml"
+  else
+    emit_check "WARN" "murray-llm compose" "servicio murray-llm ausente (correr modulo 07 / desplegar compose)"
+    return 0
+  fi
+
+  if grep -Eq '127\.0\.0\.1:\$\{AI_PORT:-11435\}:8080|\$\{AI_BIND_ADDR:-127\.0\.0\.1\}:\$\{AI_PORT:-11435\}:8080' "${compose_file}"; then
+    emit_check "PASS" "murray-llm bind" "loopback 11435 publicado solo en compose"
+  else
+    emit_check "FAIL" "murray-llm bind" "no se encontro bind loopback 11435 en compose"
+  fi
+
+  if grep -q 'docker.sock' <<<"$(grep -A 80 -E '^[[:space:]]*murray-llm:' "${compose_file}" || true)"; then
+    emit_check "FAIL" "murray-llm sock" "docker.sock aparece cerca del servicio murray-llm"
+  else
+    emit_check "PASS" "murray-llm sock" "sin docker.sock en el servicio LLM"
+  fi
+
+  if grep -q 'restart: "no"' <<<"$(grep -A 80 -E '^[[:space:]]*murray-llm:' "${compose_file}" || true)"; then
+    emit_check "PASS" "murray-llm restart" "restart: no (no revive solo)"
+  else
+    emit_check "WARN" "murray-llm restart" "no se confirmo restart: no"
+  fi
+
+  local llm_state
+  llm_state="$(docker inspect -f '{{.State.Status}}' murray-llm 2>/dev/null || printf 'missing')"
+  if [[ "${llm_state}" == "running" ]]; then
+    emit_check "PASS" "murray-llm runtime" "running (invocado on-demand)"
+  else
+    emit_check "PASS" "murray-llm runtime" "idle (${llm_state}) — 0 MB esperado fuera de ensure-up"
+  fi
+
+  if systemctl is-active --quiet murray-llm-idle-watchdog.timer 2>/dev/null; then
+    emit_check "PASS" "murray-llm watchdog" "murray-llm-idle-watchdog.timer activo"
+  else
+    emit_check "WARN" "murray-llm watchdog" "timer idle ausente o inactivo"
+  fi
+
+  if systemctl is-enabled --quiet murray-llm-boot-restore.service 2>/dev/null; then
+    emit_check "PASS" "murray-llm boot-restore" "unit habilitada"
+  else
+    emit_check "WARN" "murray-llm boot-restore" "unit no habilitada"
+  fi
+
+  local paused_file="/var/lib/murray-ai/paused-containers.list"
+  if [[ -s "${paused_file}" ]]; then
+    if [[ "${llm_state}" == "running" ]]; then
+      emit_check "PASS" "paused-containers" "solo-mode activo; lista presente"
+    else
+      emit_check "WARN" "paused-containers" "lista presente con murray-llm detenido (watchdog/boot-restore deberian restaurar)"
+    fi
+  else
+    emit_check "PASS" "paused-containers" "sin contenedores pausados"
+  fi
+}
+
+check_daily_snapshot() {
+  local ai_root status_dir latest now mtime age
+  ai_root="$(read_env_var "${ENV_FILE}" "AI_ROOT" "/srv/ai-kb")"
+  status_dir="${ai_root}/status"
+  latest="${status_dir}/latest.md"
+
+  if systemctl is-active --quiet murray-daily-snapshot.timer 2>/dev/null; then
+    emit_check "PASS" "snapshot timer" "murray-daily-snapshot.timer activo"
+  else
+    emit_check "WARN" "snapshot timer" "murray-daily-snapshot.timer ausente o inactivo (host fresco o modulo 07 pendiente)"
+  fi
+
+  if [[ ! -e "${latest}" ]]; then
+    emit_check "WARN" "snapshot latest.md" "aun no existe ${latest} (el timer diario o --now todavia no corrio)"
+    return 0
+  fi
+
+  now="$(date +%s)"
+  mtime="$(stat -L -c '%Y' "${latest}" 2>/dev/null || stat -L -f '%m' "${latest}" 2>/dev/null || printf '0')"
+  if [[ ! "${mtime}" =~ ^[0-9]+$ ]] || [[ "${mtime}" -eq 0 ]]; then
+    emit_check "WARN" "snapshot latest.md" "no se pudo leer mtime de ${latest}"
+    return 0
+  fi
+  age=$(( now - mtime ))
+  if [[ "${age}" -lt 129600 ]]; then
+    emit_check "PASS" "snapshot latest.md" "fresco (${age}s < 36h) ${latest}"
+  else
+    emit_check "WARN" "snapshot latest.md" "stale (${age}s >= 36h); corre sudo murray-daily-snapshot --now"
+  fi
+}
+
+check_murray_ask() {
+  local ai_root db_dir sessions_dir sqlite_count
+  ai_root="$(read_env_var "${ENV_FILE}" "AI_ROOT" "/srv/ai-kb")"
+  db_dir="${ai_root}/db"
+  sessions_dir="${ai_root}/sessions/handoffs"
+
+  if [[ -x /usr/local/bin/murray-ask ]]; then
+    emit_check "PASS" "murray-ask bin" "/usr/local/bin/murray-ask ejecutable"
+  else
+    emit_check "WARN" "murray-ask bin" "ausente (host fresco o modulo 07 pendiente)"
+  fi
+
+  sqlite_count=0
+  if [[ -d "${db_dir}" ]]; then
+    sqlite_count="$(find "${db_dir}" -maxdepth 1 -type f -name '*.sqlite' 2>/dev/null | wc -l | tr -d ' ')"
+  fi
+  if [[ "${sqlite_count}" -gt 0 ]]; then
+    emit_check "PASS" "murray-ask dbs" "${sqlite_count} sqlite en ${db_dir}"
+  else
+    emit_check "WARN" "murray-ask dbs" "sin ${db_dir}/*.sqlite (KB sync todavia no corrio)"
+  fi
+
+  if [[ -d "${sessions_dir}" ]]; then
+    emit_check "PASS" "murray-ask handoffs" "${sessions_dir} presente"
+  else
+    emit_check "WARN" "murray-ask handoffs" "falta ${sessions_dir} (correr modulo 07)"
+  fi
+}
+
 check_backups() {
   if systemctl is-active --quiet media-config-backup.timer 2>/dev/null; then
     emit_check "PASS" "Backup timer" "media-config-backup.timer activo"
@@ -379,6 +503,11 @@ main() {
 
   printf '\n%s-- Contenedores & Conectividad API --%s\n' "${C_BOLD}" "${C_RESET}"
   check_docker_and_apis
+
+  printf '\n%s-- Local LLM (murray-llm, 0 MB idle) --%s\n' "${C_BOLD}" "${C_RESET}"
+  check_local_ai
+  check_daily_snapshot
+  check_murray_ask
 
   printf '\n%s-- Backups (BigWhoop) --%s\n' "${C_BOLD}" "${C_RESET}"
   check_backups

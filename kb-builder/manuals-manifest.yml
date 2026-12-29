@@ -1,0 +1,227 @@
+# Phase 2 pinned offline manuals catalog.
+# Harvest Markdown/text only. Strip images, binaries, and non-en/es locales.
+schema_version: 1
+hard_cap_bytes: 21474836480
+bundle_id: manuals-core
+canonical_scopes:
+  - ubuntu
+  - docker
+  - caddy
+  - portainer
+  - jellyfin
+  - plex
+  - qbittorrent
+  - byparr
+  - arr
+  - recyclarr
+  - samba
+  - cockpit
+
+strip_globs:
+  - "**/*.png"
+  - "**/*.jpg"
+  - "**/*.jpeg"
+  - "**/*.gif"
+  - "**/*.svg"
+  - "**/*.webp"
+  - "**/*.mp4"
+  - "**/*.pdf"
+  - "**/.git/**"
+  - "**/node_modules/**"
+  - "**/i18n/**"
+  - "**/*.zh.md"
+  - "**/*.fr.md"
+  - "**/*.de.md"
+
+git_sources:
+  - scope: ubuntu
+    name: canonical/ubuntu-server-documentation
+    url: https://github.com/canonical/ubuntu-server-documentation.git
+    branch: main
+    subpath: .
+  - scope: ubuntu
+    name: canonical/netplan
+    url: https://github.com/canonical/netplan.git
+    branch: main
+    subpath: doc
+  - scope: docker
+    name: docker/docs
+    url: https://github.com/docker/docs.git
+    branch: main
+    subpath: content
+  - scope: docker
+    name: linuxserver/docker-documentation
+    url: https://github.com/linuxserver/docker-documentation.git
+    branch: main
+    subpath: .
+  - scope: caddy
+    name: caddyserver/website
+    url: https://github.com/caddyserver/website.git
+    branch: master
+    subpath: src/docs
+  - scope: portainer
+    name: portainer/portainer-docs
+    url: https://github.com/portainer/portainer-docs.git
+    branch: "2.45"
+    subpath: .
+  - scope: jellyfin
+    name: jellyfin/jellyfin.org
+    url: https://github.com/jellyfin/jellyfin.org.git
+    branch: master
+    subpath: docs
+  - scope: jellyfin
+    name: linuxserver/docker-jellyfin
+    url: https://github.com/linuxserver/docker-jellyfin.git
+    branch: master
+    subpath: .
+  - scope: plex
+    name: linuxserver/docker-plex
+    url: https://github.com/linuxserver/docker-plex.git
+    branch: master
+    subpath: .
+  - scope: qbittorrent
+    name: qbittorrent/qBittorrent
+    url: https://github.com/qbittorrent/qBittorrent.git
+    branch: master
+    subpath: .
+  - scope: qbittorrent
+    name: qbittorrent/qBittorrent.wiki
+    url: https://github.com/qbittorrent/qBittorrent.wiki.git
+    branch: master
+    subpath: .
+  - scope: byparr
+    name: ThePhaseless/Byparr
+    url: https://github.com/ThePhaseless/Byparr.git
+    branch: main
+    subpath: .
+  - scope: arr
+    name: Servarr/Wiki
+    url: https://github.com/Servarr/Wiki.git
+    branch: master
+    subpath: .
+  - scope: arr
+    name: bazarr/wiki
+    url: https://github.com/bazarr/wiki.git
+    branch: main
+    subpath: docs
+  - scope: arr
+    name: linuxserver/docker-prowlarr
+    url: https://github.com/linuxserver/docker-prowlarr.git
+    branch: main
+    subpath: .
+  - scope: arr
+    name: linuxserver/docker-sonarr
+    url: https://github.com/linuxserver/docker-sonarr.git
+    branch: master
+    subpath: .
+  - scope: arr
+    name: linuxserver/docker-radarr
+    url: https://github.com/linuxserver/docker-radarr.git
+    branch: master
+    subpath: .
+  - scope: arr
+    name: linuxserver/docker-lidarr
+    url: https://github.com/linuxserver/docker-lidarr.git
+    branch: master
+    subpath: .
+  - scope: arr
+    name: linuxserver/docker-bazarr
+    url: https://github.com/linuxserver/docker-bazarr.git
+    branch: master
+    subpath: .
+  - scope: arr
+    name: linuxserver/docker-qbittorrent
+    url: https://github.com/linuxserver/docker-qbittorrent.git
+    branch: master
+    subpath: .
+  - scope: recyclarr
+    name: recyclarr/wiki
+    url: https://github.com/recyclarr/wiki.git
+    branch: master
+    subpath: .
+  - scope: recyclarr
+    name: TRaSH-Guides/Guides
+    url: https://github.com/TRaSH-Guides/Guides.git
+    branch: master
+    subpath: docs
+  - scope: samba
+    name: ServerContainers/samba
+    url: https://github.com/ServerContainers/samba.git
+    branch: master
+    subpath: .
+  - scope: cockpit
+    name: cockpit-project/cockpit
+    url: https://github.com/cockpit-project/cockpit.git
+    branch: main
+    subpath: doc
+  - scope: ubuntu
+    name: smartmontools/smartmontools
+    url: https://github.com/smartmontools/smartmontools.git
+    branch: main
+    subpath: .
+  - scope: samba
+    name: samba-team/samba
+    url: https://github.com/samba-team/samba.git
+    branch: master
+    subpath: docs-xml/manpages
+
+# Official qBittorrent API key lives in source, not wiki Markdown.
+extra_text_files:
+  - scope: qbittorrent
+    name: qbittorrent/qBittorrent
+    repo: qbittorrent/qBittorrent
+    rel_path: src/webui/api/appcontroller.cpp
+    out_name: webapi-appcontroller.cpp.txt
+
+man_pages:
+  - scope: ubuntu
+    pages: [systemctl, journalctl, systemd, netplan, ufw, iptables, ip, ss, iw, lvextend, lvm, smartctl, smartd, sshd_config, sshd, avahi-daemon, bash, git, tmux, jq, sqlite3, rclone, openssl, curl, tar, rsync, crontab, mount, fstab, sysctl, free, vmstat, iostat]
+  - scope: samba
+    pages: [smb.conf, vfs_fruit, smbd, smbpasswd, testparm]
+  - scope: cockpit
+    pages: [cockpit, cockpit-ws]
+
+web_sources:
+  - scope: plex
+    name: plex-support-transcoding
+    url: https://support.plex.tv/articles/200250377-transcoding-media/
+    robots: https://support.plex.tv/robots.txt
+  - scope: plex
+    name: plex-support-claim
+    url: https://support.plex.tv/articles/204281528-why-am-i-locked-out-of-server-settings-and-how-do-i-get-in/
+    robots: https://support.plex.tv/robots.txt
+  - scope: samba
+    name: samba-vfs_fruit-html
+    url: https://www.samba.org/samba/docs/current/man-html/vfs_fruit.8.html
+    robots: https://www.samba.org/robots.txt
+
+manpage_packages:
+  - manpages
+  - manpages-dev
+  - systemd
+  - netplan.io
+  - ufw
+  - iptables
+  - iproute2
+  - iw
+  - lvm2
+  - smartmontools
+  - openssh-client
+  - openssh-server
+  - avahi-daemon
+  - bash
+  - git
+  - tmux
+  - jq
+  - sqlite3
+  - rclone
+  - openssl
+  - curl
+  - tar
+  - rsync
+  - cron
+  - mount
+  - procps
+  - sysstat
+  - samba-common-bin
+  - cockpit

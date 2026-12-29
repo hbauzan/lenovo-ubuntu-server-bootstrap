@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# scripts/murray-ask — Thin wrapper for the Option A murray-ask.py engine
+# Prefers the Phase 2 KB venv so sqlite-vec / onnxruntime / tokenizers resolve.
+# "El wrapper no piensa: solo despierta al interprete correcto y se corre."
+# ==============================================================================
+set -euo pipefail
+
+SOURCE_PATH="${BASH_SOURCE[0]}"
+if command -v readlink >/dev/null 2>&1; then
+  SOURCE_PATH="$(readlink -f "${SOURCE_PATH}" 2>/dev/null || printf '%s' "${SOURCE_PATH}")"
+fi
+SCRIPT_DIR="$(cd "$(dirname "${SOURCE_PATH}")" && pwd)"
+
+PY_CANDIDATE="${MURRAY_KB_PYTHON:-/opt/murray-kb-venv/bin/python}"
+if [[ -x "${PY_CANDIDATE}" ]]; then
+  PYTHON_BIN="${PY_CANDIDATE}"
+else
+  PYTHON_BIN="$(command -v python3)"
+fi
+
+ENGINE="${SCRIPT_DIR}/murray-ask.py"
+if [[ ! -f "${ENGINE}" ]]; then
+  ENGINE="/opt/stacks/media/murray-ask.py"
+fi
+if [[ ! -f "${ENGINE}" ]]; then
+  printf 'murray-ask: missing engine %s\n' "${ENGINE}" >&2
+  exit 1
+fi
+
+exec "${PYTHON_BIN}" "${ENGINE}" "$@"

@@ -1,0 +1,538 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# Modulo 07: Host setup del asistente local murray-llm (0 MB idle)
+# - Crea /srv/ai-kb y /var/lib/murray-ai
+# - Instala murray-llm-ctl + models.sha256 + units systemd (watchdog + boot restore)
+# - Instala murray-daily-snapshot (timer 04:50, redaccion, latest.md)
+# - Instala murray-ask.py + wrapper y symlink /usr/local/bin/murray-ask
+# - No arranca el contenedor LLM ni descarga modelos (eso es murray-llm-ctl)
+# "El kraken duerme en /srv/ai-kb; solo despierta cuando lo llamas por su nombre."
+# ==============================================================================
+set -euo pipefail
+IFS=$'\n\t'
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="${BOOTSTRAP_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+# shellcheck source=../lib/murray-ui.sh
+source "${REPO_ROOT}/lib/murray-ui.sh"
+
+readonly STACK_DIR="/opt/stacks/media"
+readonly CTL_SRC="${REPO_ROOT}/scripts/murray-llm-ctl.sh"
+readonly SHA_SRC="${REPO_ROOT}/scripts/models.sha256"
+readonly CTL_DST="${STACK_DIR}/murray-llm-ctl.sh"
+readonly SHA_DST="${STACK_DIR}/models.sha256"
+readonly CTL_BIN="/usr/local/bin/murray-llm-ctl"
+readonly TMPFILES_CONF="/etc/tmpfiles.d/murray-llm.conf"
+readonly WATCHDOG_SERVICE="/etc/systemd/system/murray-llm-idle-watchdog.service"
+readonly WATCHDOG_TIMER="/etc/systemd/system/murray-llm-idle-watchdog.timer"
+readonly BOOT_RESTORE_SERVICE="/etc/systemd/system/murray-llm-boot-restore.service"
+readonly KB_SYNC_SRC="${REPO_ROOT}/scripts/murray-kb-sync.sh"
+readonly KB_SYNC_DST="${STACK_DIR}/murray-kb-sync.sh"
+readonly KB_SYNC_BIN="/usr/local/bin/murray-kb-sync"
+readonly KB_VENV="/opt/murray-kb-venv"
+readonly SNAPSHOT_SRC="${REPO_ROOT}/scripts/murray-daily-snapshot.sh"
+readonly SNAPSHOT_SBIN="/usr/local/sbin/murray-daily-snapshot.sh"
+readonly SNAPSHOT_BIN="/usr/local/bin/murray-daily-snapshot"
+readonly SNAPSHOT_SERVICE="/etc/systemd/system/murray-daily-snapshot.service"
+readonly SNAPSHOT_TIMER="/etc/systemd/system/murray-daily-snapshot.timer"
+readonly SNAPSHOT_SUDOERS="/etc/sudoers.d/murray-daily-snapshot"
+readonly ASK_PY_SRC="${REPO_ROOT}/scripts/murray-ask.py"
+readonly ASK_WRAP_SRC="${REPO_ROOT}/scripts/murray-ask"
+readonly ASK_PY_DST="${STACK_DIR}/murray-ask.py"
+readonly ASK_WRAP_DST="${STACK_DIR}/murray-ask"
+readonly ASK_BIN="/usr/local/bin/murray-ask"
+
+resolve_owner() {
+  local target_user uid gid
+  target_user="$(detect_target_user)"
+  if [[ -n "${target_user}" ]]; then
+    uid="$(id -u "${target_user}")"
+    gid="$(id -g "${target_user}")"
+  else
+    uid=1000
+    gid=1000
+  fi
+  printf '%s:%s:%s\n' "${target_user:-murray}" "${uid}" "${gid}"
+}
+
+create_ai_directories() {
+  local owner uid gid ai_root
+  owner="$(resolve_owner)"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+  ai_root="/srv/ai-kb"
+  if [[ -f "${STACK_DIR}/.env" ]]; then
+    ai_root="$(read_env_var "${STACK_DIR}/.env" "AI_ROOT" "/srv/ai-kb")"
+  fi
+
+  local -a dirs=(
+    "${ai_root}"
+    "${ai_root}/models"
+    "${ai_root}/db"
+    "${ai_root}/status"
+    "${ai_root}/sessions"
+    "${ai_root}/sessions/handoffs"
+    "/var/lib/murray-ai"
+  )
+
+  if is_dry_run; then
+    log_dry "Crearia ${dirs[*]} (0755) owner ${uid}:${gid}."
+    return 0
+  fi
+
+  local dir
+  for dir in "${dirs[@]}"; do
+    install -d -m 0755 -o "${uid}" -g "${gid}" "${dir}"
+  done
+  log_ok "Directorios AI listos bajo ${ai_root} y /var/lib/murray-ai."
+}
+
+install_tmpfiles() {
+  if is_dry_run; then
+    log_dry "Instalaria ${TMPFILES_CONF} y crearia /run/murray-llm."
+    return 0
+  fi
+
+  local owner uid gid user group
+  owner="$(resolve_owner)"
+  user="${owner%%:*}"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+  group="$(getent group "${gid}" 2>/dev/null | cut -d: -f1 || true)"
+  group="${group:-${user}}"
+
+  local tmp
+  tmp="$(mktemp)"
+  printf 'd /run/murray-llm 0775 %s %s -\n' "${user}" "${group}" > "${tmp}"
+
+  install -m 0644 "${tmp}" "${TMPFILES_CONF}"
+  rm -f "${tmp}"
+  systemd-tmpfiles --create "${TMPFILES_CONF}" >/dev/null
+  log_ok "tmpfiles ${TMPFILES_CONF} aplicado (/run/murray-llm)."
+}
+
+deploy_stack_ai_files() {
+  local owner uid gid
+  owner="$(resolve_owner)"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+
+  if [[ ! -f "${CTL_SRC}" || ! -f "${SHA_SRC}" ]]; then
+    die "Faltan ${CTL_SRC} o ${SHA_SRC}."
+  fi
+
+  if is_dry_run; then
+    log_dry "Desplegaria compose AI, ${CTL_DST}, ${SHA_DST}, murray-kb-sync y symlink ${CTL_BIN}."
+    return 0
+  fi
+
+  install -d -m 0755 "${STACK_DIR}"
+
+  local file
+  for file in docker-compose.yml docker-compose.lenovo.yml .env.example; do
+    if [[ -f "${REPO_ROOT}/stacks/media/${file}" ]]; then
+      if [[ -f "${STACK_DIR}/${file}" ]] && ! cmp -s "${REPO_ROOT}/stacks/media/${file}" "${STACK_DIR}/${file}"; then
+        cp -a "${STACK_DIR}/${file}" "${STACK_DIR}/${file}.bak"
+      fi
+      install -m 0644 -o "${uid}" -g "${gid}" "${REPO_ROOT}/stacks/media/${file}" "${STACK_DIR}/${file}"
+    fi
+  done
+
+  install -m 0755 -o "${uid}" -g "${gid}" "${CTL_SRC}" "${CTL_DST}"
+  install -m 0644 -o "${uid}" -g "${gid}" "${SHA_SRC}" "${SHA_DST}"
+  if [[ -f "${KB_SYNC_SRC}" ]]; then
+    install -m 0755 -o "${uid}" -g "${gid}" "${KB_SYNC_SRC}" "${KB_SYNC_DST}"
+    ln -sfn "${KB_SYNC_DST}" "${KB_SYNC_BIN}"
+  fi
+  install -d -m 0755 /usr/local/bin
+  ln -sfn "${CTL_DST}" "${CTL_BIN}"
+  log_ok "murray-llm-ctl instalado en ${CTL_BIN}."
+}
+
+deploy_curated_kb() {
+  local owner uid gid
+  owner="$(resolve_owner)"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+  local src_kb="${REPO_ROOT}/docs/kb"
+  local dst_kb="${STACK_DIR}/kb"
+  local src_builder="${REPO_ROOT}/kb-builder"
+  local dst_builder="${STACK_DIR}/kb-builder"
+
+  if [[ ! -d "${src_kb}" ]]; then
+    log_warn "No existe ${src_kb}; se omite despliegue de KB curada."
+    return 0
+  fi
+
+  if is_dry_run; then
+    log_dry "Desplegaria ${src_kb} -> ${dst_kb} y kb-builder scripts -> ${dst_builder}."
+    return 0
+  fi
+
+  rm -rf "${dst_kb}"
+  mkdir -p "${dst_kb}"
+  cp -a "${src_kb}/." "${dst_kb}/"
+  chown -R "${uid}:${gid}" "${dst_kb}"
+  find "${dst_kb}" -type d -exec chmod 0755 {} +
+  find "${dst_kb}" -type f -exec chmod 0644 {} +
+
+  if [[ -d "${src_builder}" ]]; then
+    install -d -m 0755 -o "${uid}" -g "${gid}" "${dst_builder}"
+    local f
+    for f in build_index.py kb_common.py verify_bundle.py write_lock.py requirements.txt manuals-manifest.yml manuals-lock.json; do
+      if [[ -f "${src_builder}/${f}" ]]; then
+        install -m 0644 -o "${uid}" -g "${gid}" "${src_builder}/${f}" "${dst_builder}/${f}"
+      fi
+    done
+  fi
+  log_ok "KB curada desplegada en ${dst_kb}."
+}
+
+install_kb_runtime() {
+  if is_dry_run; then
+    log_dry "Instalaria zstd + python3-venv/pip y crearia ${KB_VENV} con sqlite-vec/onnxruntime."
+    return 0
+  fi
+
+  local -a pkgs=(zstd python3 python3-pip python3-venv)
+  local pkg
+  local -a missing=()
+  for pkg in "${pkgs[@]}"; do
+    if ! is_pkg_installed "${pkg}"; then
+      missing+=("${pkg}")
+    fi
+  done
+  if [[ "${#missing[@]}" -gt 0 ]]; then
+    ensure_apt_healthy
+    apt-get update -qq
+    apt-get install -y --no-install-recommends "${missing[@]}"
+  fi
+
+  if [[ ! -x "${KB_VENV}/bin/python" ]]; then
+    python3 -m venv "${KB_VENV}"
+  fi
+
+  local need_pip=0
+  if [[ "${FORCE_KB_VENV:-0}" == "1" ]]; then
+    need_pip=1
+  elif ! "${KB_VENV}/bin/python" -c "import sqlite_vec, onnxruntime, tokenizers, yaml" >/dev/null 2>&1; then
+    need_pip=1
+  fi
+
+  if [[ "${need_pip}" -eq 1 ]]; then
+    "${KB_VENV}/bin/pip" install --upgrade pip
+    "${KB_VENV}/bin/pip" install -r "${REPO_ROOT}/kb-builder/requirements.txt"
+    log_ok "Runtime KB instalado/actualizado en ${KB_VENV}."
+  else
+    log_ok "Runtime KB ya presente en ${KB_VENV}; se omite pip (offline-safe)."
+  fi
+}
+
+merge_env_ai_defaults() {
+  local env_file="${STACK_DIR}/.env"
+  local example="${REPO_ROOT}/stacks/media/.env.example"
+  if [[ ! -f "${example}" ]]; then
+    return 0
+  fi
+  if is_dry_run; then
+    log_dry "Anadiria claves AI_/LLM_ faltantes a ${env_file} sin tocar secretos existentes."
+    return 0
+  fi
+  if [[ ! -f "${env_file}" ]]; then
+    log_warn "${env_file} no existe todavia; el modulo 04 lo genera. Se omite merge AI."
+    return 0
+  fi
+
+  local key
+  local added=0
+  while IFS= read -r key; do
+    [[ -n "${key}" ]] || continue
+    if ! grep -Eq "^${key}=" "${env_file}"; then
+      local line
+      line="$(grep -E "^${key}=" "${example}" | tail -n 1)"
+      printf '%s\n' "${line}" >> "${env_file}"
+      added=$(( added + 1 ))
+    elif [[ "${key}" == "LLM_MEM_SOLO" ]] && grep -Eq '^LLM_MEM_SOLO=15\.5g$' "${env_file}"; then
+      local tmp_env
+      tmp_env="$(mktemp)"
+      awk 'BEGIN{done=0} /^LLM_MEM_SOLO=15\.5g$/ && !done { print "LLM_MEM_SOLO=15872m"; done=1; next } { print }' \
+        "${env_file}" > "${tmp_env}"
+      cat "${tmp_env}" > "${env_file}"
+      rm -f "${tmp_env}"
+      log_ok "LLM_MEM_SOLO actualizado de 15.5g a 15872m en ${env_file}."
+    fi
+  done <<'EOF'
+AI_ROOT
+AI_BIND_ADDR
+AI_PORT
+LLM_THREADS
+LLM_THREADS_BATCH
+LLM_CPUS
+LLM_CTX_SIZE
+LLM_IDLE_TIMEOUT_MIN
+LLM_MODEL_NORMAL
+LLM_MEM_NORMAL
+LLM_MODEL_SOLO
+LLM_MEM_SOLO
+LLM_ACTIVE_MODEL
+LLM_MEM_LIMIT
+LLM_SOLO_KEEP_PORTAL
+EOF
+
+  if [[ "${added}" -gt 0 ]]; then
+    log_ok "Se anadieron ${added} claves AI/LLM a ${env_file} (secretos intactos)."
+  else
+    log_ok "${env_file} ya contiene las claves AI/LLM."
+  fi
+}
+
+install_systemd_units() {
+  local tmp_svc tmp_tmr tmp_boot
+  local owner user uid gid group supplementary_line=""
+  tmp_svc="$(mktemp)"
+  tmp_tmr="$(mktemp)"
+  tmp_boot="$(mktemp)"
+
+  owner="$(resolve_owner)"
+  user="${owner%%:*}"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+  group=""
+  if command -v getent >/dev/null 2>&1; then
+    group="$(getent group "${gid}" 2>/dev/null | cut -d: -f1 || true)"
+  fi
+  group="${group:-${user}}"
+  if [[ "${user}" != "root" && "${uid}" != "0" ]] && command -v getent >/dev/null 2>&1 && getent group docker >/dev/null 2>&1; then
+    supplementary_line="SupplementaryGroups=docker"
+  fi
+
+  cat <<EOF > "${tmp_svc}"
+[Unit]
+Description=Murray LLM idle watchdog tick
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=${user}
+Group=${group}
+${supplementary_line}
+ExecStart=${CTL_BIN} watchdog-tick
+Nice=19
+IOSchedulingClass=idle
+EOF
+
+  cat <<'EOF' > "${tmp_tmr}"
+[Unit]
+Description=Murray LLM idle watchdog timer (every 2 min)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=2min
+Persistent=true
+Unit=murray-llm-idle-watchdog.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  cat <<EOF > "${tmp_boot}"
+[Unit]
+Description=Murray LLM boot restore of paused media containers
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=${user}
+Group=${group}
+${supplementary_line}
+ExecStart=${CTL_BIN} restore-media
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+  if is_dry_run; then
+    rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_boot}"
+    log_dry "Instalaria y habilitaria murray-llm-idle-watchdog.timer y murray-llm-boot-restore.service."
+    return 0
+  fi
+
+  local reload_needed=0
+  if [[ ! -f "${WATCHDOG_SERVICE}" ]] || ! cmp -s "${tmp_svc}" "${WATCHDOG_SERVICE}"; then
+    install -m 0644 "${tmp_svc}" "${WATCHDOG_SERVICE}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${WATCHDOG_TIMER}" ]] || ! cmp -s "${tmp_tmr}" "${WATCHDOG_TIMER}"; then
+    install -m 0644 "${tmp_tmr}" "${WATCHDOG_TIMER}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${BOOT_RESTORE_SERVICE}" ]] || ! cmp -s "${tmp_boot}" "${BOOT_RESTORE_SERVICE}"; then
+    install -m 0644 "${tmp_boot}" "${BOOT_RESTORE_SERVICE}"
+    reload_needed=1
+  fi
+  rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_boot}"
+
+  if [[ "${reload_needed}" -eq 1 ]]; then
+    systemctl daemon-reload
+  fi
+
+  systemctl enable --now murray-llm-idle-watchdog.timer
+  systemctl enable murray-llm-boot-restore.service
+  log_ok "Watchdog idle (2 min) y boot-restore habilitados. murray-llm permanece en 0 MB hasta ensure-up."
+}
+
+install_daily_snapshot() {
+  local owner user
+  owner="$(resolve_owner)"
+  user="${owner%%:*}"
+
+  if [[ ! -f "${SNAPSHOT_SRC}" ]]; then
+    die "Falta ${SNAPSHOT_SRC}."
+  fi
+
+  local tmp_svc tmp_tmr tmp_sudo
+  tmp_svc="$(mktemp)"
+  tmp_tmr="$(mktemp)"
+  tmp_sudo="$(mktemp)"
+
+  cat <<'EOF' > "${tmp_svc}"
+[Unit]
+Description=Murray daily read-only host telemetry snapshot
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/murray-daily-snapshot.sh --mode daily-timer
+Nice=19
+IOSchedulingClass=idle
+NoNewPrivileges=true
+PrivateTmp=true
+EOF
+
+  cat <<'EOF' > "${tmp_tmr}"
+[Unit]
+Description=Murray daily host telemetry snapshot timer (04:50 + 15m jitter)
+
+[Timer]
+OnCalendar=*-*-* 04:50:00
+RandomizedDelaySec=15m
+Persistent=true
+Unit=murray-daily-snapshot.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+  if [[ -n "${user}" && "${user}" != "root" ]] && id "${user}" >/dev/null 2>&1; then
+    cat <<EOF > "${tmp_sudo}"
+# Tightly scoped: operator may refresh the daily snapshot with full root telemetry.
+# Unprivileged --now still works without this drop-in (degraded smartctl/ufw/journal).
+${user} ALL=(root) NOPASSWD: /usr/local/sbin/murray-daily-snapshot.sh --now
+${user} ALL=(root) NOPASSWD: /usr/local/sbin/murray-daily-snapshot.sh --fresh
+EOF
+  else
+    : > "${tmp_sudo}"
+  fi
+
+  if is_dry_run; then
+    rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_sudo}"
+    log_dry "Instalaria ${SNAPSHOT_SBIN}, symlink ${SNAPSHOT_BIN}, units murray-daily-snapshot.{service,timer} y sudoers acotado."
+    return 0
+  fi
+
+  install -d -m 0755 /usr/local/sbin /usr/local/bin
+  install -m 0755 "${SNAPSHOT_SRC}" "${SNAPSHOT_SBIN}"
+  ln -sfn "${SNAPSHOT_SBIN}" "${SNAPSHOT_BIN}"
+
+  local reload_needed=0
+  if [[ ! -f "${SNAPSHOT_SERVICE}" ]] || ! cmp -s "${tmp_svc}" "${SNAPSHOT_SERVICE}"; then
+    install -m 0644 "${tmp_svc}" "${SNAPSHOT_SERVICE}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${SNAPSHOT_TIMER}" ]] || ! cmp -s "${tmp_tmr}" "${SNAPSHOT_TIMER}"; then
+    install -m 0644 "${tmp_tmr}" "${SNAPSHOT_TIMER}"
+    reload_needed=1
+  fi
+  rm -f "${tmp_svc}" "${tmp_tmr}"
+
+  if [[ "${reload_needed}" -eq 1 ]]; then
+    systemctl daemon-reload
+  fi
+  systemctl enable --now murray-daily-snapshot.timer
+
+  if [[ -s "${tmp_sudo}" ]]; then
+    local visudo_bin=""
+    visudo_bin="$(command -v visudo 2>/dev/null || true)"
+    if [[ -z "${visudo_bin}" && -x /usr/sbin/visudo ]]; then
+      visudo_bin="/usr/sbin/visudo"
+    fi
+    if [[ -z "${visudo_bin}" ]]; then
+      log_warn "visudo no esta disponible; se omite el drop-in sudoers de snapshot. --now unprivileged sigue disponible."
+    elif "${visudo_bin}" -c -f "${tmp_sudo}" >/dev/null; then
+      install -m 0440 "${tmp_sudo}" "${SNAPSHOT_SUDOERS}"
+      if "${visudo_bin}" -c >/dev/null; then
+        log_ok "sudoers ${SNAPSHOT_SUDOERS} instalado (solo --now/--fresh)."
+      else
+        rm -f "${SNAPSHOT_SUDOERS}"
+        log_warn "visudo -c fallo tras instalar ${SNAPSHOT_SUDOERS}; se revirtio el drop-in."
+      fi
+    else
+      log_warn "visudo -cf rechazo el drop-in de snapshot; --now unprivileged sigue disponible."
+    fi
+  fi
+  rm -f "${tmp_sudo}"
+  log_ok "murray-daily-snapshot instalado (timer 04:50 + 15m, Nice=19, idle IO)."
+}
+
+install_murray_ask() {
+  local owner uid gid
+  owner="$(resolve_owner)"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+
+  if [[ ! -f "${ASK_PY_SRC}" || ! -f "${ASK_WRAP_SRC}" ]]; then
+    die "Faltan ${ASK_PY_SRC} o ${ASK_WRAP_SRC}."
+  fi
+
+  if is_dry_run; then
+    log_dry "Instalaria ${ASK_PY_DST}, ${ASK_WRAP_DST} (0755) y symlink ${ASK_BIN}."
+    return 0
+  fi
+
+  install -d -m 0755 "${STACK_DIR}" /usr/local/bin
+  install -m 0644 -o "${uid}" -g "${gid}" "${ASK_PY_SRC}" "${ASK_PY_DST}"
+  install -m 0755 -o "${uid}" -g "${gid}" "${ASK_WRAP_SRC}" "${ASK_WRAP_DST}"
+  ln -sfn "${ASK_WRAP_DST}" "${ASK_BIN}"
+  log_ok "murray-ask instalado en ${ASK_BIN}."
+}
+
+main() {
+  if ! is_dry_run; then
+    require_root
+  fi
+  log_info "Configurando host para murray-llm (directorios, ctl, systemd, 0 MB idle)..."
+
+  create_ai_directories
+  install_tmpfiles
+  deploy_stack_ai_files
+  deploy_curated_kb
+  install_kb_runtime
+  merge_env_ai_defaults
+  install_systemd_units
+  install_daily_snapshot
+  install_murray_ask
+
+  log_ok "Modulo 07 (local AI) finalizado. No se arranco murray-llm ni se descargaron modelos."
+}
+
+main "$@"
