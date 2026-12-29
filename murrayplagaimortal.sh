@@ -51,6 +51,7 @@ readonly BASE_PACKAGES=(
   ufw
   htop
   iotop
+  sysstat
   ncdu
   lvm2
   # Red, diagnóstico L1-L7 y reparación SSH sin NetworkManager ni X11
