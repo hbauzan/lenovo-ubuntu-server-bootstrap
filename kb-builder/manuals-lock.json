@@ -1,16 +1,16 @@
 {
-  "built_at_utc": "2026-12-29T12:21:23Z",
+  "built_at_utc": "2026-12-29T19:55:13Z",
   "bundle_id": "manuals-core",
-  "bundle_sha256": "7712307ad90bb7716ecb2e4c5a7f9a400a31564933388a0a2dadc4697e83b0f1",
-  "db_bytes": 136699904,
+  "bundle_sha256": "231ab230999c0e279dcae76e2692e85e2a4868063fede795d25b06418b9c8e8c",
+  "db_bytes": 136634368,
   "embed_dim": 384,
   "embed_model_id": "intfloat/multilingual-e5-small",
   "embed_runtime": "onnxruntime-cpu",
-  "raw_bytes": 28904318,
-  "release_tag": null,
+  "raw_bytes": 28906324,
+  "release_tag": "kb-v2026.12.29",
   "schema_version": "1",
   "sources": {
-    "Servarr/Wiki": "65d6a9a808bf4a5885655f1b62910761b316f52f",
+    "Servarr/Wiki": "b9f13210625c52a3ed0ca7c0169a54b921809978",
     "ServerContainers/samba": "ebcbb7986efc300fc2c25426f97c66e537ff7d97",
     "TRaSH-Guides/Guides": "51ee0123f6375f2fcf4d2eaf87441bcce6cf08ae",
     "ThePhaseless/Byparr": "6fa872d8c79e93757ea18744e61d8ab992ec46ee",
@@ -22,7 +22,7 @@
     "docker/docs": "5103ce13ce3cd0bf242f0bc278d2fe2f50e21e60",
     "jellyfin/jellyfin.org": "8df89c131848fbe4f38171ef6275d97baedc59a3",
     "linuxserver/docker-bazarr": "7dfbeca5001711c2d453b7e2b803a628a9acfcc3",
-    "linuxserver/docker-documentation": "30d440a9cda336d8fb66061db7fb1089f1356671",
+    "linuxserver/docker-documentation": "274a56cb0979b697206a44562f92bcb59ed829c0",
     "linuxserver/docker-jellyfin": "e959439af380510644be477d79cbd426de728789",
     "linuxserver/docker-lidarr": "45ba433b005ba4382b3aeeff9354d7a84cb9ce6a",
     "linuxserver/docker-plex": "11248bd3048a40c0b4e76e3816998e6d1988c88d",
@@ -32,13 +32,13 @@
     "linuxserver/docker-sonarr": "6ed57fb384f2d9100266d9a68207237c31047419",
     "portainer/portainer-docs": "03a45dca0971a4c621fe7b4ba5c899b95548bd29",
     "qbittorrent/qBittorrent": "5bb766141be56ac2597f5457b99c6129b32514ee",
-    "qbittorrent/qBittorrent.wiki": "75ccc6af6949f02be663ce4a9fdb02ff034fad32",
+    "qbittorrent/qBittorrent.wiki": "53e1f2adc814a620ecaed11cbca2e7e60806b8e7",
     "recyclarr/wiki": "b3b21ad0ebf7cd7f7d08afd4a6ae2335af42bb29",
-    "samba-team/samba": "5513fe4da1b94fc51a7ce913524ba3c43f4e0f6f",
-    "smartmontools/smartmontools": "6771be608a569b939ac1be09d794b16a1f8889e0"
+    "samba-team/samba": "aa48005e9185dadc51afeac8edbef54c2e6d3543",
+    "smartmontools/smartmontools": "269af06ccae1ef3e2b0265f07568991960a5ef38"
   },
-  "total_chunks": 38994,
+  "total_chunks": 38995,
   "total_docs": 4297,
-  "zst_bytes": 56167479,
-  "zst_sha256": "d9ced11415562a35dd1844e85c1b6ff43aa77079979762e1c3dd2429ce0ad3c8"
+  "zst_bytes": 56170102,
+  "zst_sha256": "0ba74fb32ff5a5cc94e67f021200b219dbab1305dfffdd9bcb9dfea202371b63"
 }
