@@ -39,7 +39,7 @@ TMP_DIR=""
 WIRE_ERRORS=0
 API_LAST_CODE=""
 API_LAST_BODY=""
-JELLYFIN_API_KEY=""
+JELLYFIN_API_KEY="${JELLYFIN_API_KEY:-}"
 
 cleanup() {
   if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
@@ -415,15 +415,17 @@ configure_jellyfin() {
     log_info "Jellyfin ya había completado el wizard inicial."
   fi
 
-  # Autenticar para crear automáticamente las 3 bibliotecas si no existen
+  # Autenticar para crear automáticamente las 3 bibliotecas y la API key de Connect si no existen
+  local jf_user="${JELLYFIN_USER:-${MEDIA_USER}}"
+  local jf_pass="${JELLYFIN_PASS:-${MEDIA_PASS}}"
   local login_payload token
-  login_payload="$(jq -n --arg u "${MEDIA_USER}" --arg p "${MEDIA_PASS}" '{Username: $u, Pw: $p}')"
+  login_payload="$(jq -n --arg u "${jf_user}" --arg p "${jf_pass}" '{Username: $u, Pw: $p}')"
   if ! api_call -X POST \
     -H "Content-Type: application/json" \
     -H "Authorization: ${auth_client}" \
     -d "${login_payload}" \
     "${jf_url}/Users/AuthenticateByName"; then
-    log_info "Jellyfin ya tenía otro usuario/clave previo; bibliotecas no modificadas automáticamente."
+    log_info "Jellyfin ya tenía otro usuario/clave previo; bibliotecas no modificadas automáticamente (usá JELLYFIN_PASS o JELLYFIN_API_KEY para cablear Connect)."
     return 0
   fi
 
@@ -934,7 +936,7 @@ wire_prowlarr() {
     "torrentdownloads:0"
   )
 
-  local entry def_id use_cf candidate_json tracker_name tag_arg="${cf_tag_id:-0}"
+  local entry def_id use_cf candidate_json tracker_name tag_arg="${cf_tag_id:-0}" added_trackers=0
   for entry in "${curated_trackers[@]}"; do
     def_id="${entry%%:*}"
     use_cf="${entry#*:}"
@@ -968,16 +970,24 @@ wire_prowlarr() {
     tracker_name="$(printf '%s' "${candidate_json}" | jq -r '.name')"
     if API_TIMEOUT=75 api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer"; then
       log_ok "Tracker público agregado y testeado OK: ${tracker_name}$([[ "${use_cf}" -eq 1 ]] && printf ' [tag:cloudflare]')"
+      added_trackers=$(( added_trackers + 1 ))
     elif API_TIMEOUT=30 api_call -X POST "${auth_hdr[@]}" -d "${candidate_json}" "${prowlarr_url}/indexer?forceSave=true"; then
       log_warn "Tracker '${tracker_name}' falló el test live (bloqueo/timeout temporal), guardado con forceSave."
+      added_trackers=$(( added_trackers + 1 ))
     else
       log_warn "No se pudo agregar el tracker '${tracker_name}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY}); omitido sin abortar."
     fi
   done
 
-  # Forzar sincronización de indexers hacia Sonarr/Radarr/Lidarr
+  # Pausa breve tras altas nuevas para evitar ráfagas 429 al sincronizar Sonarr/Radarr/Lidarr
+  if [[ "${added_trackers}" -gt 0 ]]; then
+    sleep 3
+  fi
+
+  # Forzar sincronización de indexers hacia Sonarr/Radarr/Lidarr y refrescar Health
   curl -fsS --max-time 10 -X POST "${auth_hdr[@]}" -d '{"name":"ApplicationIndexerSync"}' "${prowlarr_url}/command" >/dev/null 2>&1 || true
-  log_ok "Sincronización de indexers disparada desde Prowlarr hacia *arr."
+  curl -fsS --max-time 10 -X POST "${auth_hdr[@]}" -d '{"name":"CheckHealth"}' "${prowlarr_url}/command" >/dev/null 2>&1 || true
+  log_ok "Sincronización de indexers y CheckHealth disparados desde Prowlarr hacia *arr."
 }
 
 # ==============================================================================
