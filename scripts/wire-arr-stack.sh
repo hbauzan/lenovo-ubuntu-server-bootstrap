@@ -3,8 +3,8 @@
 # scripts/wire-arr-stack.sh — Cableado automático e idempotente del stack *arr
 # - Auto-inicializa Portainer CE (y lo reinicia si venció el timeout de 5 min)
 # - Configura qBittorrent v5 (PBKDF2-HMAC-SHA512 + tuning libtorrent v2 HDD + categorías)
-# - Conecta Prowlarr -> Byparr (tag cloudflare) + Sonarr/Radarr/Lidarr + trackers públicos
-# - Conecta Sonarr/Radarr/Lidarr -> root folders + hardlinks obligatorios + qBittorrent
+# - Conecta Prowlarr -> Byparr (tag cloudflare) + Sonarr/Radarr/Lidarr + trackers públicos (auto-limpia huérfanos)
+# - Conecta Sonarr/Radarr/Lidarr -> root folders + hardlinks obligatorios + qBittorrent + Jellyfin Connect
 # - Conecta Bazarr -> Sonarr/Radarr + perfil EN+ES + proveedores gratis sin cuenta
 # - Genera secrets.yml de Recyclarr v8 y corre `recyclarr sync`
 # - Aislamiento por etapa: un problema en un servicio no bloquea el resto del stack
@@ -39,6 +39,7 @@ TMP_DIR=""
 WIRE_ERRORS=0
 API_LAST_CODE=""
 API_LAST_BODY=""
+JELLYFIN_API_KEY=""
 
 cleanup() {
   if [[ -n "${TMP_DIR}" && -d "${TMP_DIR}" ]]; then
@@ -457,6 +458,24 @@ configure_jellyfin() {
   _ensure_jf_library "Películas" "Pel%C3%ADculas" "movies"  "/data/library/movies"
   _ensure_jf_library "Series"    "Series"         "tvshows" "/data/library/tv"
   _ensure_jf_library "Música"    "M%C3%BAsica"    "music"   "/data/library/music"
+
+  # Obtener o crear API key dedicada 'MurrayArr' para Connect (Sonarr/Radarr/Lidarr -> Jellyfin)
+  local jf_keys
+  jf_keys="$(curl -fsS --max-time 10 -H "Authorization: ${auth_client}, Token=\"${token}\"" "${jf_url}/Auth/Keys" 2>/dev/null || printf '{}')"
+  JELLYFIN_API_KEY="$(printf '%s' "${jf_keys}" | jq -r '[.Items[]? | select(.AppName == "MurrayArr") | .AccessToken] | first // empty' 2>/dev/null || true)"
+  if [[ -z "${JELLYFIN_API_KEY}" ]]; then
+    if api_call -X POST -H "Authorization: ${auth_client}, Token=\"${token}\"" "${jf_url}/Auth/Keys?app=MurrayArr"; then
+      jf_keys="$(curl -fsS --max-time 10 -H "Authorization: ${auth_client}, Token=\"${token}\"" "${jf_url}/Auth/Keys" 2>/dev/null || printf '{}')"
+      JELLYFIN_API_KEY="$(printf '%s' "${jf_keys}" | jq -r '[.Items[]? | select(.AppName == "MurrayArr") | .AccessToken] | first // empty' 2>/dev/null || true)"
+      if [[ -n "${JELLYFIN_API_KEY}" ]]; then
+        log_ok "Jellyfin: API key 'MurrayArr' creada para refresh instantáneo desde *arr."
+      fi
+    else
+      log_warn "Jellyfin: no se pudo crear API key 'MurrayArr' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+    fi
+  else
+    log_info "Jellyfin: API key 'MurrayArr' ya existe."
+  fi
 }
 
 # ==============================================================================
@@ -875,15 +894,44 @@ wire_prowlarr() {
   fi
   curl -fsS --max-time 15 "${auth_hdr[@]}" "${prowlarr_url}/indexer" -o "${existing_idx_file}" 2>/dev/null || printf '[]' > "${existing_idx_file}"
 
+  # 4a. Auto-limpieza de indexers huérfanos cuya definición ya no existe en el schema (ej. EZTV en Prowlarr v3.2+)
+  local schema_count
+  schema_count="$(jq 'if type == "array" then length else 0 end' "${schema_file}" 2>/dev/null || printf '0')"
+  if [[ "${schema_count}" -ge 20 ]]; then
+    local orphan_id orphan_name orphan_def removed_orphans=0
+    while IFS=$'\t' read -r orphan_id orphan_name orphan_def; do
+      [[ -n "${orphan_id}" ]] || continue
+      if api_call -X DELETE "${auth_hdr[@]}" "${prowlarr_url}/indexer/${orphan_id}"; then
+        log_ok "Prowlarr: indexer huérfano sin definición eliminado (${orphan_name} [${orphan_def}], id=${orphan_id})."
+        removed_orphans=$(( removed_orphans + 1 ))
+      else
+        log_warn "Prowlarr: no se pudo eliminar indexer huérfano '${orphan_name}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+      fi
+    done < <(jq -r --slurpfile sch "${schema_file}" '
+      ($sch[0] | map((.definitionName // "") | ascii_downcase) | map(select(. != "")) | unique) as $valid
+      | .[]
+      | select(((.definitionName // "") != "") and (((.definitionName | ascii_downcase) as $d | ($valid | index($d))) == null))
+      | [(.id | tostring), (.name // "unknown"), (.definitionName // "")] | @tsv
+    ' "${existing_idx_file}" 2>/dev/null || true)
+
+    if [[ "${removed_orphans}" -gt 0 ]]; then
+      curl -fsS --max-time 15 "${auth_hdr[@]}" "${prowlarr_url}/indexer" -o "${existing_idx_file}" 2>/dev/null || printf '[]' > "${existing_idx_file}"
+    fi
+  fi
+
   # Formato: "<definition_o_nombre_lowercase>:<usa_cloudflare 0|1>"
+  # Trackers públicos sin cuenta validados en Prowlarr v3.2+ (tag cloudflare solo donde hace falta para no saturar Byparr)
   local -a curated_trackers=(
     "1337x:1"
     "yts:0"
-    "eztv:1"
     "thepiratebay:0"
     "knaben:0"
     "limetorrents:1"
     "nyaasi:0"
+    "uindex:0"
+    "extratorrent-st:0"
+    "torrentdownload:0"
+    "torrentdownloads:0"
   )
 
   local entry def_id use_cf candidate_json tracker_name tag_arg="${cf_tag_id:-0}"
@@ -1057,6 +1105,52 @@ wire_arr_app() {
       log_ok "${app_name} -> qBittorrent conectado (categoría: ${category_val})."
     else
       mark_warn "No se pudo registrar qBittorrent en ${app_name} (HTTP ${API_LAST_CODE:-err}: ${API_LAST_BODY:-schema vacío})."
+    fi
+  fi
+
+  # 4. Notificación Connect -> Jellyfin (refresh instantáneo de biblioteca al importar/actualizar)
+  if [[ -n "${JELLYFIN_API_KEY:-}" ]]; then
+    local existing_notifs
+    existing_notifs="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/notification" 2>/dev/null || printf '[]')"
+    if printf '%s' "${existing_notifs}" | jq -e '.[] | select(.implementation == "MediaBrowser")' >/dev/null 2>&1; then
+      log_info "${app_name} -> Jellyfin Connect ya configurado."
+    else
+      local notif_schema notif_payload
+      notif_schema="$(curl -fsS --max-time 10 "${auth_hdr[@]}" "${base_url}/notification/schema" 2>/dev/null || printf '[]')"
+      notif_payload="$(printf '%s' "${notif_schema}" | jq --arg key "${JELLYFIN_API_KEY}" '
+        [ .[] | select(.implementation == "MediaBrowser") ] | first // empty
+        | .name = "Jellyfin"
+        | (if has("onDownload") then .onDownload = true else . end)
+        | (if has("onImportComplete") then .onImportComplete = true else . end)
+        | (if has("onReleaseImport") then .onReleaseImport = true else . end)
+        | (if has("onUpgrade") then .onUpgrade = true else . end)
+        | (if has("onRename") then .onRename = true else . end)
+        | (if has("onEpisodeFileDelete") then .onEpisodeFileDelete = true else . end)
+        | (if has("onEpisodeFileDeleteForUpgrade") then .onEpisodeFileDeleteForUpgrade = true else . end)
+        | (if has("onMovieFileDelete") then .onMovieFileDelete = true else . end)
+        | (if has("onMovieFileDeleteForUpgrade") then .onMovieFileDeleteForUpgrade = true else . end)
+        | (if has("onSeriesDelete") then .onSeriesDelete = true else . end)
+        | (if has("onMovieDelete") then .onMovieDelete = true else . end)
+        | (if has("onTrackRetag") then .onTrackRetag = true else . end)
+        | (if has("onAlbumDelete") then .onAlbumDelete = true else . end)
+        | (if has("onArtistDelete") then .onArtistDelete = true else . end)
+        | .fields |= map(
+            if .name == "host" then .value = "jellyfin"
+            elif .name == "port" then .value = 8096
+            elif .name == "useSsl" then .value = false
+            elif .name == "apiKey" then .value = $key
+            elif .name == "notify" then .value = false
+            elif .name == "updateLibrary" then .value = true
+            else .
+            end
+          )
+      ' 2>/dev/null || true)"
+
+      if [[ -n "${notif_payload}" ]] && api_call -X POST "${auth_hdr[@]}" -d "${notif_payload}" "${base_url}/notification"; then
+        log_ok "${app_name} -> Jellyfin Connect registrado (refresh instantáneo al importar)."
+      else
+        log_warn "No se pudo registrar Jellyfin Connect en ${app_name} (HTTP ${API_LAST_CODE:-err}: ${API_LAST_BODY:-schema vacío})."
+      fi
     fi
   fi
 }
