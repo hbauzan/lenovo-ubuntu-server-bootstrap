@@ -22,9 +22,9 @@ readonly STATE_DIR="/var/lib/murray-ai"
 readonly PAUSED_LIST="${STATE_DIR}/paused-containers.list"
 readonly CONTAINER_NAME="murray-llm"
 readonly MIN_FREE_DISK_GIB=30
-readonly NORMAL_MEM_MIN_MIB=10752
+readonly NORMAL_MEM_MIN_MIB=6656
 readonly SOLO_MEM_MIN_MIB=15104
-readonly HEALTH_TIMEOUT_SEC=240
+readonly HEALTH_TIMEOUT_SEC=360
 
 log() {
   printf '[murray-llm-ctl] %s\n' "$*" >&2
@@ -134,12 +134,15 @@ load_config() {
   AI_ROOT="${AI_ROOT:-$(read_env_var "${ENV_FILE}" "AI_ROOT" "/srv/ai-kb")}"
   AI_BIND_ADDR="${AI_BIND_ADDR:-$(read_env_var "${ENV_FILE}" "AI_BIND_ADDR" "127.0.0.1")}"
   AI_PORT="${AI_PORT:-$(read_env_var "${ENV_FILE}" "AI_PORT" "11435")}"
-  LLM_MODEL_NORMAL="${LLM_MODEL_NORMAL:-$(read_env_var "${ENV_FILE}" "LLM_MODEL_NORMAL" "Qwen3-14B-Q4_K_M.gguf")}"
+  LLM_MODEL_NORMAL="${LLM_MODEL_NORMAL:-$(read_env_var "${ENV_FILE}" "LLM_MODEL_NORMAL" "Qwen3-4B-Instruct-2507-Q4_K_M.gguf")}"
   LLM_MODEL_SOLO="${LLM_MODEL_SOLO:-$(read_env_var "${ENV_FILE}" "LLM_MODEL_SOLO" "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf")}"
-  LLM_MEM_NORMAL="${LLM_MEM_NORMAL:-$(read_env_var "${ENV_FILE}" "LLM_MEM_NORMAL" "10g")}"
+  LLM_MEM_NORMAL="${LLM_MEM_NORMAL:-$(read_env_var "${ENV_FILE}" "LLM_MEM_NORMAL" "6g")}"
   LLM_MEM_SOLO="${LLM_MEM_SOLO:-$(read_env_var "${ENV_FILE}" "LLM_MEM_SOLO" "15872m")}"
   LLM_IDLE_TIMEOUT_MIN="${LLM_IDLE_TIMEOUT_MIN:-$(read_env_var "${ENV_FILE}" "LLM_IDLE_TIMEOUT_MIN" "10")}"
   LLM_SOLO_KEEP_PORTAL="${LLM_SOLO_KEEP_PORTAL:-$(read_env_var "${ENV_FILE}" "LLM_SOLO_KEEP_PORTAL" "1")}"
+  LLM_LOAD_MODE="${LLM_LOAD_MODE:-$(read_env_var "${ENV_FILE}" "LLM_LOAD_MODE" "none")}"
+  LLM_BATCH_SIZE="${LLM_BATCH_SIZE:-$(read_env_var "${ENV_FILE}" "LLM_BATCH_SIZE" "512")}"
+  LLM_UBATCH_SIZE="${LLM_UBATCH_SIZE:-$(read_env_var "${ENV_FILE}" "LLM_UBATCH_SIZE" "256")}"
   MODELS_DIR="${AI_ROOT}/models"
   MODELS_SHA_FILE="$(detect_models_sha_file)"
   HEALTH_URL="http://${AI_BIND_ADDR}:${AI_PORT}/health"
@@ -389,7 +392,10 @@ pause_heavy_media() {
   fi
 
   write_paused_list "${running[@]}"
-  log "solo: pausando ${running[*]}"
+  local joined=""
+  printf -v joined '%s ' "${running[@]}"
+  joined="${joined% }"
+  log "solo: pausando ${joined}"
   docker stop -t 20 "${running[@]}" >/dev/null
   sleep 2
 }
@@ -458,6 +464,9 @@ start_llm_profile() {
     cd "${STACK_DIR}"
     export LLM_ACTIVE_MODEL="${model}"
     export LLM_MEM_LIMIT="${mem}"
+    export LLM_LOAD_MODE="${LLM_LOAD_MODE}"
+    export LLM_BATCH_SIZE="${LLM_BATCH_SIZE}"
+    export LLM_UBATCH_SIZE="${LLM_UBATCH_SIZE}"
     docker compose --profile ai up -d --force-recreate murray-llm
   )
 }

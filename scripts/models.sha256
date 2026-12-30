@@ -4,7 +4,7 @@
 #   SHA256  BYTES  ROLE  FILENAME  URL
 # ROLE is "normal", "solo", or "embed". Verified live against Hugging Face LFS metadata.
 # ==============================================================================
-500a8806e85ee9c83f3ae08420295592451379b4f8cf2d0f41c15dffeb6b81f0  9001752960  normal  Qwen3-14B-Q4_K_M.gguf  https://huggingface.co/Qwen/Qwen3-14B-GGUF/resolve/main/Qwen3-14B-Q4_K_M.gguf
+3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597  2497281120  normal  Qwen3-4B-Instruct-2507-Q4_K_M.gguf  https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/main/Qwen3-4B-Instruct-2507-Q4_K_M.gguf
 e145c9d2f5d11c9583eb099aa75100b7ab943e77d5240c9a2cd936f81c89ef43  14711847328  solo  Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf  https://huggingface.co/unsloth/Qwen3-30B-A3B-Instruct-2507-GGUF/resolve/main/Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf
 4654c156f3e4171abc9c716cdb771bf9116455d15ac1aab364aeeede0e3205b0  235052531  embed  multilingual-e5-small-model_O4.onnx  https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/onnx/model_O4.onnx
 0b44a9d7b51c3c62626640cda0e2c2f70fdacdc25bbbd68038369d14ebdf4c39  17082730  embed  multilingual-e5-small-tokenizer.json  https://huggingface.co/intfloat/multilingual-e5-small/resolve/main/onnx/tokenizer.json

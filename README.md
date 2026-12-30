@@ -279,8 +279,11 @@ Murray habla solo por SSH, en loopback, sin abrir puertos nuevos. El módulo 07 
 # Ver scopes y chunks de los SQLite instalados
 murray-ask --contexts
 
-# Pregunta one-shot (perfil normal 14B; el media stack sigue arriba)
+# Pregunta one-shot (perfil normal Qwen3-4B-Instruct-2507; el media stack sigue arriba)
 murray-ask -c fandango3,arr "¿por qué Prowlarr a veces tira 429?"
+
+# Contexto RAG mas profundo (evidence_max=2000; default 1000)
+murray-ask --deep -c fandango3,arr "¿por qué Prowlarr a veces tira 429?"
 
 # Modo seco, sin quips
 murray-ask --concise --quiet-lore -c ubuntu,samba "¿qué hace vfs_fruit?"

@@ -24,8 +24,10 @@ To make Murray's life easier (and much faster on the 2-core i7-7500U), tell him 
 
 ## Dual-Profile
 
-- `normal` (default): `Qwen3-14B-Q4_K_M.gguf`, `mem_limit: 10g`, media stack stays up.
+- `normal` (default): `Qwen3-4B-Instruct-2507-Q4_K_M.gguf`, `mem_limit: 6g`, media stack stays up.
 - `--solo`: pauses heavy media containers, loads `Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf`, `LLM_MEM_LIMIT=15872m`. Media is restored on stop, idle timeout, or reboot.
+- `--load-mode` defaults to `none` (`LLM_LOAD_MODE=none`): sequential RAM load, no mmap page-faults on the mechanical HDD.
+- Default RAG evidence budget is `1000` tokens (`LLM_EVIDENCE_MAX`). Pass `--deep` (or `/deep` in `-i`) to raise it to `2000` tokens.
 
 murray-llm listens only on `127.0.0.1:11435`. Idle timeout default is 10 minutes (`LLM_IDLE_TIMEOUT_MIN`).
 

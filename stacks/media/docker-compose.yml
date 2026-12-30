@@ -428,8 +428,8 @@ services:
     user: "${PUID:-1000}:${PGID:-1000}"
     security_opt:
       - no-new-privileges:true
-    mem_limit: ${LLM_MEM_LIMIT:-10g}
-    memswap_limit: ${LLM_MEM_LIMIT:-10g}
+    mem_limit: ${LLM_MEM_LIMIT:-6g}
+    memswap_limit: ${LLM_MEM_LIMIT:-6g}
     cpus: ${LLM_CPUS:-2.0}
     networks:
       - media_net
@@ -439,7 +439,7 @@ services:
       - ${AI_ROOT:-/srv/ai-kb}/models:/models:ro
     command:
       - --model
-      - /models/${LLM_ACTIVE_MODEL:-Qwen3-14B-Q4_K_M.gguf}
+      - /models/${LLM_ACTIVE_MODEL:-Qwen3-4B-Instruct-2507-Q4_K_M.gguf}
       - --host
       - 0.0.0.0
       - --port
@@ -455,7 +455,11 @@ services:
       - --n-gpu-layers
       - "0"
       - --load-mode
-      - mmap
+      - ${LLM_LOAD_MODE:-none}
+      - --batch-size
+      - ${LLM_BATCH_SIZE:-512}
+      - --ubatch-size
+      - ${LLM_UBATCH_SIZE:-256}
       - --cache-reuse
       - "256"
       - --cache-ram

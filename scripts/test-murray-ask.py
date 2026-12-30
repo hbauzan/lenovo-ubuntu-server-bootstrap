@@ -713,6 +713,42 @@ class MurrayAskTests(unittest.TestCase):
         self.assertIn("arr", routed)
         retriever.close()
 
+    def test_default_evidence_max_is_1000(self) -> None:
+        with mock.patch.dict(os.environ, {"LLM_EVIDENCE_MAX": ""}, clear=False):
+            os.environ.pop("LLM_EVIDENCE_MAX", None)
+            builder = MA.PromptBuilder(4096)
+        self.assertEqual(builder.evidence_max, 1000)
+        self.assertEqual(MA.resolve_evidence_max(deep=False), 1000)
+
+    def test_deep_flag_raises_evidence_max_to_2000(self) -> None:
+        parser = MA.build_parser()
+        args = parser.parse_args(["--deep", "hola"])
+        self.assertTrue(args.deep)
+        self.assertEqual(MA.resolve_evidence_max(deep=True), 2000)
+        builder = MA.PromptBuilder(4096, evidence_max=MA.resolve_evidence_max(deep=True))
+        self.assertEqual(builder.evidence_max, 2000)
+
+    def test_llm_evidence_max_env_override_and_clamp(self) -> None:
+        with mock.patch.dict(os.environ, {"LLM_EVIDENCE_MAX": "1500"}, clear=False):
+            self.assertEqual(MA.evidence_max_from_env(), 1500)
+            builder = MA.PromptBuilder(4096)
+            self.assertEqual(builder.evidence_max, 1500)
+        with mock.patch.dict(os.environ, {"LLM_EVIDENCE_MAX": "50"}, clear=False):
+            self.assertEqual(MA.evidence_max_from_env(), 200)
+        with mock.patch.dict(os.environ, {"LLM_EVIDENCE_MAX": "9999"}, clear=False):
+            self.assertEqual(MA.evidence_max_from_env(), 2200)
+        with mock.patch.dict(os.environ, {"LLM_EVIDENCE_MAX": "1500"}, clear=False):
+            self.assertEqual(MA.resolve_evidence_max(deep=True), 2000)
+
+    def test_json_mode_emits_zero_stderr_progress(self) -> None:
+        proc = self.fx.run_cli(["-c", "samba", "--json", "vfs_fruit"])
+        self.assertEqual(proc.stderr, "")
+        payload = json.loads(proc.stdout)
+        self.assertIn("ok", payload)
+        self.assertNotIn("[murray-ask]", proc.stderr)
+        self.assertNotIn("asegurando murray-llm", proc.stderr)
+        self.assertNotIn("evaluando prompt", proc.stderr)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(MurrayAskTests)

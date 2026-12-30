@@ -240,6 +240,7 @@ merge_env_ai_defaults() {
   fi
   if is_dry_run; then
     log_dry "Anadiria claves AI_/LLM_ faltantes a ${env_file} sin tocar secretos existentes."
+    log_dry "Migraria defaults exactos Phase-1 (14B/10g) a Qwen3-4B-Instruct-2507 / 6g si siguen presentes."
     return 0
   fi
   if [[ ! -f "${env_file}" ]]; then
@@ -281,13 +282,42 @@ LLM_MEM_SOLO
 LLM_ACTIVE_MODEL
 LLM_MEM_LIMIT
 LLM_SOLO_KEEP_PORTAL
+LLM_LOAD_MODE
+LLM_BATCH_SIZE
+LLM_UBATCH_SIZE
+LLM_EVIDENCE_MAX
 EOF
+
+  migrate_exact_env_default "${env_file}" "LLM_MODEL_NORMAL" "Qwen3-14B-Q4_K_M.gguf" "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+  migrate_exact_env_default "${env_file}" "LLM_ACTIVE_MODEL" "Qwen3-14B-Q4_K_M.gguf" "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+  migrate_exact_env_default "${env_file}" "LLM_MEM_NORMAL" "10g" "6g"
+  migrate_exact_env_default "${env_file}" "LLM_MEM_LIMIT" "10g" "6g"
 
   if [[ "${added}" -gt 0 ]]; then
     log_ok "Se anadieron ${added} claves AI/LLM a ${env_file} (secretos intactos)."
   else
     log_ok "${env_file} ya contiene las claves AI/LLM."
   fi
+}
+
+migrate_exact_env_default() {
+  local env_file="$1"
+  local key="$2"
+  local old_val="$3"
+  local new_val="$4"
+  if ! grep -Fxq "${key}=${old_val}" "${env_file}"; then
+    return 0
+  fi
+  local tmp_env
+  tmp_env="$(mktemp)"
+  awk -v k="${key}" -v old="${old_val}" -v new="${new_val}" '
+    BEGIN { done=0 }
+    $0 == k "=" old && !done { print k "=" new; done=1; next }
+    { print }
+  ' "${env_file}" > "${tmp_env}"
+  cat "${tmp_env}" > "${env_file}"
+  rm -f "${tmp_env}"
+  log_ok "${key} migrado de ${old_val} a ${new_val} en ${env_file}."
 }
 
 install_systemd_units() {

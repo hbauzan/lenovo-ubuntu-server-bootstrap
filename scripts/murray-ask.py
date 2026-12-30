@@ -39,6 +39,10 @@ SHORT_FALLBACK_CHARS = 1400
 SLUG_RE = re.compile(r"^[a-z0-9-]{1,48}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 HANDOFF_NAME_RE = re.compile(r"^v(\d{4})-(\d{4}-\d{2}-\d{2})-([a-z0-9-]+)\.md$")
+EVIDENCE_MAX_DEFAULT = 1000
+EVIDENCE_MAX_DEEP = 2000
+EVIDENCE_MAX_MIN = 200
+EVIDENCE_MAX_CAP = 2200
 RESUME_RE = re.compile(r"^(?:(v\d{4}):)?(short|full)$")
 TOKEN_RE = re.compile(r"[0-9A-Za-zÀ-ÿ_]+", re.UNICODE)
 FTS_STOPWORDS = {
@@ -129,6 +133,25 @@ def utc_stamp() -> str:
 
 def token_est(text: str) -> int:
     return max(1, (len(text) + 3) // 4) if text else 0
+
+
+def clamp_evidence_max(value: int) -> int:
+    return max(EVIDENCE_MAX_MIN, min(EVIDENCE_MAX_CAP, int(value)))
+
+
+def evidence_max_from_env() -> int:
+    raw = os.environ.get("LLM_EVIDENCE_MAX", str(EVIDENCE_MAX_DEFAULT)).strip()
+    try:
+        parsed = int(raw)
+    except ValueError:
+        parsed = EVIDENCE_MAX_DEFAULT
+    return clamp_evidence_max(parsed)
+
+
+def resolve_evidence_max(*, deep: bool = False) -> int:
+    if deep:
+        return EVIDENCE_MAX_DEEP
+    return evidence_max_from_env()
 
 
 def eprint(*args: Any, **kwargs: Any) -> None:
@@ -1011,7 +1034,7 @@ class HandoffStore:
 
 
 class PromptBuilder:
-    def __init__(self, ctx_size: int = 4096):
+    def __init__(self, ctx_size: int = 4096, evidence_max: int | None = None):
         self.ctx_size = ctx_size
         self.reserve = 900
         self.system_cap = 350
@@ -1019,7 +1042,9 @@ class PromptBuilder:
         self.short_cap = 400
         self.full_cap = 900
         self.evidence_min = 1800
-        self.evidence_max = 2200
+        self.evidence_max = (
+            evidence_max_from_env() if evidence_max is None else clamp_evidence_max(evidence_max)
+        )
 
     def system_prompt(self, concise: bool) -> str:
         if concise:
@@ -1392,11 +1417,19 @@ class SessionStore:
         os.chmod(mp, 0o644)
 
 
-def run_ctl(cfg: Config, args: list[str], timeout: int = 300) -> subprocess.CompletedProcess[str]:
+def run_ctl(
+    cfg: Config,
+    args: list[str],
+    timeout: int = 300,
+    *,
+    capture_output: bool = True,
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [str(cfg.ctl_bin), *args],
         check=False,
-        capture_output=True,
+        capture_output=capture_output,
+        stdout=None if capture_output else subprocess.DEVNULL,
+        stderr=None if capture_output else sys.stderr,
         text=True,
         timeout=timeout,
     )
@@ -1473,6 +1506,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-quips", action="store_true")
     p.add_argument("--show-sources", action="store_true")
     p.add_argument("--json", action="store_true")
+    p.add_argument("--deep", action="store_true")
     return p
 
 
@@ -1589,6 +1623,7 @@ def ask_llm(
     history: list[dict[str, str]],
     resume_mode: str,
     stream: bool,
+    progress: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     packed = builder.build(
         question=question,
@@ -1598,6 +1633,10 @@ def ask_llm(
         history=history,
         resume_mode=resume_mode,
     )
+    if progress:
+        eprint(
+            f"[murray-ask] evaluando prompt (~{packed['prompt_tokens']} tok, {len(packed['hits'])} chunks)..."
+        )
     heartbeat = Heartbeat(cfg.ctl_bin, interval=60.0)
     pieces: list[str] = []
     heartbeat.start()
@@ -1620,10 +1659,17 @@ def ask_llm(
     return "".join(pieces), packed
 
 
-def ensure_profile(cfg: Config, profile: str) -> None:
+def ensure_profile(cfg: Config, profile: str, json_mode: bool = False) -> None:
     if not cfg.ctl_bin.exists():
         raise RuntimeError(f"murray-llm-ctl missing: {cfg.ctl_bin}")
-    proc = run_ctl(cfg, ["ensure-up", "--profile", profile], timeout=300)
+    if not json_mode:
+        eprint(f"[murray-ask] asegurando murray-llm (profile={profile})...")
+    proc = run_ctl(
+        cfg,
+        ["ensure-up", "--profile", profile],
+        timeout=420,
+        capture_output=json_mode,
+    )
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "ensure-up failed").strip()
         raise RuntimeError(err)
@@ -1756,6 +1802,14 @@ def run_repl(
         if line == "/quiet-lore":
             quiet = not quiet
             continue
+        if line == "/deep":
+            if builder.evidence_max == EVIDENCE_MAX_DEEP:
+                builder.evidence_max = resolve_evidence_max(deep=False)
+                print(f"deep off (evidence_max={builder.evidence_max})")
+            else:
+                builder.evidence_max = EVIDENCE_MAX_DEEP
+                print(f"deep on (evidence_max={builder.evidence_max})")
+            continue
         if line == "/fresh":
             refresh_snapshot(cfg)
             retriever.reload_bundles()
@@ -1798,7 +1852,7 @@ def run_repl(
         profile = "solo" if args.solo else "normal"
         state.profile = profile
         try:
-            ensure_profile(cfg, profile)
+            ensure_profile(cfg, profile, json_mode=False)
             answer, _packed = ask_llm(
                 cfg,
                 builder,
@@ -1812,6 +1866,7 @@ def run_repl(
                 history=state.history,
                 resume_mode=resume_mode,
                 stream=True,
+                progress=True,
             )
         except Exception as exc:  # noqa: BLE001
             eprint(f"murray-ask: {exc}")
@@ -1834,7 +1889,7 @@ def main(argv: list[str] | None = None) -> int:
     cfg = Config.from_env()
     retriever = Retriever(cfg, json_mode=bool(args.json))
     store = HandoffStore(cfg.handoffs_dir)
-    builder = PromptBuilder(cfg.ctx_size)
+    builder = PromptBuilder(cfg.ctx_size, evidence_max=resolve_evidence_max(deep=bool(args.deep)))
     client = LLMClient(cfg)
     quips = QuipRotator(
         cfg.quip_state, fallback_state_file=cfg.sessions_dir / ".quip-idx"
@@ -1961,7 +2016,7 @@ def main(argv: list[str] | None = None) -> int:
         packed: dict[str, Any] = {}
         llm_error = ""
         try:
-            ensure_profile(cfg, profile)
+            ensure_profile(cfg, profile, json_mode=bool(args.json))
             answer, packed = ask_llm(
                 cfg,
                 builder,
@@ -1975,6 +2030,7 @@ def main(argv: list[str] | None = None) -> int:
                 history=state.history,
                 resume_mode=resume_mode,
                 stream=not args.json,
+                progress=not args.json,
             )
         except Exception as exc:  # noqa: BLE001
             llm_error = str(exc)
