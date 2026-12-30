@@ -448,6 +448,7 @@ EOF
   cat <<EOF > "${tmp_wake_svc}"
 [Unit]
 Description=Murray LLM allowlisted wake handler
+CollectMode=inactive-or-failed
 After=docker.service
 Requires=docker.service
 
@@ -501,6 +502,7 @@ EOF
   systemctl enable --now murray-llm-idle-watchdog.timer
   systemctl enable murray-llm-boot-restore.service
   systemctl enable --now murray-llm-wake.socket
+  systemctl reset-failed 'murray-llm-wake@*.service' 2>/dev/null || true
   log_ok "Watchdog idle (2 min), boot-restore y murray-llm-wake.socket habilitados. murray-llm permanece en 0 MB hasta ensure-up."
 }
 

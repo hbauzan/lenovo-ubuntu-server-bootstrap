@@ -290,6 +290,78 @@ else
   bad "reject >64-byte line" "rc=${rc} out=${out}"
 fi
 
+# --- Phase 5a.1: AF_UNIX SOCK_STREAM must deliver command_too_long JSON -------
+# A 65-byte command plus trailing newline used to leave '\n' unread when the
+# handler stopped at -n 65; unix_release_sock() then RST the peer before JSON.
+sock_py="${WORKDIR}/sock-too-long.py"
+cat > "${sock_py}" <<'PY'
+import os
+import socket
+import subprocess
+import sys
+
+wake = sys.argv[1]
+parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+proc = subprocess.Popen(
+    ["bash", wake],
+    stdin=child,
+    stdout=child,
+    stderr=subprocess.PIPE,
+    env=os.environ.copy(),
+    close_fds=True,
+)
+child.close()
+reset = False
+chunks = []
+try:
+    parent.sendall(b"A" * 65 + b"\n")
+    while True:
+        try:
+            buf = parent.recv(4096)
+        except ConnectionResetError:
+            reset = True
+            break
+        if not buf:
+            break
+        chunks.append(buf)
+except ConnectionResetError:
+    reset = True
+finally:
+    parent.close()
+
+try:
+    rc = proc.wait(timeout=10)
+except subprocess.TimeoutExpired:
+    proc.kill()
+    proc.wait()
+    sys.stdout.write("RESET=%s\nRC=timeout\nOUT=\n" % ("1" if reset else "0"))
+    sys.exit(1)
+
+out = b"".join(chunks).decode("utf-8", "replace")
+sys.stdout.write("RESET=%s\nRC=%s\nOUT=%s\n" % ("1" if reset else "0", rc, out.replace("\n", "\\n")))
+if reset or rc == 0 or "command_too_long" not in out:
+    sys.exit(1)
+sys.exit(0)
+PY
+
+set +e
+sock_capture="$(
+  MURRAY_CTL_BIN="${MOCK_BIN}/murray-llm-ctl" \
+  MURRAY_SNAPSHOT_BIN="${MOCK_BIN}/murray-daily-snapshot" \
+  ENV_FILE="${ENV_FILE}" \
+  python3 "${sock_py}" "${WAKE_SH}"
+)"
+sock_rc=$?
+set -e
+if [[ "${sock_rc}" -eq 0 ]] \
+  && [[ "${sock_capture}" == *"RESET=0"* ]] \
+  && [[ "${sock_capture}" == *"command_too_long"* ]] \
+  && [[ "${sock_capture}" != *"RC=0"* ]]; then
+  ok "AF_UNIX SOCK_STREAM 65-byte command_too_long without ConnectionResetError"
+else
+  bad "AF_UNIX SOCK_STREAM 65-byte command_too_long without ConnectionResetError" "rc=${sock_rc} capture=${sock_capture}"
+fi
+
 # --- Allowlist accepts -------------------------------------------------------
 : > "${MOCK_LOG}"
 rc="$(run_wake $'STATUS_FAST\n' "${WORKDIR}/out.json" "${WORKDIR}/err.txt")"
@@ -520,6 +592,21 @@ else
 fi
 assert_contains "wake.sh exact STATUS_FAST case" "${wake_src}" "STATUS_FAST)"
 assert_not_contains "ctl.sh does not print MEDIA_PASS" "${ctl_src}" "MEDIA_PASS"
+
+# --- Phase 5a.1 static regressions ------------------------------------------
+audit_src="$(cat "${SCRIPT_DIR}/audit.sh")"
+wake_unit_block="$(awk '
+  $0 ~ /cat <<EOF > "\$\{tmp_wake_svc\}"/ { in_unit=1; next }
+  in_unit && $0 == "EOF" { exit }
+  in_unit { print }
+' "${SCRIPT_DIR}/../modules/07-local-ai.sh")"
+if [[ "${wake_unit_block}" == *"[Unit]"* ]] \
+  && [[ "${wake_unit_block}" == *"CollectMode=inactive-or-failed"* ]]; then
+  ok "07-local-ai.sh defines CollectMode=inactive-or-failed for murray-llm-wake@.service"
+else
+  bad "07-local-ai.sh defines CollectMode=inactive-or-failed for murray-llm-wake@.service" "unit block=${wake_unit_block}"
+fi
+assert_contains "audit.sh systemctl --failed --plain" "${audit_src}" "systemctl --failed --no-legend --plain"
 
 printf '\n%s PASS / %s FAIL\n' "${PASS}" "${FAIL}"
 if [[ "${FAIL}" -ne 0 ]]; then

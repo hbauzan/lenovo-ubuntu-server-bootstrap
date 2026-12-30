@@ -177,7 +177,7 @@ check_hardware_and_os() {
 
   # systemd failed units
   local failed_units
-  failed_units="$(systemctl --failed --no-legend 2>/dev/null | awk '{print $1}' | paste -sd ',' - || true)"
+  failed_units="$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | paste -sd ',' - || true)"
   if [[ -z "${failed_units}" ]]; then
     emit_check "PASS" "systemctl --failed" "0 unidades fallidas"
   else

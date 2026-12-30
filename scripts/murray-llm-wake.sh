@@ -45,7 +45,7 @@ emit_json() {
 }
 
 raw_cmd=""
-IFS= read -r -t 5 -n 65 raw_cmd || true
+IFS= read -r -t 5 -n 256 raw_cmd || true
 
 if [[ "${#raw_cmd}" -gt 64 ]]; then
   emit_json '{"ok":false,"error":"command_too_long"}'
