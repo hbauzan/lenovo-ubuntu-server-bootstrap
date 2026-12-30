@@ -8,6 +8,9 @@
 from __future__ import annotations
 
 import argparse
+import ctypes
+import gc
+import itertools
 import json
 import os
 import re
@@ -17,12 +20,13 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
 from urllib.parse import quote
 
 SCHEMA_VERSION = "1"
@@ -105,6 +109,45 @@ CANONICAL_SCOPES = [
     "samba",
     "cockpit",
 ]
+DEFAULT_TIMING_ESTIMATES: dict[str, Any] = {
+    "normal": {"total_sec": 30, "load_sec": 22},
+    "solo": {"total_sec": 170, "pause_sec": 18, "load_sec": 150},
+}
+DEFAULT_STATUS_FAST: dict[str, Any] = {
+    "state": "unknown",
+    "health_http": "000",
+    "profile": "stopped",
+    "model": "",
+    "rss": "skipped",
+    "mem_available_mib": 0,
+    "normal_mem_min_mib": 6656,
+    "solo_mem_min_mib": 15104,
+    "llm_model_normal": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+    "llm_model_solo": "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf",
+    "llm_mem_normal": "6g",
+    "llm_mem_solo": "15872m",
+    "llm_solo_keep_portal": True,
+    "llm_evidence_max": 1000,
+    "paused_containers": "",
+    "timing_estimates": DEFAULT_TIMING_ESTIMATES,
+}
+SOLO_PAUSE_CANDIDATES = (
+    "jellyfin",
+    "plex",
+    "qbittorrent",
+    "byparr",
+    "prowlarr",
+    "sonarr",
+    "radarr",
+    "lidarr",
+    "bazarr",
+    "samba",
+    "portainer",
+)
+INNER_CTL_TASKS = ("check_mem", "pause_media", "start_container", "wait_health")
+_TMP_COUNTER = itertools.count()
+_TMP_COUNTER_LOCK = threading.Lock()
+
 QUIPS = [
     "Murray: inyeccion por la nuca — {scopes} entra por el foramen magnum. Aguanta, calavera.",
     "Murray: puerta trasera craneal abierta. {scopes} viaja directo al occipucio.",
@@ -157,6 +200,63 @@ def resolve_evidence_max(*, deep: bool = False) -> int:
 def eprint(*args: Any, **kwargs: Any) -> None:
     kwargs.setdefault("file", sys.stderr)
     print(*args, **kwargs)
+
+
+def _make_unique_tmp(dest: Path) -> Path:
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    with _TMP_COUNTER_LOCK:
+        seq = next(_TMP_COUNTER)
+    return dest.parent / (
+        f".{dest.name}.tmp.{os.getpid()}.{threading.get_ident()}.{seq}"
+    )
+
+
+def _atomic_write_text(dest: Path, content: str, mode: int = 0o644) -> None:
+    tmp = _make_unique_tmp(dest)
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        os.chmod(tmp, mode)
+        os.replace(tmp, dest)
+        os.chmod(dest, mode)
+    except Exception:
+        try:
+            if tmp.exists() or tmp.is_symlink():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def parse_ctl_json_stdout(stdout: str | None) -> dict[str, Any]:
+    """Parse ctl JSON after reading stdout completely (N-02: never a single line)."""
+    text = stdout or ""
+    if not text.strip():
+        raise json.JSONDecodeError("empty ctl stdout", text, 0)
+    data = json.loads(text)
+    if not isinstance(data, dict):
+        raise json.JSONDecodeError("ctl stdout is not a JSON object", text, 0)
+    return data
+
+
+def format_mmss(seconds: int | float) -> str:
+    total = max(0, int(seconds))
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+def is_interactive_tty() -> bool:
+    try:
+        return bool(sys.stdin.isatty() and sys.stdout.isatty())
+    except Exception:
+        return False
+
+
+def prompt_stderr(message: str) -> str:
+    sys.stderr.write(message)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    if line == "":
+        return ""
+    return line.rstrip("\r\n")
 
 
 def serialize_f32(vec: list[float]) -> bytes:
@@ -334,9 +434,12 @@ class E5QueryEmbedder:
 
 
 class Retriever:
-    def __init__(self, cfg: Config, json_mode: bool = False):
+    def __init__(
+        self, cfg: Config, json_mode: bool = False, lazy_embedder: bool = False
+    ):
         self.cfg = cfg
         self.json_mode = json_mode
+        self.lazy_embedder = bool(lazy_embedder)
         self.bundles: list[BundleHandle] = []
         self.embedder: E5QueryEmbedder | None = None
         self.vector_ready = False
@@ -344,14 +447,16 @@ class Retriever:
         self._fallback_emitted = False
         self._sqlite_vec = None
         self._embedder_paths: tuple[str, str] | None = None
+        self._lock = threading.RLock()
 
     def close(self) -> None:
-        for bundle in self.bundles:
-            try:
-                bundle.con.close()
-            except sqlite3.Error:
-                pass
-        self.bundles = []
+        with self._lock:
+            for bundle in self.bundles:
+                try:
+                    bundle.con.close()
+                except sqlite3.Error:
+                    pass
+            self.bundles = []
 
     def _try_load_sqlite_vec(self, con: sqlite3.Connection) -> bool:
         if self._sqlite_vec is False:
@@ -379,7 +484,9 @@ class Retriever:
 
     def _open_bundle(self, path: Path) -> BundleHandle | None:
         try:
-            con = sqlite3.connect(sqlite_ro_uri(path), uri=True)
+            con = sqlite3.connect(
+                sqlite_ro_uri(path), uri=True, check_same_thread=False
+            )
             con.row_factory = sqlite3.Row
         except sqlite3.Error:
             return None
@@ -423,24 +530,27 @@ class Retriever:
             return None
 
     def discover(self) -> list[BundleHandle]:
-        self.close()
-        db_dir = self.cfg.db_dir
-        if not db_dir.is_dir():
-            return []
-        found: list[BundleHandle] = []
-        for path in sorted(db_dir.glob("*.sqlite")):
-            if not path.is_file():
-                continue
-            handle = self._open_bundle(path)
-            if handle is not None:
-                found.append(handle)
-        self.bundles = found
-        self._init_embedder()
-        return found
+        with self._lock:
+            self.close()
+            db_dir = self.cfg.db_dir
+            if not db_dir.is_dir():
+                return []
+            found: list[BundleHandle] = []
+            for path in sorted(db_dir.glob("*.sqlite")):
+                if not path.is_file():
+                    continue
+                handle = self._open_bundle(path)
+                if handle is not None:
+                    found.append(handle)
+            self.bundles = found
+            if not self.lazy_embedder:
+                self._init_embedder()
+            return found
 
     def reload_bundles(self) -> list[BundleHandle]:
         """Refresh SQLite connections after --fresh without reloading ONNX."""
-        return self.discover()
+        with self._lock:
+            return self.discover()
 
     def _init_embedder(self) -> None:
         onnx = self.cfg.models_dir / ONNX_FILENAME
@@ -491,6 +601,29 @@ class Retriever:
             self.vector_ready = False
             self.fallback_reason = f"embedder init failed: {exc}"
 
+    def _ensure_embedder(self) -> None:
+        if self.embedder is not None and self.vector_ready:
+            return
+        self._init_embedder()
+
+    def preload_embedder(self) -> bool:
+        with self._lock:
+            self._init_embedder()
+            return bool(self.embedder is not None and self.vector_ready)
+
+    def unload_embedder(self) -> bool:
+        with self._lock:
+            had = self.embedder is not None
+            self.embedder = None
+            self.vector_ready = False
+            self._embedder_paths = None
+            gc.collect()
+            try:
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+            except (OSError, AttributeError, ValueError):
+                pass
+            return had
+
     def emit_fallback_notice(self) -> None:
         if self.json_mode or self._fallback_emitted or self.vector_ready:
             return
@@ -500,17 +633,19 @@ class Retriever:
         self._fallback_emitted = True
 
     def scope_counts(self) -> dict[str, int]:
-        counts: dict[str, int] = {}
-        for bundle in self.bundles:
-            for scope, n in bundle.scopes.items():
-                counts[scope] = counts.get(scope, 0) + n
-        return counts
+        with self._lock:
+            counts: dict[str, int] = {}
+            for bundle in self.bundles:
+                for scope, n in bundle.scopes.items():
+                    counts[scope] = counts.get(scope, 0) + n
+            return counts
 
     def available_scopes(self) -> list[str]:
-        counts = self.scope_counts()
-        ordered = [s for s in CANONICAL_SCOPES if s in counts]
-        extra = sorted(s for s in counts if s not in CANONICAL_SCOPES)
-        return ordered + extra
+        with self._lock:
+            counts = self.scope_counts()
+            ordered = [s for s in CANONICAL_SCOPES if s in counts]
+            extra = sorted(s for s in counts if s not in CANONICAL_SCOPES)
+            return ordered + extra
 
     def parse_scopes(self, raw: str | None) -> list[str] | None:
         if raw is None or raw.strip() == "":
@@ -670,8 +805,19 @@ class Retriever:
         scopes: list[str] | None,
         extra_chunks: list[ChunkHit] | None = None,
     ) -> list[ChunkHit]:
+        with self._lock:
+            return self._search_locked(question, scopes, extra_chunks)
+
+    def _search_locked(
+        self,
+        question: str,
+        scopes: list[str] | None,
+        extra_chunks: list[ChunkHit] | None = None,
+    ) -> list[ChunkHit]:
         if not self.bundles:
             self.discover()
+        if self.lazy_embedder:
+            self._ensure_embedder()
         self.emit_fallback_notice()
         match = sanitize_fts_query(question)
         query_vec: list[float] | None = None
@@ -851,6 +997,7 @@ def load_status_sections(
 class HandoffStore:
     def __init__(self, handoffs_dir: Path):
         self.dir = Path(handoffs_dir)
+        self._lock = threading.RLock()
 
     def ensure_dir(self) -> None:
         self.dir.mkdir(parents=True, exist_ok=True)
@@ -933,16 +1080,12 @@ class HandoffStore:
 
     def _atomic_write(self, dest: Path, content: str) -> None:
         self.ensure_dir()
-        tmp = dest.with_name(f".{dest.name}.tmp.{os.getpid()}")
-        tmp.write_text(content, encoding="utf-8")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, dest)
-        os.chmod(dest, 0o644)
+        _atomic_write_text(dest, content, 0o644)
 
     def _atomic_relative_symlink(self, link_path: Path, target_name: str) -> None:
         if "/" in target_name or target_name in {".", ".."} or ".." in target_name:
             raise ValueError("symlink target must be a basename")
-        tmp = link_path.with_name(f".{link_path.name}.tmp.{os.getpid()}")
+        tmp = _make_unique_tmp(link_path)
         if tmp.exists() or tmp.is_symlink():
             tmp.unlink()
         os.symlink(target_name, tmp)
@@ -1012,34 +1155,45 @@ class HandoffStore:
         status_date: str = "",
     ) -> Path:
         slug = sanitize_slug(slug)
-        self.ensure_dir()
-        version = self.next_version()
-        date = utc_now().strftime("%Y-%m-%d")
-        name = f"v{version:04d}-{date}-{slug}.md"
-        dest = self.dir / name
-        if dest.exists():
-            raise FileExistsError(f"handoff already exists: {name}")
-        content = self.render(
-            version,
-            slug,
-            profile,
-            scopes,
-            goal,
-            facts,
-            blocker,
-            next_step,
-            extended,
-            session_id,
-            status_date,
-        )
-        short, marked = self.extract_short(content)
-        if not marked:
-            raise ValueError("handoff missing SHORT markers")
-        if len(short) > SHORT_CHAR_CAP:
-            raise ValueError(f"SHORT CONTEXT exceeds {SHORT_CHAR_CAP} chars")
-        self._atomic_write(dest, content)
-        self._atomic_relative_symlink(self.last_used_path(), name)
-        return dest
+        last_error: Exception | None = None
+        with self._lock:
+            self.ensure_dir()
+            for _attempt in range(5):
+                version = self.next_version()
+                date = utc_now().strftime("%Y-%m-%d")
+                name = f"v{version:04d}-{date}-{slug}.md"
+                dest = self.dir / name
+                if dest.exists():
+                    last_error = FileExistsError(f"handoff already exists: {name}")
+                    continue
+                content = self.render(
+                    version,
+                    slug,
+                    profile,
+                    scopes,
+                    goal,
+                    facts,
+                    blocker,
+                    next_step,
+                    extended,
+                    session_id,
+                    status_date,
+                )
+                short, marked = self.extract_short(content)
+                if not marked:
+                    raise ValueError("handoff missing SHORT markers")
+                if len(short) > SHORT_CHAR_CAP:
+                    raise ValueError(f"SHORT CONTEXT exceeds {SHORT_CHAR_CAP} chars")
+                try:
+                    self._atomic_write(dest, content)
+                    self._atomic_relative_symlink(self.last_used_path(), name)
+                    return dest
+                except FileExistsError as exc:
+                    last_error = exc
+                    continue
+            if last_error is not None:
+                raise last_error
+            raise FileExistsError("handoff version allocation failed after 5 attempts")
 
     def format_list(self) -> str:
         versions = self.list_versions()
@@ -1217,13 +1371,25 @@ class PromptBuilder:
 
 
 class Heartbeat:
-    def __init__(self, ctl_bin: Path, interval: float = 60.0):
+    def __init__(
+        self,
+        ctl_bin: Path,
+        interval: float = 60.0,
+        touch_fn: Callable[[], None] | None = None,
+    ):
         self.ctl_bin = ctl_bin
         self.interval = interval
+        self.touch_fn = touch_fn
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
     def _touch(self) -> None:
+        if self.touch_fn is not None:
+            try:
+                self.touch_fn()
+            except Exception:
+                pass
+            return
         if not self.ctl_bin.exists():
             return
         try:
@@ -1325,6 +1491,7 @@ class QuipRotator:
         self.fallback_state_file = Path(fallback_state_file) if fallback_state_file else None
         self.quips = quips or QUIPS
         self._memory_recent: list[int] = []
+        self._lock = threading.RLock()
 
     def muted(self, args: argparse.Namespace | None = None) -> bool:
         if os.environ.get("MURRAY_SILENT_LORE", "") == "1":
@@ -1361,9 +1528,7 @@ class QuipRotator:
 
     def _write_state(self, path: Path, recent: list[int]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
-        tmp.write_text(",".join(str(i) for i in recent) + "\n", encoding="utf-8")
-        os.replace(tmp, path)
+        _atomic_write_text(path, ",".join(str(i) for i in recent) + "\n", 0o644)
 
     def _save_recent(self, recent: list[int]) -> None:
         self._memory_recent = recent[-5:]
@@ -1379,17 +1544,18 @@ class QuipRotator:
                 pass
 
     def next_quip(self, scopes: str) -> str:
-        recent = self._load_recent()
-        n = len(self.quips)
-        idx = 0
-        for candidate in range(n):
-            probe = (recent[-1] + 1 + candidate) % n if recent else candidate
-            if probe not in recent[-5:]:
-                idx = probe
-                break
-        recent.append(idx)
-        self._save_recent(recent[-5:])
-        return self.quips[idx].format(scopes=scopes or "all")
+        with self._lock:
+            recent = self._load_recent()
+            n = len(self.quips)
+            idx = 0
+            for candidate in range(n):
+                probe = (recent[-1] + 1 + candidate) % n if recent else candidate
+                if probe not in recent[-5:]:
+                    idx = probe
+                    break
+            recent.append(idx)
+            self._save_recent(recent[-5:])
+            return self.quips[idx].format(scopes=scopes or "all")
 
     def emit(self, scopes: str, args: argparse.Namespace | None = None) -> str:
         if self.muted(args):
@@ -1413,6 +1579,7 @@ class SessionState:
 class SessionStore:
     def __init__(self, sessions_dir: Path):
         self.dir = Path(sessions_dir)
+        self._lock = threading.RLock()
 
     def path_json(self, session_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "", session_id)[:64] or "session"
@@ -1439,29 +1606,28 @@ class SessionStore:
         return state
 
     def save(self, state: SessionState) -> None:
-        self.dir.mkdir(parents=True, exist_ok=True)
-        payload = {
-            "session_id": state.session_id,
-            "history": state.history,
-            "last_answer": state.last_answer,
-            "last_question": state.last_question,
-            "scopes_label": state.scopes_label,
-            "profile": state.profile,
-            "updated_utc": utc_stamp(),
-        }
-        jp = self.path_json(state.session_id)
-        tmp = jp.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, jp)
-        lines = [f"# Session {state.session_id}", ""]
-        for msg in state.history:
-            lines.append(f"## {msg.get('role')}")
-            lines.append(msg.get("content") or "")
-            lines.append("")
-        mp = self.path_md(state.session_id)
-        mp.write_text("\n".join(lines), encoding="utf-8")
-        os.chmod(mp, 0o644)
+        with self._lock:
+            self.dir.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "session_id": state.session_id,
+                "history": state.history,
+                "last_answer": state.last_answer,
+                "last_question": state.last_question,
+                "scopes_label": state.scopes_label,
+                "profile": state.profile,
+                "updated_utc": utc_stamp(),
+            }
+            jp = self.path_json(state.session_id)
+            _atomic_write_text(
+                jp, json.dumps(payload, indent=2, ensure_ascii=False) + "\n", 0o644
+            )
+            lines = [f"# Session {state.session_id}", ""]
+            for msg in state.history:
+                lines.append(f"## {msg.get('role')}")
+                lines.append(msg.get("content") or "")
+                lines.append("")
+            mp = self.path_md(state.session_id)
+            _atomic_write_text(mp, "\n".join(lines), 0o644)
 
 
 def run_ctl(
@@ -1555,6 +1721,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--show-sources", action="store_true")
     p.add_argument("--json", action="store_true")
     p.add_argument("--deep", action="store_true")
+    p.add_argument("-y", "--yes", action="store_true")
     return p
 
 
@@ -1567,9 +1734,9 @@ def cmd_status(cfg: Config, retriever: Retriever, store: HandoffStore, json_mode
     ctl = {"state": "unknown"}
     if cfg.ctl_bin.exists():
         proc = run_ctl(cfg, ["status", "--json"], timeout=30)
-        if proc.returncode == 0 and proc.stdout.strip():
+        if proc.returncode == 0 and (proc.stdout or "").strip():
             try:
-                ctl = json.loads(proc.stdout)
+                ctl = parse_ctl_json_stdout(proc.stdout)
             except json.JSONDecodeError:
                 ctl = {"raw": proc.stdout.strip()}
         else:
@@ -1721,6 +1888,545 @@ def ensure_profile(cfg: Config, profile: str, json_mode: bool = False) -> None:
     if proc.returncode != 0:
         err = (proc.stderr or proc.stdout or "ensure-up failed").strip()
         raise RuntimeError(err)
+
+
+def read_ctl_status_fast(cfg: Config) -> dict[str, Any]:
+    payload = dict(DEFAULT_STATUS_FAST)
+    payload["timing_estimates"] = dict(DEFAULT_TIMING_ESTIMATES)
+    if not cfg.ctl_bin.exists():
+        return payload
+    try:
+        proc = run_ctl(cfg, ["status", "--fast", "--json"], timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return payload
+    if proc.returncode != 0 or not (proc.stdout or "").strip():
+        return payload
+    try:
+        parsed = parse_ctl_json_stdout(proc.stdout)
+    except json.JSONDecodeError:
+        return payload
+    payload.update(parsed)
+    estimates = parsed.get("timing_estimates")
+    if isinstance(estimates, dict):
+        merged = dict(DEFAULT_TIMING_ESTIMATES)
+        for key in ("normal", "solo"):
+            if isinstance(estimates.get(key), dict):
+                merged[key] = {**DEFAULT_TIMING_ESTIMATES[key], **estimates[key]}
+        payload["timing_estimates"] = merged
+    return payload
+
+
+class StartupTracker:
+    """Unify optional snapshot/KB tasks with ctl --progress-json inner steps."""
+
+    def __init__(
+        self,
+        profile: str = "normal",
+        *,
+        fresh_snapshot: bool = False,
+        preload_embedder: bool = True,
+        timing_estimates: dict[str, Any] | None = None,
+        model: str = "",
+    ):
+        self.profile = "solo" if profile == "solo" else "normal"
+        self.model = model
+        self.fresh_snapshot = bool(fresh_snapshot)
+        self.preload_embedder = bool(preload_embedder)
+        estimates = timing_estimates or DEFAULT_TIMING_ESTIMATES
+        normal = estimates.get("normal") if isinstance(estimates.get("normal"), dict) else {}
+        solo = estimates.get("solo") if isinstance(estimates.get("solo"), dict) else {}
+        self._normal_total = int(normal.get("total_sec") or 30)
+        self._normal_load = int(normal.get("load_sec") or 22)
+        self._solo_total = int(solo.get("total_sec") or 170)
+        self._solo_pause = int(solo.get("pause_sec") or 18)
+        self._solo_load = int(solo.get("load_sec") or 150)
+        self._started = time.monotonic()
+        self._elapsed_override: int | None = None
+        self.state = "pending"
+        self.error = ""
+        self.tasks: list[dict[str, Any]] = self._build_tasks()
+        self.est_total_sec = self._compute_est_total()
+
+    def _build_tasks(self) -> list[dict[str, Any]]:
+        tasks: list[dict[str, Any]] = []
+        if self.fresh_snapshot:
+            tasks.append(
+                {
+                    "id": "refresh_snapshot",
+                    "label": "Refrescando snapshot del host",
+                    "status": "pending",
+                    "est_sec": 5,
+                }
+            )
+        tasks.append(
+            {
+                "id": "check_mem",
+                "label": "Comprobando MemAvailable",
+                "status": "pending",
+                "est_sec": 1,
+            }
+        )
+        if self.profile == "solo":
+            tasks.append(
+                {
+                    "id": "pause_media",
+                    "label": "Pausando contenedores de medios",
+                    "status": "pending",
+                    "est_sec": self._solo_pause,
+                }
+            )
+        tasks.append(
+            {
+                "id": "start_container",
+                "label": "Arrancando murray-llm",
+                "status": "pending",
+                "est_sec": 3,
+            }
+        )
+        load_sec = self._solo_load if self.profile == "solo" else self._normal_load
+        tasks.append(
+            {
+                "id": "wait_health",
+                "label": "Esperando /health 200",
+                "status": "pending",
+                "est_sec": load_sec,
+            }
+        )
+        if self.preload_embedder:
+            tasks.append(
+                {
+                    "id": "prepare_kb",
+                    "label": "Cargando índice KB + embedder híbrido",
+                    "status": "pending",
+                    "est_sec": 3,
+                }
+            )
+        return tasks
+
+    def _compute_est_total(self) -> int:
+        base = self._solo_total if self.profile == "solo" else self._normal_total
+        extra = 0
+        if self.fresh_snapshot:
+            extra += 5
+        if self.preload_embedder:
+            extra += 3
+        return max(0, base + extra)
+
+    def _task(self, task_id: str) -> dict[str, Any] | None:
+        for task in self.tasks:
+            if task["id"] == task_id:
+                return task
+        return None
+
+    def _elapsed(self) -> int:
+        wall = int(max(0.0, time.monotonic() - self._started))
+        if self._elapsed_override is None:
+            return wall
+        return max(wall, int(self._elapsed_override))
+
+    def remaining_tasks(self) -> int:
+        return sum(1 for task in self.tasks if task.get("status") != "done")
+
+    def completed_tasks(self) -> int:
+        return sum(1 for task in self.tasks if task.get("status") == "done")
+
+    def current_task(self) -> dict[str, Any] | None:
+        for task in self.tasks:
+            if task.get("status") == "running":
+                return task
+        for task in self.tasks:
+            if task.get("status") == "error":
+                return task
+        for task in self.tasks:
+            if task.get("status") == "pending":
+                return task
+        return None
+
+    def mark_task(self, task_id: str, status: str, label: str | None = None) -> None:
+        task = self._task(task_id)
+        if task is None:
+            return
+        task["status"] = status
+        if label:
+            task["label"] = label
+        if status == "running" and self.state not in {"error", "ready"}:
+            self.state = "running"
+        if status == "error":
+            self.state = "error"
+        if self.remaining_tasks() == 0 and self.state != "error":
+            self.state = "ready"
+
+    def _mark_prior_inner_done(self, step_id: str) -> None:
+        seen = False
+        for task in self.tasks:
+            if task["id"] not in INNER_CTL_TASKS:
+                continue
+            if task["id"] == step_id:
+                seen = True
+                break
+            if task.get("status") != "error":
+                task["status"] = "done"
+        if not seen:
+            return
+
+    def apply_ctl_event(self, obj: dict[str, Any]) -> None:
+        if not isinstance(obj, dict):
+            return
+        event = str(obj.get("event") or "")
+        if "elapsed_sec" in obj:
+            try:
+                self._elapsed_override = int(obj.get("elapsed_sec") or 0)
+            except (TypeError, ValueError):
+                pass
+        if obj.get("profile") in {"normal", "solo"}:
+            self.profile = str(obj["profile"])
+        if obj.get("model"):
+            self.model = str(obj["model"])
+        if event == "error":
+            self.state = "error"
+            self.error = str(obj.get("error") or "ensure-up failed")
+            current = None
+            for task in self.tasks:
+                if task.get("status") == "running":
+                    current = task
+                    break
+            if current is None:
+                for task in self.tasks:
+                    if task["id"] in INNER_CTL_TASKS and task.get("status") != "done":
+                        current = task
+                        break
+            if current is not None:
+                current["status"] = "error"
+            return
+        if event in {"step", "tick"}:
+            step_id = str(obj.get("step_id") or "")
+            label = str(obj.get("label") or "") or None
+            if step_id:
+                self._mark_prior_inner_done(step_id)
+                self.mark_task(step_id, "running", label)
+            return
+        if event == "done":
+            for task in self.tasks:
+                if task["id"] in INNER_CTL_TASKS and task.get("status") != "error":
+                    task["status"] = "done"
+            if self.remaining_tasks() == 0 and self.state != "error":
+                self.state = "ready"
+            elif self.state != "error":
+                self.state = "running"
+
+    def snapshot(self) -> dict[str, Any]:
+        elapsed = self._elapsed()
+        est_total = max(0, int(self.est_total_sec))
+        est_remaining = max(0, est_total - elapsed)
+        current = self.current_task()
+        remaining = self.remaining_tasks()
+        completed = self.completed_tasks()
+        state = self.state
+        if remaining == 0 and state != "error":
+            state = "ready"
+        overtime = elapsed >= est_total
+        if state == "ready":
+            est_remaining = 0
+            overtime = False
+        return {
+            "state": state,
+            "profile": self.profile,
+            "model": self.model,
+            "tasks": [dict(task) for task in self.tasks],
+            "current_task": dict(current) if current else None,
+            "completed_tasks": completed,
+            "total_tasks": len(self.tasks),
+            "remaining_tasks": remaining,
+            "elapsed_sec": elapsed,
+            "est_total_sec": est_total,
+            "est_remaining_sec": est_remaining,
+            "overtime": overtime,
+            "error": self.error,
+        }
+
+
+def render_startup_progress(snap: dict[str, Any]) -> str:
+    total = int(snap.get("total_tasks") or 0)
+    remaining = int(snap.get("remaining_tasks") or 0)
+    completed = int(snap.get("completed_tasks") or 0)
+    current = snap.get("current_task") or {}
+    label = str(current.get("label") or snap.get("state") or "")
+    index = min(total, completed + (0 if snap.get("state") == "ready" else 1))
+    if total <= 0:
+        index = 0
+    elapsed = format_mmss(int(snap.get("elapsed_sec") or 0))
+    if snap.get("overtime"):
+        extra = max(0, int(snap.get("elapsed_sec") or 0) - int(snap.get("est_total_sec") or 0))
+        eta = f"tardando más de lo estimado (+{extra}s), siguiendo..."
+    else:
+        eta = f"aprox ~{format_mmss(int(snap.get('est_remaining_sec') or 0))}"
+    return f"[Tarea {index}/{total} | quedan {remaining} | transcurrido {elapsed} | {eta}] {label}"
+
+
+def emit_startup_progress(tracker: StartupTracker) -> None:
+    eprint(render_startup_progress(tracker.snapshot()))
+
+
+def ensure_profile_with_progress(
+    cfg: Config,
+    profile: str,
+    tracker: StartupTracker,
+    *,
+    emit_progress: bool = True,
+) -> None:
+    if not cfg.ctl_bin.exists():
+        raise RuntimeError(f"murray-llm-ctl missing: {cfg.ctl_bin}")
+    try:
+        proc = subprocess.Popen(
+            [str(cfg.ctl_bin), "ensure-up", "--profile", profile, "--progress-json"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except OSError as exc:
+        raise RuntimeError(f"ensure-up failed: {exc}") from exc
+    assert proc.stdout is not None
+    saw_done = False
+    try:
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            tracker.apply_ctl_event(obj)
+            if emit_progress:
+                emit_startup_progress(tracker)
+            if obj.get("event") == "error":
+                err = str(obj.get("error") or tracker.error or "ensure-up failed")
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+                raise RuntimeError(err)
+            if obj.get("event") == "done":
+                saw_done = True
+        rc = proc.wait(timeout=420)
+    except subprocess.TimeoutExpired as exc:
+        proc.kill()
+        proc.wait()
+        raise RuntimeError("ensure-up --progress-json timed out") from exc
+    if tracker.state == "error":
+        raise RuntimeError(tracker.error or "ensure-up failed")
+    if rc != 0:
+        raise RuntimeError(tracker.error or f"ensure-up failed rc={rc}")
+    if not saw_done:
+        raise RuntimeError("ensure-up --progress-json ended without done")
+
+
+def _solo_pause_warning(status: dict[str, Any]) -> str:
+    names = list(SOLO_PAUSE_CANDIDATES)
+    keep_portal = status.get("llm_solo_keep_portal", True)
+    if keep_portal is False or keep_portal == 0 or keep_portal == "0":
+        names.append("scumm-portal")
+    return ", ".join(names)
+
+
+def _profile_eta_sec(status: dict[str, Any], profile: str) -> int:
+    estimates = status.get("timing_estimates") or DEFAULT_TIMING_ESTIMATES
+    block = estimates.get(profile) if isinstance(estimates, dict) else None
+    if isinstance(block, dict) and block.get("total_sec") is not None:
+        try:
+            return max(0, int(block["total_sec"]))
+        except (TypeError, ValueError):
+            pass
+    return 170 if profile == "solo" else 30
+
+
+def render_preflight_box(
+    *,
+    status: dict[str, Any],
+    retriever: Retriever,
+    store: HandoffStore,
+    profile: str,
+    context: str | None,
+    deep: bool,
+    resume: str | None,
+    fresh: bool,
+    concise: bool,
+) -> str:
+    model = (
+        status.get("llm_model_solo")
+        if profile == "solo"
+        else status.get("llm_model_normal")
+    ) or DEFAULT_STATUS_FAST[
+        "llm_model_solo" if profile == "solo" else "llm_model_normal"
+    ]
+    eta = _profile_eta_sec(status, profile)
+    media = "pausa media" if profile == "solo" else "media UP"
+    ram = status.get("mem_available_mib", 0)
+    counts = retriever.scope_counts()
+    scope_bits = [
+        f"{scope}:{counts.get(scope, 0)}" for scope in retriever.available_scopes()
+    ]
+    ctx_label = context.strip() if context else "auto"
+    evidence = "deep (2000 tok)" if deep else "standard (1000 tok)"
+    handoff_n = len(store.list_versions())
+    handoff = resume or "none"
+    persona = "concise" if concise else "murray"
+    lines = [
+        "Murray LLM: APAGADO (0 MB)",
+        f"RAM disponible: {ram} MiB",
+        f"Perfil/Modelo: {profile} ({model}, {media}, ETA ~{eta}s)",
+        f"  alternativa: normal ({status.get('llm_model_normal')}, ~2.7 GiB, media UP, ETA ~{_profile_eta_sec(status, 'normal')}s)",
+        f"  alternativa: solo ({status.get('llm_model_solo')}, ~14.0 GiB, pausa media, ETA ~{_profile_eta_sec(status, 'solo')}s)",
+        f"Contextos (-c): {ctx_label} | disponibles: {', '.join(scope_bits) or '(ninguno)'}",
+        f"Evidencia: {evidence}  |  opciones: standard (1000 tok) vs deep (2000 tok)",
+        f"Handoff: {handoff} ({handoff_n} versiones)  |  none / short / full / v000N",
+        f"Snapshot fresco (--fresh): {'si' if fresh else 'no'}",
+        f"Persona: {persona}",
+        "Cambiar: [Enter]=seguir  [m]=modelo  [c]=contextos  [d]=evidencia  [h]=handoff  [f]=fresh  [p]=persona",
+    ]
+    return "\n".join(lines)
+
+
+def run_preflight_wizard(
+    *,
+    status: dict[str, Any],
+    retriever: Retriever,
+    store: HandoffStore,
+    profile: str,
+    context: str | None,
+    deep: bool,
+    resume: str | None,
+    fresh: bool,
+    concise: bool,
+) -> dict[str, Any]:
+    choices = {
+        "profile": "solo" if profile == "solo" else "normal",
+        "context": context,
+        "deep": bool(deep),
+        "resume": resume,
+        "fresh": bool(fresh),
+        "concise": bool(concise),
+        "declined": False,
+    }
+    while True:
+        eprint(
+            render_preflight_box(
+                status=status,
+                retriever=retriever,
+                store=store,
+                profile=str(choices["profile"]),
+                context=choices["context"] if isinstance(choices["context"], str) else None,
+                deep=bool(choices["deep"]),
+                resume=choices["resume"] if isinstance(choices["resume"], str) else None,
+                fresh=bool(choices["fresh"]),
+                concise=bool(choices["concise"]),
+            )
+        )
+        action = prompt_stderr("Opcion [Enter/m/c/d/h/f/p/q]: ").strip().lower()
+        if action in {"", "s", "n", "seguir"}:
+            break
+        if action in {"q", "salir", "cancel"}:
+            choices["declined"] = True
+            return choices
+        if action in {"m", "modelo", "perfil"}:
+            raw = prompt_stderr("Perfil [normal/solo]: ").strip().lower()
+            if raw in {"solo", "normal"}:
+                choices["profile"] = raw
+            continue
+        if action in {"c", "contextos", "contexto"}:
+            raw = prompt_stderr("Contextos (-c) [auto|scope,scope]: ").strip()
+            if raw in {"", "auto"}:
+                choices["context"] = None
+            else:
+                try:
+                    retriever.parse_scopes(raw)
+                except ValueError as exc:
+                    eprint(f"murray-ask: {exc}")
+                    continue
+                choices["context"] = raw
+            continue
+        if action in {"d", "evidencia", "deep"}:
+            raw = prompt_stderr("Evidencia [1000/2000]: ").strip().lower()
+            choices["deep"] = raw in {"2000", "deep", "si", "s"}
+            continue
+        if action in {"h", "handoff"}:
+            raw = prompt_stderr("Handoff [none/short/full/v000N]: ").strip()
+            choices["resume"] = None if raw in {"", "none"} else raw
+            continue
+        if action in {"f", "fresh", "snapshot"}:
+            raw = prompt_stderr("Snapshot fresco? [s/N]: ").strip().lower()
+            choices["fresh"] = raw in {"s", "si", "sí", "y", "yes"}
+            continue
+        if action in {"p", "persona"}:
+            raw = prompt_stderr("Persona [murray/concise]: ").strip().lower()
+            if raw in {"murray", "concise"}:
+                choices["concise"] = raw == "concise"
+            continue
+    if choices["profile"] == "solo":
+        eprint(
+            "AVISO: profile solo pausa media: " + _solo_pause_warning(status)
+        )
+    model = (
+        status.get("llm_model_solo")
+        if choices["profile"] == "solo"
+        else status.get("llm_model_normal")
+    )
+    eta = _profile_eta_sec(status, str(choices["profile"]))
+    confirm = prompt_stderr(
+        f"¿Confirmás levantar Murray ({choices['profile']}: {model}, aprox ~{eta}s)? [s/N]: "
+    ).strip().lower()
+    if confirm not in {"s", "si", "sí", "y", "yes"}:
+        choices["declined"] = True
+    return choices
+
+
+def run_guided_startup(
+    cfg: Config,
+    retriever: Retriever,
+    *,
+    profile: str,
+    fresh: bool,
+    status: dict[str, Any],
+    emit_progress: bool = True,
+) -> StartupTracker:
+    model = (
+        str(status.get("llm_model_solo") or "")
+        if profile == "solo"
+        else str(status.get("llm_model_normal") or "")
+    )
+    tracker = StartupTracker(
+        profile,
+        fresh_snapshot=fresh,
+        preload_embedder=True,
+        timing_estimates=status.get("timing_estimates")
+        if isinstance(status.get("timing_estimates"), dict)
+        else None,
+        model=model,
+    )
+    if fresh:
+        tracker.mark_task("refresh_snapshot", "running")
+        if emit_progress:
+            emit_startup_progress(tracker)
+        refresh_snapshot(cfg)
+        retriever.reload_bundles()
+        tracker.mark_task("refresh_snapshot", "done")
+        if emit_progress:
+            emit_startup_progress(tracker)
+    ensure_profile_with_progress(
+        cfg, profile, tracker, emit_progress=emit_progress
+    )
+    tracker.mark_task("prepare_kb", "running")
+    if emit_progress:
+        emit_startup_progress(tracker)
+    retriever.discover()
+    retriever.preload_embedder()
+    tracker.mark_task("prepare_kb", "done")
+    if emit_progress:
+        emit_startup_progress(tracker)
+    return tracker
 
 
 def save_handoff_now(
@@ -1900,7 +2606,8 @@ def run_repl(
         profile = "solo" if args.solo else "normal"
         state.profile = profile
         try:
-            ensure_profile(cfg, profile, json_mode=False)
+            if not client.health_ok():
+                ensure_profile(cfg, profile, json_mode=False)
             answer, _packed = ask_llm(
                 cfg,
                 builder,
@@ -1935,7 +2642,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     cfg = Config.from_env()
-    retriever = Retriever(cfg, json_mode=bool(args.json))
+    retriever = Retriever(cfg, json_mode=bool(args.json), lazy_embedder=True)
     store = HandoffStore(cfg.handoffs_dir)
     builder = PromptBuilder(cfg.ctx_size, evidence_max=resolve_evidence_max(deep=bool(args.deep)))
     client = LLMClient(cfg)
@@ -2003,12 +2710,10 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         question = " ".join(args.question).strip()
-        if args.interactive:
-            return run_repl(
-                cfg, args, retriever, store, builder, client, quips, sessions, state
-            )
+        tty = is_interactive_tty()
+        want_repl = bool(args.interactive)
 
-        if args.resume and not question and not args.save_handoff:
+        if args.resume and not question and not args.save_handoff and not want_repl:
             text = store.load(args.resume)
             if args.json:
                 emit_json({"ok": True, "resume": args.resume, "handoff": text})
@@ -2016,7 +2721,7 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stdout.write(text + ("\n" if not text.endswith("\n") else ""))
             return 0
 
-        if args.save_handoff and not question:
+        if args.save_handoff and not question and not want_repl:
             path = save_handoff_now(store, args.save_handoff, state, args.status_date or "")
             if args.json:
                 emit_json({"ok": True, "saved": path.name, "last_used": path.name})
@@ -2024,11 +2729,73 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"saved {path}")
             return 0
 
-        if not question:
-            parser.print_help()
-            return 2
+        if not question and not want_repl:
+            if tty and not args.json:
+                want_repl = True
+                args.interactive = True
+            else:
+                parser.print_help()
+                return 2
 
-        if args.fresh:
+        health = False
+        if tty and not args.json:
+            health = client.health_ok()
+        guided = (
+            tty
+            and not bool(getattr(args, "yes", False))
+            and not bool(args.json)
+            and not health
+        )
+        woke_guided = False
+        if health:
+            eprint("Murray LLM: ACTIVO (health=200).")
+        elif guided:
+            retriever.discover()
+            status = read_ctl_status_fast(cfg)
+            choices = run_preflight_wizard(
+                status=status,
+                retriever=retriever,
+                store=store,
+                profile=profile,
+                context=args.context,
+                deep=bool(args.deep),
+                resume=args.resume,
+                fresh=bool(args.fresh),
+                concise=bool(args.concise),
+            )
+            if choices.get("declined"):
+                eprint("Murray permanece apagado (0 MB).")
+                return 0
+            profile = str(choices["profile"])
+            args.solo = profile == "solo"
+            args.normal = profile == "normal"
+            args.context = choices.get("context")
+            args.deep = bool(choices.get("deep"))
+            args.resume = choices.get("resume") or "none"
+            args.fresh = bool(choices.get("fresh"))
+            args.concise = bool(choices.get("concise"))
+            state.profile = profile
+            builder.evidence_max = resolve_evidence_max(deep=bool(args.deep))
+            run_guided_startup(
+                cfg,
+                retriever,
+                profile=profile,
+                fresh=bool(args.fresh),
+                status=status,
+                emit_progress=True,
+            )
+            woke_guided = True
+            args.fresh = False
+        elif want_repl and not args.json and bool(getattr(args, "yes", False)):
+            if cfg.ctl_bin.exists() and not health:
+                ensure_profile(cfg, profile, json_mode=False)
+
+        if want_repl:
+            return run_repl(
+                cfg, args, retriever, store, builder, client, quips, sessions, state
+            )
+
+        if args.fresh and not woke_guided:
             refresh_snapshot(cfg)
             retriever.reload_bundles()
 
@@ -2064,7 +2831,8 @@ def main(argv: list[str] | None = None) -> int:
         packed: dict[str, Any] = {}
         llm_error = ""
         try:
-            ensure_profile(cfg, profile, json_mode=bool(args.json))
+            if not woke_guided:
+                ensure_profile(cfg, profile, json_mode=bool(args.json))
             answer, packed = ask_llm(
                 cfg,
                 builder,
@@ -2154,6 +2922,12 @@ def main(argv: list[str] | None = None) -> int:
         else:
             eprint(f"murray-ask: {exc}")
         return 2
+    except RuntimeError as exc:
+        if args.json:
+            emit_json({"ok": False, "error": str(exc)})
+        else:
+            eprint(f"murray-ask: {exc}")
+        return 1
     finally:
         retriever.close()
 

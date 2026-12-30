@@ -11,6 +11,7 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -916,6 +917,621 @@ class MurrayAskTests(unittest.TestCase):
         err = buf.getvalue()
         self.assertEqual(err, "")
         self.assertEqual(len(err.encode("utf-8")), 0)
+
+    def test_retriever_search_concurrent_four_threads(self) -> None:
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        retriever.discover()
+        errors: list[BaseException] = []
+        hits_ok = []
+
+        def worker() -> None:
+            try:
+                hits = retriever.search("vfs_fruit netplan portainer Prowlarr", None)
+                hits_ok.append(bool(hits))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        retriever.close()
+        self.assertEqual(errors, [])
+        self.assertEqual(hits_ok, [True, True, True, True])
+
+    def test_lazy_embedder_discover_skips_onnx_and_unload(self) -> None:
+        cfg = self.fx.cfg()
+        onnx = cfg.models_dir / MA.ONNX_FILENAME
+        tok = cfg.models_dir / MA.TOKENIZER_FILENAME
+        onnx.write_bytes(b"fake-onnx")
+        tok.write_text("{}", encoding="utf-8")
+        calls: list[str] = []
+
+        class FakeEmbedder:
+            def __init__(self, onnx_path, tokenizer_path):
+                calls.append("init")
+
+            def embed_query(self, text: str) -> list[float]:
+                return [0.0] * MA.EMBED_DIM
+
+        retriever = MA.Retriever(cfg, json_mode=True, lazy_embedder=True)
+        retriever.discover()
+        retriever.bundles[0].has_vec = True
+        fake_mods = {
+            "sqlite_vec": mock.MagicMock(),
+            "onnxruntime": mock.MagicMock(),
+            "tokenizers": mock.MagicMock(),
+        }
+        with mock.patch.dict(sys.modules, fake_mods), mock.patch.object(
+            MA, "E5QueryEmbedder", FakeEmbedder
+        ):
+            retriever.discover()
+            retriever.bundles[0].has_vec = True
+            self.assertIsNone(retriever.embedder)
+            self.assertFalse(retriever.vector_ready)
+            self.assertEqual(calls, [])
+            self.assertTrue(retriever.preload_embedder())
+            self.assertIsNotNone(retriever.embedder)
+            self.assertTrue(retriever.vector_ready)
+            self.assertEqual(calls, ["init"])
+            self.assertTrue(retriever.unload_embedder())
+            self.assertIsNone(retriever.embedder)
+            self.assertFalse(retriever.vector_ready)
+            self.assertFalse(retriever.unload_embedder())
+        retriever.close()
+
+        defaults = MA.Retriever(cfg)
+        self.assertFalse(defaults.lazy_embedder)
+        defaults.close()
+
+    def test_concurrent_handoff_session_and_quip_writes(self) -> None:
+        store = MA.HandoffStore(self.fx.handoffs_dir)
+        sessions = MA.SessionStore(self.fx.sessions_dir)
+        rotator = MA.QuipRotator(self.fx.quip_state)
+        errors: list[BaseException] = []
+        saved: list[str] = []
+
+        def save_handoff(idx: int) -> None:
+            try:
+                path = store.save(
+                    f"thr-{idx}",
+                    profile="normal",
+                    scopes="samba",
+                    goal=f"goal {idx}",
+                    facts=[f"fact {idx}"],
+                    blocker="None",
+                    next_step="seguir",
+                    extended=f"ext {idx}",
+                )
+                saved.append(path.name)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def save_session(idx: int) -> None:
+            try:
+                state = MA.SessionState(session_id=f"sess-{idx}", last_answer=f"ans {idx}")
+                sessions.save(state)
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def rotate_quip() -> None:
+            try:
+                rotator.next_quip("samba")
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = (
+            [threading.Thread(target=save_handoff, args=(i,)) for i in range(6)]
+            + [threading.Thread(target=save_session, args=(i,)) for i in range(4)]
+            + [threading.Thread(target=rotate_quip) for _ in range(4)]
+        )
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(errors, [])
+        versions = sorted(p.name.split("-")[0] for p in store.list_versions())
+        self.assertEqual(versions, [f"v{n:04d}" for n in range(1, 7)])
+        self.assertEqual(len(set(saved)), 6)
+        leftovers = [
+            p.name
+            for p in self.fx.handoffs_dir.iterdir()
+            if ".tmp." in p.name or p.name.endswith(".json.tmp")
+        ]
+        self.assertEqual(leftovers, [])
+        for idx in range(4):
+            self.assertTrue((self.fx.sessions_dir / f"sess-{idx}.json").is_file())
+            self.assertTrue((self.fx.sessions_dir / f"sess-{idx}.md").is_file())
+        self.assertTrue(self.fx.quip_state.is_file())
+
+    def test_heartbeat_touch_fn_and_default_signature(self) -> None:
+        calls: list[str] = []
+
+        def touch() -> None:
+            calls.append("touch")
+
+        hb = MA.Heartbeat(Path("/no/such/murray-llm-ctl"), interval=60.0, touch_fn=touch)
+        hb._touch()
+        self.assertEqual(calls, ["touch"])
+
+        def boom() -> None:
+            raise RuntimeError("touch failed")
+
+        hb_err = MA.Heartbeat(Path("/no/such/ctl"), touch_fn=boom)
+        hb_err._touch()
+        default = MA.Heartbeat(Path("/no/such/ctl"))
+        self.assertIsNone(default.touch_fn)
+        default._touch()
+
+    def test_startup_tracker_normal_solo_overtime_and_error(self) -> None:
+        normal = MA.StartupTracker(
+            "normal",
+            fresh_snapshot=False,
+            preload_embedder=True,
+            timing_estimates=MA.DEFAULT_TIMING_ESTIMATES,
+            model="Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        )
+        remaining_seen = [normal.remaining_tasks()]
+        events = [
+            {
+                "event": "step",
+                "profile": "normal",
+                "step_id": "check_mem",
+                "label": "Comprobando MemAvailable",
+                "elapsed_sec": 1,
+                "remaining_steps": 2,
+            },
+            {
+                "event": "step",
+                "profile": "normal",
+                "step_id": "start_container",
+                "label": "Arrancando murray-llm",
+                "elapsed_sec": 2,
+                "remaining_steps": 1,
+            },
+            {
+                "event": "step",
+                "profile": "normal",
+                "step_id": "wait_health",
+                "label": "Esperando /health 200",
+                "elapsed_sec": 3,
+                "remaining_steps": 0,
+            },
+            {
+                "event": "tick",
+                "profile": "normal",
+                "step_id": "wait_health",
+                "label": "Esperando /health 200 (HTTP 000)",
+                "elapsed_sec": 4,
+                "remaining_steps": 1,
+            },
+            {
+                "event": "done",
+                "ok": True,
+                "profile": "normal",
+                "model": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+                "already_running": False,
+                "elapsed_sec": 5,
+                "remaining_steps": 0,
+            },
+        ]
+        for event in events:
+            normal.apply_ctl_event(event)
+            remaining_seen.append(normal.remaining_tasks())
+        self.assertEqual(remaining_seen, sorted(remaining_seen, reverse=True))
+        snap = normal.snapshot()
+        self.assertGreaterEqual(snap["est_remaining_sec"], 0)
+        self.assertEqual(snap["remaining_tasks"], 1)
+        normal.mark_task("prepare_kb", "done")
+        done = normal.snapshot()
+        self.assertEqual(done["remaining_tasks"], 0)
+        self.assertEqual(done["state"], "ready")
+        self.assertLess(done["elapsed_sec"], done["est_total_sec"])
+        self.assertEqual(done["est_remaining_sec"], 0)
+        self.assertIs(done["overtime"], False)
+        ids = [t["id"] for t in normal.tasks]
+        self.assertEqual(ids, ["check_mem", "start_container", "wait_health", "prepare_kb"])
+
+        solo = MA.StartupTracker(
+            "solo",
+            fresh_snapshot=True,
+            preload_embedder=True,
+            timing_estimates={"solo": {"total_sec": 2, "pause_sec": 1, "load_sec": 1}},
+        )
+        self.assertEqual(
+            [t["id"] for t in solo.tasks],
+            [
+                "refresh_snapshot",
+                "check_mem",
+                "pause_media",
+                "start_container",
+                "wait_health",
+                "prepare_kb",
+            ],
+        )
+        solo.apply_ctl_event(
+            {
+                "event": "step",
+                "step_id": "check_mem",
+                "label": "Comprobando MemAvailable",
+                "elapsed_sec": 1,
+            }
+        )
+        solo.apply_ctl_event(
+            {
+                "event": "step",
+                "step_id": "pause_media",
+                "label": "Pausando contenedores de medios",
+                "elapsed_sec": 20,
+            }
+        )
+        over = solo.snapshot()
+        self.assertTrue(over["overtime"])
+        self.assertGreaterEqual(over["est_remaining_sec"], 0)
+        line = MA.render_startup_progress(over)
+        self.assertIn("quedan", line)
+        self.assertIn("tardando más de lo estimado", line)
+        for task_id in (
+            "refresh_snapshot",
+            "check_mem",
+            "pause_media",
+            "start_container",
+            "wait_health",
+            "prepare_kb",
+        ):
+            solo.mark_task(task_id, "done")
+        solo_ready = solo.snapshot()
+        self.assertEqual(solo_ready["state"], "ready")
+        self.assertGreaterEqual(solo_ready["elapsed_sec"], solo_ready["est_total_sec"])
+        self.assertEqual(solo_ready["est_remaining_sec"], 0)
+        self.assertIs(solo_ready["overtime"], False)
+
+        err = MA.StartupTracker("solo", preload_embedder=False)
+        err.apply_ctl_event(
+            {
+                "event": "step",
+                "step_id": "check_mem",
+                "label": "Comprobando MemAvailable",
+                "elapsed_sec": 1,
+            }
+        )
+        err.apply_ctl_event(
+            {
+                "event": "step",
+                "step_id": "pause_media",
+                "label": "Pausando contenedores de medios",
+                "elapsed_sec": 2,
+            }
+        )
+        exact = "MemAvailable=12000 MiB < 15104 MiB para profile solo. Media restaurada."
+        err.apply_ctl_event(
+            {"event": "error", "ok": False, "profile": "solo", "error": exact, "elapsed_sec": 3}
+        )
+        failed = err.snapshot()
+        self.assertEqual(failed["state"], "error")
+        self.assertEqual(failed["error"], exact)
+        active = next(t for t in failed["tasks"] if t["id"] == "pause_media")
+        self.assertEqual(active["status"], "error")
+
+        multiline = """{
+  "state": "exited",
+  "health_http": "000",
+  "mem_available_mib": 14000,
+  "llm_model_normal": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+  "timing_estimates": {"normal": {"total_sec": 30, "load_sec": 22}}
+}
+"""
+        parsed = MA.parse_ctl_json_stdout(multiline)
+        self.assertEqual(parsed["mem_available_mib"], 14000)
+
+    def _write_progress_ctl(self, path: Path) -> Path:
+        path.write_text(
+            """#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+log = Path(__file__).with_suffix(".log")
+prev = log.read_text(encoding="utf-8") if log.exists() else ""
+log.write_text(prev + " ".join(sys.argv[1:]) + "\\n", encoding="utf-8")
+args = sys.argv[1:]
+if args[:1] == ["status"]:
+    payload = {
+        "state": "exited",
+        "health_http": "000",
+        "profile": "stopped",
+        "model": "",
+        "rss": "skipped",
+        "mem_available_mib": 16000,
+        "llm_model_normal": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "llm_model_solo": "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf",
+        "llm_solo_keep_portal": True,
+        "llm_evidence_max": 1000,
+        "timing_estimates": {
+            "normal": {"total_sec": 30, "load_sec": 22},
+            "solo": {"total_sec": 170, "pause_sec": 18, "load_sec": 150},
+        },
+    }
+    sys.stdout.write(json.dumps(payload, indent=2) + "\\n")
+    raise SystemExit(0)
+if args[:1] == ["ensure-up"]:
+    profile = "solo" if "solo" in args else "normal"
+    if "--progress-json" in args:
+        steps = ["check_mem", "start_container", "wait_health"]
+        if profile == "solo":
+            steps = ["check_mem", "pause_media", "start_container", "wait_health"]
+        for idx, step in enumerate(steps, start=1):
+            remaining = 0 if step == "wait_health" else len(steps) - idx
+            print(json.dumps({
+                "event": "step",
+                "profile": profile,
+                "step_index": idx,
+                "total_steps": len(steps),
+                "remaining_steps": remaining,
+                "step_id": step,
+                "label": step,
+                "elapsed_sec": idx,
+                "est_total_sec": 30,
+                "est_remaining_sec": 20,
+                "overtime": False,
+            }), flush=True)
+        print(json.dumps({
+            "event": "tick",
+            "profile": profile,
+            "step_id": "wait_health",
+            "label": "Esperando /health 200 (HTTP 200)",
+            "remaining_steps": 1,
+            "elapsed_sec": 5,
+            "est_total_sec": 30,
+            "est_remaining_sec": 10,
+            "overtime": False,
+        }), flush=True)
+        model = (
+            "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf"
+            if profile == "solo"
+            else "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
+        )
+        print(json.dumps({
+            "event": "done",
+            "ok": True,
+            "profile": profile,
+            "model": model,
+            "already_running": False,
+            "elapsed_sec": 6,
+            "remaining_steps": 0,
+            "est_remaining_sec": 0,
+        }), flush=True)
+    raise SystemExit(0)
+if args[:1] == ["touch"]:
+    raise SystemExit(0)
+raise SystemExit(0)
+""",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o755)
+        return path
+
+    def _run_main(self, argv: list[str], stdin_text: str = "") -> tuple[int, str, str]:
+        stdin = io.StringIO(stdin_text)
+        out_path = self.fx.root / "main-stdout.txt"
+        err_path = self.fx.root / "main-stderr.txt"
+        env = os.environ.copy()
+        env.update(self.fx.env)
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch(
+            "sys.stdin", stdin
+        ), out_path.open("w+", encoding="utf-8") as stdout, err_path.open(
+            "w+", encoding="utf-8"
+        ) as stderr, mock.patch("sys.stdout", stdout), mock.patch(
+            "sys.stderr", stderr
+        ), mock.patch.object(
+            MA, "is_interactive_tty", return_value=True
+        ), mock.patch.object(
+            MA.LLMClient, "health_ok", return_value=False
+        ), mock.patch.object(
+            MA.LLMClient,
+            "stream_chat",
+            return_value=iter(["respuesta-mock"]),
+        ):
+            rc = MA.main(argv)
+            stdout.flush()
+            stderr.flush()
+        return (
+            rc,
+            out_path.read_text(encoding="utf-8"),
+            err_path.read_text(encoding="utf-8"),
+        )
+
+    def test_cli_guided_wake_decline_leaves_murray_down(self) -> None:
+        ctl = self._write_progress_ctl(self.fx.root / "progress-ctl")
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl)
+        rc, _out, err = self._run_main(["-c", "samba", "vfs_fruit"], "\n\n")
+        self.assertEqual(rc, 0)
+        self.assertIn("APAGADO (0 MB)", err)
+        self.assertIn("Murray permanece apagado (0 MB).", err)
+        log = ctl.with_suffix(".log")
+        logged = log.read_text(encoding="utf-8") if log.exists() else ""
+        self.assertNotIn("ensure-up", logged)
+        self.assertIn("status --fast --json", logged)
+
+    def test_cli_guided_wake_confirm_with_overrides(self) -> None:
+        ctl = self._write_progress_ctl(self.fx.root / "progress-ctl-ok")
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl)
+        stdin_text = "m\nsolo\nc\nfandango3,arr\n\ns\n"
+        rc, out, err = self._run_main(["-c", "samba", "vfs_fruit"], stdin_text)
+        self.assertEqual(rc, 0, err)
+        self.assertIn("APAGADO (0 MB)", err)
+        self.assertIn("AVISO: profile solo pausa media:", err)
+        self.assertIn("Tarea ", err)
+        self.assertIn("quedan ", err)
+        self.assertIn("respuesta-mock", out)
+        logged = ctl.with_suffix(".log").read_text(encoding="utf-8")
+        self.assertEqual(logged.count("ensure-up"), 1)
+        self.assertIn("ensure-up --profile solo --progress-json", logged)
+        self.assertIn("status --fast --json", logged)
+
+    def test_cli_yes_skips_interactive_wizard(self) -> None:
+        ctl = self._write_progress_ctl(self.fx.root / "progress-ctl-yes")
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl)
+        rc, out, err = self._run_main(["--yes", "-c", "samba", "vfs_fruit"], "")
+        self.assertEqual(rc, 0, err)
+        self.assertNotIn("¿Confirmás levantar Murray", err)
+        self.assertNotIn("APAGADO (0 MB)", err)
+        self.assertIn("respuesta-mock", out)
+        logged = ctl.with_suffix(".log").read_text(encoding="utf-8")
+        self.assertIn("ensure-up --profile normal", logged)
+        self.assertNotIn("--progress-json", logged)
+
+    def test_cli_json_zero_stderr_even_on_tty_with_noisy_ctl(self) -> None:
+        ctl = self.fx.root / "noisy-json-ctl"
+        ctl.write_text(
+            "#!/bin/sh\n"
+            "printf 'noisy stdout from mock ctl\\n'\n"
+            "printf 'noisy stderr from mock ctl\\n' >&2\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(ctl, 0o755)
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl)
+        proc = self.fx.run_cli(["-c", "samba", "--json", "vfs_fruit"])
+        self.assertEqual(proc.stderr, "")
+        self.assertEqual(len(proc.stderr.encode("utf-8")), 0)
+        rc, out, err = self._run_main(["-c", "samba", "--json", "vfs_fruit"], "s\n")
+        self.assertEqual(err, "")
+        self.assertEqual(len(err.encode("utf-8")), 0)
+        payload = json.loads(out)
+        self.assertIn("ok", payload)
+
+    def test_help_still_exits_zero_and_nontty_noargs_exit_two(self) -> None:
+        help_proc = self.fx.run_cli(["--help"])
+        self.assertEqual(help_proc.returncode, 0)
+        self.assertIn("--yes", help_proc.stdout)
+        noargs = self.fx.run_cli([])
+        self.assertEqual(noargs.returncode, 2)
+
+    def _write_error_progress_ctl(self, path: Path, error: str) -> Path:
+        path.write_text(
+            f"""#!/usr/bin/env python3
+import json
+import sys
+from pathlib import Path
+
+log = Path(__file__).with_suffix(".log")
+prev = log.read_text(encoding="utf-8") if log.exists() else ""
+log.write_text(prev + " ".join(sys.argv[1:]) + "\\n", encoding="utf-8")
+args = sys.argv[1:]
+if args[:1] == ["status"]:
+    payload = {{
+        "state": "exited",
+        "health_http": "000",
+        "profile": "stopped",
+        "model": "",
+        "rss": "skipped",
+        "mem_available_mib": 12000,
+        "llm_model_normal": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+        "llm_model_solo": "Qwen3-30B-A3B-Instruct-2507-Q3_K_M.gguf",
+        "llm_solo_keep_portal": True,
+        "llm_evidence_max": 1000,
+        "timing_estimates": {{
+            "normal": {{"total_sec": 30, "load_sec": 22}},
+            "solo": {{"total_sec": 170, "pause_sec": 18, "load_sec": 150}},
+        }},
+    }}
+    sys.stdout.write(json.dumps(payload, indent=2) + "\\n")
+    raise SystemExit(0)
+if args[:1] == ["ensure-up"]:
+    profile = "solo" if "solo" in args else "normal"
+    print(json.dumps({{
+        "event": "step",
+        "profile": profile,
+        "step_id": "check_mem",
+        "label": "Comprobando MemAvailable",
+        "elapsed_sec": 1,
+        "remaining_steps": 3,
+    }}), flush=True)
+    print(json.dumps({{
+        "event": "error",
+        "ok": False,
+        "profile": profile,
+        "error": {error!r},
+        "elapsed_sec": 2,
+    }}), flush=True)
+    raise SystemExit(1)
+raise SystemExit(0)
+""",
+            encoding="utf-8",
+        )
+        os.chmod(path, 0o755)
+        return path
+
+    def test_cli_guided_startup_error_exits_cleanly(self) -> None:
+        exact = "MemAvailable=12000 MiB < 15104 MiB para profile solo. Media restaurada."
+        ctl = self._write_error_progress_ctl(self.fx.root / "progress-ctl-err", exact)
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl)
+        rc, _out, err = self._run_main(
+            ["-c", "samba", "vfs_fruit"], "m\nsolo\n\ns\n"
+        )
+        self.assertEqual(rc, 1)
+        self.assertIn(f"murray-ask: {exact}", err)
+        self.assertNotIn("Traceback", err)
+        self.assertNotIn("Traceback (most recent call last)", err)
+
+    def test_cli_preflight_q_cancels_and_invalid_scope_before_wake(self) -> None:
+        ctl = self._write_progress_ctl(self.fx.root / "progress-ctl-q")
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl)
+        rc, _out, err = self._run_main(["-c", "samba", "vfs_fruit"], "q\n")
+        self.assertEqual(rc, 0)
+        self.assertIn("APAGADO (0 MB)", err)
+        self.assertIn("Murray permanece apagado (0 MB).", err)
+        log = ctl.with_suffix(".log")
+        logged = log.read_text(encoding="utf-8") if log.exists() else ""
+        self.assertNotIn("ensure-up", logged)
+
+        ctl2 = self._write_progress_ctl(self.fx.root / "progress-ctl-bad-scope")
+        self.fx.env["MURRAY_CTL_BIN"] = str(ctl2)
+        rc2, _out2, err2 = self._run_main(
+            ["-c", "samba", "vfs_fruit"], "c\nnot-a-scope\nq\n"
+        )
+        self.assertEqual(rc2, 0)
+        self.assertIn("scope desconocido", err2)
+        self.assertIn("Murray permanece apagado (0 MB).", err2)
+        logged2 = ctl2.with_suffix(".log").read_text(encoding="utf-8")
+        self.assertNotIn("ensure-up", logged2)
+
+    def test_cli_contexts_via_main_skips_onnx_embedder(self) -> None:
+        cfg = self.fx.cfg()
+        onnx = cfg.models_dir / MA.ONNX_FILENAME
+        tok = cfg.models_dir / MA.TOKENIZER_FILENAME
+        onnx.write_bytes(b"fake-onnx")
+        tok.write_text("{}", encoding="utf-8")
+        con = sqlite3.connect(str(self.fx.db_dir / "manuals-bundle.sqlite"))
+        con.execute("CREATE TABLE chunks_vec (chunk_id INTEGER PRIMARY KEY)")
+        con.commit()
+        con.close()
+        inits: list[str] = []
+
+        class FakeEmbedder:
+            def __init__(self, onnx_path, tokenizer_path):
+                inits.append("init")
+
+            def embed_query(self, text: str) -> list[float]:
+                return [0.0] * MA.EMBED_DIM
+
+        fake_mods = {
+            "sqlite_vec": mock.MagicMock(),
+            "onnxruntime": mock.MagicMock(),
+            "tokenizers": mock.MagicMock(),
+        }
+        with mock.patch.dict(sys.modules, fake_mods), mock.patch.object(
+            MA, "E5QueryEmbedder", FakeEmbedder
+        ), mock.patch.object(
+            MA.Retriever, "_try_load_sqlite_vec", return_value=True
+        ):
+            rc, out, err = self._run_main(["--contexts"], "")
+        self.assertEqual(rc, 0, err)
+        self.assertIn("samba", out)
+        self.assertEqual(inits, [])
 
 
 if __name__ == "__main__":
