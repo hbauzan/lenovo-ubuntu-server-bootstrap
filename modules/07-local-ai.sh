@@ -2,7 +2,7 @@
 # ==============================================================================
 # Modulo 07: Host setup del asistente local murray-llm (0 MB idle)
 # - Crea /srv/ai-kb y /var/lib/murray-ai
-# - Instala murray-llm-ctl + models.sha256 + units systemd (watchdog + boot restore)
+# - Instala murray-llm-ctl + murray-llm-wake + models.sha256 + units systemd (watchdog + boot restore + wake socket)
 # - Instala murray-daily-snapshot (timer 04:50, redaccion, latest.md)
 # - Instala murray-ask.py + wrapper y symlink /usr/local/bin/murray-ask
 # - No arranca el contenedor LLM ni descarga modelos (eso es murray-llm-ctl)
@@ -44,6 +44,13 @@ readonly ASK_BIN="/usr/local/bin/murray-ask"
 readonly INFO_SRC="${REPO_ROOT}/scripts/murray-info.sh"
 readonly INFO_DST="${STACK_DIR}/murray-info.sh"
 readonly INFO_BIN="/usr/local/bin/murray-info"
+readonly WAKE_SRC="${REPO_ROOT}/scripts/murray-llm-wake.sh"
+readonly WAKE_DST="${STACK_DIR}/murray-llm-wake.sh"
+readonly WAKE_BIN="/usr/local/bin/murray-llm-wake"
+readonly AUDIT_SRC="${REPO_ROOT}/scripts/audit.sh"
+readonly AUDIT_DST="${STACK_DIR}/audit.sh"
+readonly WAKE_SOCKET="/etc/systemd/system/murray-llm-wake.socket"
+readonly WAKE_SERVICE="/etc/systemd/system/murray-llm-wake@.service"
 
 resolve_owner() {
   local target_user uid gid
@@ -93,7 +100,7 @@ create_ai_directories() {
 
 install_tmpfiles() {
   if is_dry_run; then
-    log_dry "Instalaria ${TMPFILES_CONF} y crearia /run/murray-llm."
+    log_dry "Instalaria ${TMPFILES_CONF} y crearia /run/murray-llm, /run/murray-llm/wake y /run/murray-llm/api."
     return 0
   fi
 
@@ -108,12 +115,16 @@ install_tmpfiles() {
 
   local tmp
   tmp="$(mktemp)"
-  printf 'd /run/murray-llm 0775 %s %s -\n' "${user}" "${group}" > "${tmp}"
+  {
+    printf 'd /run/murray-llm 0775 %s %s -\n' "${user}" "${group}"
+    printf 'd /run/murray-llm/wake 0770 %s %s -\n' "${user}" "${group}"
+    printf 'd /run/murray-llm/api 0755 %s %s -\n' "${user}" "${group}"
+  } > "${tmp}"
 
   install -m 0644 "${tmp}" "${TMPFILES_CONF}"
   rm -f "${tmp}"
   systemd-tmpfiles --create "${TMPFILES_CONF}" >/dev/null
-  log_ok "tmpfiles ${TMPFILES_CONF} aplicado (/run/murray-llm)."
+  log_ok "tmpfiles ${TMPFILES_CONF} aplicado (/run/murray-llm, wake, api)."
 }
 
 deploy_stack_ai_files() {
@@ -126,11 +137,18 @@ deploy_stack_ai_files() {
   if [[ ! -f "${CTL_SRC}" || ! -f "${SHA_SRC}" ]]; then
     die "Faltan ${CTL_SRC} o ${SHA_SRC}."
   fi
+  if [[ ! -f "${WAKE_SRC}" ]]; then
+    die "Falta ${WAKE_SRC}."
+  fi
 
   if is_dry_run; then
     log_dry "Desplegaria compose AI, ${CTL_DST}, ${SHA_DST}, murray-kb-sync y symlink ${CTL_BIN}."
+    log_dry "Instalaria ${WAKE_DST} (0755) y symlink ${WAKE_BIN}."
     if [[ -f "${INFO_SRC}" ]]; then
       log_dry "Instalaria/actualizaria ${INFO_DST} (0755) y symlink ${INFO_BIN}."
+    fi
+    if [[ -f "${AUDIT_SRC}" ]]; then
+      log_dry "Instalaria/actualizaria ${AUDIT_DST} (0755)."
     fi
     return 0
   fi
@@ -149,17 +167,24 @@ deploy_stack_ai_files() {
 
   install -m 0755 -o "${uid}" -g "${gid}" "${CTL_SRC}" "${CTL_DST}"
   install -m 0644 -o "${uid}" -g "${gid}" "${SHA_SRC}" "${SHA_DST}"
+  install -m 0755 -o "${uid}" -g "${gid}" "${WAKE_SRC}" "${WAKE_DST}"
   if [[ -f "${KB_SYNC_SRC}" ]]; then
     install -m 0755 -o "${uid}" -g "${gid}" "${KB_SYNC_SRC}" "${KB_SYNC_DST}"
     ln -sfn "${KB_SYNC_DST}" "${KB_SYNC_BIN}"
   fi
   install -d -m 0755 /usr/local/bin
   ln -sfn "${CTL_DST}" "${CTL_BIN}"
+  ln -sfn "${WAKE_DST}" "${WAKE_BIN}"
   log_ok "murray-llm-ctl instalado en ${CTL_BIN}."
+  log_ok "murray-llm-wake instalado en ${WAKE_BIN}."
   if [[ -f "${INFO_SRC}" ]]; then
     install -m 0755 -o "${uid}" -g "${gid}" "${INFO_SRC}" "${INFO_DST}"
     ln -sfn "${INFO_DST}" "${INFO_BIN}"
     log_ok "murray-info instalado en ${INFO_BIN}."
+  fi
+  if [[ -f "${AUDIT_SRC}" ]]; then
+    install -m 0755 -o "${uid}" -g "${gid}" "${AUDIT_SRC}" "${AUDIT_DST}"
+    log_ok "audit.sh instalado/actualizado en ${AUDIT_DST}."
   fi
 }
 
@@ -332,11 +357,13 @@ migrate_exact_env_default() {
 }
 
 install_systemd_units() {
-  local tmp_svc tmp_tmr tmp_boot
+  local tmp_svc tmp_tmr tmp_boot tmp_wake_sock tmp_wake_svc
   local owner user uid gid group supplementary_line=""
   tmp_svc="$(mktemp)"
   tmp_tmr="$(mktemp)"
   tmp_boot="$(mktemp)"
+  tmp_wake_sock="$(mktemp)"
+  tmp_wake_svc="$(mktemp)"
 
   owner="$(resolve_owner)"
   user="${owner%%:*}"
@@ -400,9 +427,47 @@ RemainAfterExit=yes
 WantedBy=multi-user.target
 EOF
 
+  cat <<EOF > "${tmp_wake_sock}"
+[Unit]
+Description=Murray LLM allowlisted wake Unix socket
+
+[Socket]
+ListenStream=/run/murray-llm/wake/wake.sock
+SocketUser=${user}
+SocketGroup=${group}
+SocketMode=0660
+DirectoryMode=0770
+Accept=yes
+MaxConnections=8
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target
+EOF
+
+  cat <<EOF > "${tmp_wake_svc}"
+[Unit]
+Description=Murray LLM allowlisted wake handler
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=${user}
+Group=${group}
+SupplementaryGroups=docker
+ExecStart=${WAKE_BIN}
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=420
+NoNewPrivileges=true
+EOF
+
   if is_dry_run; then
-    rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_boot}"
+    rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_boot}" "${tmp_wake_sock}" "${tmp_wake_svc}"
     log_dry "Instalaria y habilitaria murray-llm-idle-watchdog.timer y murray-llm-boot-restore.service."
+    log_dry "Instalaria murray-llm-wake.socket y murray-llm-wake@.service; habilitaria murray-llm-wake.socket."
     return 0
   fi
 
@@ -419,7 +484,15 @@ EOF
     install -m 0644 "${tmp_boot}" "${BOOT_RESTORE_SERVICE}"
     reload_needed=1
   fi
-  rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_boot}"
+  if [[ ! -f "${WAKE_SOCKET}" ]] || ! cmp -s "${tmp_wake_sock}" "${WAKE_SOCKET}"; then
+    install -m 0644 "${tmp_wake_sock}" "${WAKE_SOCKET}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${WAKE_SERVICE}" ]] || ! cmp -s "${tmp_wake_svc}" "${WAKE_SERVICE}"; then
+    install -m 0644 "${tmp_wake_svc}" "${WAKE_SERVICE}"
+    reload_needed=1
+  fi
+  rm -f "${tmp_svc}" "${tmp_tmr}" "${tmp_boot}" "${tmp_wake_sock}" "${tmp_wake_svc}"
 
   if [[ "${reload_needed}" -eq 1 ]]; then
     systemctl daemon-reload
@@ -427,7 +500,8 @@ EOF
 
   systemctl enable --now murray-llm-idle-watchdog.timer
   systemctl enable murray-llm-boot-restore.service
-  log_ok "Watchdog idle (2 min) y boot-restore habilitados. murray-llm permanece en 0 MB hasta ensure-up."
+  systemctl enable --now murray-llm-wake.socket
+  log_ok "Watchdog idle (2 min), boot-restore y murray-llm-wake.socket habilitados. murray-llm permanece en 0 MB hasta ensure-up."
 }
 
 install_daily_snapshot() {

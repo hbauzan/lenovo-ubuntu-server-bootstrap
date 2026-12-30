@@ -4,6 +4,7 @@
 # Subcommands: download-models, ensure-up, touch, status, stop, restore-media,
 #              watchdog-tick
 # Loopback only. Never mounts docker.sock into the LLM. Never prints secrets.
+# --progress-json keeps stdout as NDJSON; logs stay on stderr.
 # ==============================================================================
 set -euo pipefail
 IFS=$'\n\t'
@@ -14,23 +15,63 @@ if command -v readlink >/dev/null 2>&1; then
 fi
 SCRIPT_DIR="$(cd "$(dirname "${SOURCE_PATH}")" && pwd)"
 
-readonly RUN_DIR="/run/murray-llm"
+readonly RUN_DIR="${MURRAY_RUN_DIR:-/run/murray-llm}"
 readonly LOCK_FILE="${RUN_DIR}/ctl.lock"
 readonly ACTIVITY_FILE="${RUN_DIR}/last-activity"
 readonly PROFILE_FILE="${RUN_DIR}/active-profile"
-readonly STATE_DIR="/var/lib/murray-ai"
+readonly STATE_DIR="${MURRAY_STATE_DIR:-/var/lib/murray-ai}"
 readonly PAUSED_LIST="${STATE_DIR}/paused-containers.list"
 readonly CONTAINER_NAME="murray-llm"
 readonly MIN_FREE_DISK_GIB=30
 readonly NORMAL_MEM_MIN_MIB=6656
 readonly SOLO_MEM_MIN_MIB=15104
 readonly HEALTH_TIMEOUT_SEC=360
+readonly DEFAULT_NORMAL_TOTAL_SEC=30
+readonly DEFAULT_NORMAL_LOAD_SEC=22
+readonly DEFAULT_SOLO_TOTAL_SEC=170
+readonly DEFAULT_SOLO_PAUSE_SEC=18
+readonly DEFAULT_SOLO_LOAD_SEC=150
+
+PROGRESS_JSON=0
+PROGRESS_PROFILE=""
+PROGRESS_START_EPOCH=""
+PROGRESS_TOTAL_STEPS=0
+PROGRESS_STEP_INDEX=0
+EST_TOTAL_SEC=0
+TIMING_FILE=""
+LLM_EVIDENCE_MAX=""
 
 log() {
   printf '[murray-llm-ctl] %s\n' "$*" >&2
 }
 
+progress_elapsed_sec() {
+  local now
+  now="$(date +%s)"
+  if [[ -n "${PROGRESS_START_EPOCH}" && "${PROGRESS_START_EPOCH}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "$(( now - PROGRESS_START_EPOCH ))"
+  else
+    printf '0\n'
+  fi
+}
+
+emit_progress_error() {
+  local msg="$1"
+  local elapsed
+  elapsed="$(progress_elapsed_sec)"
+  if command -v jq >/dev/null 2>&1; then
+    jq -cn \
+      --arg profile "${PROGRESS_PROFILE}" \
+      --arg error "${msg}" \
+      --argjson elapsed_sec "${elapsed}" \
+      '{event:"error",ok:false,profile:$profile,error:$error,elapsed_sec:$elapsed_sec}'
+  fi
+}
+
 die() {
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    emit_progress_error "$*"
+  fi
   printf '[murray-llm-ctl] ERROR: %s\n' "$*" >&2
   exit 1
 }
@@ -143,9 +184,197 @@ load_config() {
   LLM_LOAD_MODE="${LLM_LOAD_MODE:-$(read_env_var "${ENV_FILE}" "LLM_LOAD_MODE" "none")}"
   LLM_BATCH_SIZE="${LLM_BATCH_SIZE:-$(read_env_var "${ENV_FILE}" "LLM_BATCH_SIZE" "512")}"
   LLM_UBATCH_SIZE="${LLM_UBATCH_SIZE:-$(read_env_var "${ENV_FILE}" "LLM_UBATCH_SIZE" "256")}"
+  LLM_EVIDENCE_MAX="${LLM_EVIDENCE_MAX:-$(read_env_var "${ENV_FILE}" "LLM_EVIDENCE_MAX" "1000")}"
   MODELS_DIR="${AI_ROOT}/models"
   MODELS_SHA_FILE="$(detect_models_sha_file)"
   HEALTH_URL="http://${AI_BIND_ADDR}:${AI_PORT}/health"
+  TIMING_FILE="${STATE_DIR}/last-startup-timing.json"
+}
+
+json_int_or_default() {
+  local raw="$1"
+  local fallback="$2"
+  if [[ "${raw}" =~ ^[0-9]+$ ]]; then
+    printf '%s\n' "${raw}"
+  else
+    printf '%s\n' "${fallback}"
+  fi
+}
+
+timing_file_valid() {
+  [[ -n "${TIMING_FILE}" && -r "${TIMING_FILE}" ]] || return 1
+  command -v jq >/dev/null 2>&1 || return 1
+  jq -e 'type == "object"' "${TIMING_FILE}" >/dev/null 2>&1
+}
+
+read_timing_estimates_json() {
+  local n_total="${DEFAULT_NORMAL_TOTAL_SEC}"
+  local n_load="${DEFAULT_NORMAL_LOAD_SEC}"
+  local s_total="${DEFAULT_SOLO_TOTAL_SEC}"
+  local s_pause="${DEFAULT_SOLO_PAUSE_SEC}"
+  local s_load="${DEFAULT_SOLO_LOAD_SEC}"
+
+  if timing_file_valid; then
+    n_total="$(json_int_or_default "$(jq -r '.normal.total_sec // empty' "${TIMING_FILE}")" "${DEFAULT_NORMAL_TOTAL_SEC}")"
+    n_load="$(json_int_or_default "$(jq -r '.normal.load_sec // empty' "${TIMING_FILE}")" "${DEFAULT_NORMAL_LOAD_SEC}")"
+    s_total="$(json_int_or_default "$(jq -r '.solo.total_sec // empty' "${TIMING_FILE}")" "${DEFAULT_SOLO_TOTAL_SEC}")"
+    s_pause="$(json_int_or_default "$(jq -r '.solo.pause_sec // empty' "${TIMING_FILE}")" "${DEFAULT_SOLO_PAUSE_SEC}")"
+    s_load="$(json_int_or_default "$(jq -r '.solo.load_sec // empty' "${TIMING_FILE}")" "${DEFAULT_SOLO_LOAD_SEC}")"
+  fi
+
+  jq -cn \
+    --argjson n_total "${n_total}" \
+    --argjson n_load "${n_load}" \
+    --argjson s_total "${s_total}" \
+    --argjson s_pause "${s_pause}" \
+    --argjson s_load "${s_load}" \
+    '{normal:{total_sec:$n_total,load_sec:$n_load},solo:{total_sec:$s_total,pause_sec:$s_pause,load_sec:$s_load}}'
+}
+
+load_profile_estimate() {
+  local profile="$1"
+  local estimates
+  estimates="$(read_timing_estimates_json)"
+  if [[ "${profile}" == "solo" ]]; then
+    EST_TOTAL_SEC="$(printf '%s\n' "${estimates}" | jq -r '.solo.total_sec')"
+  else
+    EST_TOTAL_SEC="$(printf '%s\n' "${estimates}" | jq -r '.normal.total_sec')"
+  fi
+  EST_TOTAL_SEC="$(json_int_or_default "${EST_TOTAL_SEC}" "${DEFAULT_NORMAL_TOTAL_SEC}")"
+}
+
+record_startup_timing() {
+  local profile="$1"
+  local total_sec="$2"
+  local pause_sec="$3"
+  local load_sec="$4"
+  local prev='{}'
+  local tmp
+  local merged
+
+  mkdir -p "${STATE_DIR}"
+  if timing_file_valid; then
+    prev="$(cat "${TIMING_FILE}")"
+  fi
+
+  if ! command -v jq >/dev/null 2>&1; then
+    log "WARN: jq ausente; no se actualiza ${TIMING_FILE}."
+    return 0
+  fi
+
+  if [[ "${profile}" == "solo" ]]; then
+    merged="$(jq -cn \
+      --argjson prev "${prev}" \
+      --argjson total_sec "${total_sec}" \
+      --argjson pause_sec "${pause_sec}" \
+      --argjson load_sec "${load_sec}" \
+      --argjson n_total "${DEFAULT_NORMAL_TOTAL_SEC}" \
+      --argjson n_load "${DEFAULT_NORMAL_LOAD_SEC}" \
+      '{
+        normal: ($prev.normal // {total_sec:$n_total, load_sec:$n_load}),
+        solo: {total_sec:$total_sec, pause_sec:$pause_sec, load_sec:$load_sec}
+      }')"
+  else
+    merged="$(jq -cn \
+      --argjson prev "${prev}" \
+      --argjson total_sec "${total_sec}" \
+      --argjson load_sec "${load_sec}" \
+      --argjson s_total "${DEFAULT_SOLO_TOTAL_SEC}" \
+      --argjson s_pause "${DEFAULT_SOLO_PAUSE_SEC}" \
+      --argjson s_load "${DEFAULT_SOLO_LOAD_SEC}" \
+      '{
+        normal: {total_sec:$total_sec, load_sec:$load_sec},
+        solo: ($prev.solo // {total_sec:$s_total, pause_sec:$s_pause, load_sec:$s_load})
+      }')"
+  fi
+
+  tmp="$(mktemp "${STATE_DIR}/last-startup-timing.XXXXXX")"
+  printf '%s\n' "${merged}" > "${tmp}"
+  chmod 0644 "${tmp}"
+  mv -f "${tmp}" "${TIMING_FILE}"
+}
+
+progress_remaining_sec() {
+  local elapsed="$1"
+  local remaining=$(( EST_TOTAL_SEC - elapsed ))
+  if [[ "${remaining}" -lt 0 ]]; then
+    remaining=0
+  fi
+  printf '%s\n' "${remaining}"
+}
+
+progress_overtime_json() {
+  local elapsed="$1"
+  if [[ "${elapsed}" -ge "${EST_TOTAL_SEC}" ]]; then
+    printf 'true\n'
+  else
+    printf 'false\n'
+  fi
+}
+
+emit_progress_step() {
+  local step_id="$1"
+  local label="$2"
+  local elapsed remaining overtime remaining_steps
+  elapsed="$(progress_elapsed_sec)"
+  remaining="$(progress_remaining_sec "${elapsed}")"
+  overtime="$(progress_overtime_json "${elapsed}")"
+  remaining_steps=$(( PROGRESS_TOTAL_STEPS - PROGRESS_STEP_INDEX ))
+  jq -cn \
+    --arg profile "${PROGRESS_PROFILE}" \
+    --argjson step_index "${PROGRESS_STEP_INDEX}" \
+    --argjson total_steps "${PROGRESS_TOTAL_STEPS}" \
+    --argjson remaining_steps "${remaining_steps}" \
+    --arg step_id "${step_id}" \
+    --arg label "${label}" \
+    --argjson elapsed_sec "${elapsed}" \
+    --argjson est_total_sec "${EST_TOTAL_SEC}" \
+    --argjson est_remaining_sec "${remaining}" \
+    --argjson overtime "${overtime}" \
+    '{event:"step",profile:$profile,step_index:$step_index,total_steps:$total_steps,remaining_steps:$remaining_steps,step_id:$step_id,label:$label,elapsed_sec:$elapsed_sec,est_total_sec:$est_total_sec,est_remaining_sec:$est_remaining_sec,overtime:$overtime}'
+}
+
+emit_progress_tick() {
+  local code="$1"
+  local elapsed remaining overtime
+  elapsed="$(progress_elapsed_sec)"
+  remaining="$(progress_remaining_sec "${elapsed}")"
+  overtime="$(progress_overtime_json "${elapsed}")"
+  jq -cn \
+    --arg profile "${PROGRESS_PROFILE}" \
+    --argjson step_index "${PROGRESS_TOTAL_STEPS}" \
+    --argjson total_steps "${PROGRESS_TOTAL_STEPS}" \
+    --argjson remaining_steps 1 \
+    --arg step_id "wait_health" \
+    --arg label "Esperando /health 200 (HTTP ${code})" \
+    --arg health_http "${code}" \
+    --argjson elapsed_sec "${elapsed}" \
+    --argjson est_total_sec "${EST_TOTAL_SEC}" \
+    --argjson est_remaining_sec "${remaining}" \
+    --argjson overtime "${overtime}" \
+    '{event:"tick",profile:$profile,step_index:$step_index,total_steps:$total_steps,remaining_steps:$remaining_steps,step_id:$step_id,label:$label,health_http:$health_http,elapsed_sec:$elapsed_sec,est_total_sec:$est_total_sec,est_remaining_sec:$est_remaining_sec,overtime:$overtime}'
+}
+
+emit_progress_done() {
+  local model="$1"
+  local already_running="$2"
+  local elapsed
+  elapsed="$(progress_elapsed_sec)"
+  jq -cn \
+    --arg profile "${PROGRESS_PROFILE}" \
+    --arg model "${model}" \
+    --argjson already_running "${already_running}" \
+    --argjson elapsed_sec "${elapsed}" \
+    '{event:"done",ok:true,profile:$profile,model:$model,already_running:$already_running,elapsed_sec:$elapsed_sec,remaining_steps:0,est_remaining_sec:0}'
+}
+
+progress_begin_step() {
+  local step_id="$1"
+  local label="$2"
+  PROGRESS_STEP_INDEX=$(( PROGRESS_STEP_INDEX + 1 ))
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    emit_progress_step "${step_id}" "${label}"
+  fi
 }
 
 compose() {
@@ -405,6 +634,9 @@ wait_for_health() {
   local code
   while [[ "${waited}" -lt "${HEALTH_TIMEOUT_SEC}" ]]; do
     code="$(health_code)"
+    if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+      emit_progress_tick "${code}"
+    fi
     if [[ "${code}" == "200" ]]; then
       log "health 200 tras ${waited}s"
       return 0
@@ -439,7 +671,11 @@ ensure_llm_image_local() {
     return 0
   fi
   log "Imagen murray-llm ausente localmente; pulling pinned image."
-  compose --profile ai pull murray-llm
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    compose --profile ai pull murray-llm >&2
+  else
+    compose --profile ai pull murray-llm
+  fi
 }
 
 start_llm_profile() {
@@ -467,13 +703,18 @@ start_llm_profile() {
     export LLM_LOAD_MODE="${LLM_LOAD_MODE}"
     export LLM_BATCH_SIZE="${LLM_BATCH_SIZE}"
     export LLM_UBATCH_SIZE="${LLM_UBATCH_SIZE}"
-    docker compose --profile ai up -d --force-recreate murray-llm
+    if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+      docker compose --profile ai up -d --force-recreate murray-llm >&2
+    else
+      docker compose --profile ai up -d --force-recreate murray-llm
+    fi
   )
 }
 
 cmd_ensure_up() {
   local profile="normal"
   local force=0
+  local progress=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
       --profile)
@@ -482,20 +723,45 @@ cmd_ensure_up() {
         shift
         ;;
       --force) force=1 ;;
+      --progress-json) progress=1 ;;
       *) die "Opcion desconocida para ensure-up: $1" ;;
     esac
     shift
   done
   [[ "${profile}" == "normal" || "${profile}" == "solo" ]] || die "Perfil invalido: ${profile}"
 
+  PROGRESS_PROFILE="${profile}"
+  if [[ "${progress}" -eq 1 ]]; then
+    PROGRESS_JSON=1
+    command -v jq >/dev/null 2>&1 || die "jq es obligatorio para --progress-json."
+  fi
+  if [[ -z "${PROGRESS_START_EPOCH}" ]]; then
+    PROGRESS_START_EPOCH="$(date +%s)"
+  fi
+
   require_model "${profile}"
 
-  local active
+  local active model_name
   active="$(current_profile)"
+  if [[ "${profile}" == "solo" ]]; then
+    model_name="${LLM_MODEL_SOLO}"
+    PROGRESS_TOTAL_STEPS=4
+  else
+    model_name="${LLM_MODEL_NORMAL}"
+    PROGRESS_TOTAL_STEPS=3
+  fi
+
   if container_running && health_ok && [[ "${active}" == "${profile}" ]]; then
     touch_activity
     log "murray-llm ya healthy en profile=${profile}"
+    if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+      emit_progress_done "${model_name}" true
+    fi
     return 0
+  fi
+
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    load_profile_estimate "${profile}"
   fi
 
   if container_running; then
@@ -512,6 +778,14 @@ cmd_ensure_up() {
   fi
 
   local avail
+  local cold_started pause_started load_started
+  local pause_sec=0 load_sec=0 total_sec=0
+  cold_started="$(date +%s)"
+
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    progress_begin_step "check_mem" "Comprobando MemAvailable"
+  fi
+
   avail="$(mem_available_mib)"
   if [[ "${profile}" == "normal" ]]; then
     if [[ "${avail}" -lt "${NORMAL_MEM_MIN_MIB}" && "${force}" -ne 1 ]]; then
@@ -520,7 +794,12 @@ cmd_ensure_up() {
       log "WARN: MemAvailable=${avail} MiB < ${NORMAL_MEM_MIN_MIB} MiB; --force activo."
     fi
   else
+    if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+      progress_begin_step "pause_media" "Pausando contenedores de medios"
+    fi
+    pause_started="$(date +%s)"
     pause_heavy_media
+    pause_sec=$(( $(date +%s) - pause_started ))
     avail="$(mem_available_mib)"
     if [[ "${avail}" -lt "${SOLO_MEM_MIN_MIB}" && "${force}" -ne 1 ]]; then
       cmd_restore_media
@@ -530,6 +809,10 @@ cmd_ensure_up() {
     fi
   fi
 
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    progress_begin_step "start_container" "Arrancando murray-llm"
+  fi
+  load_started="$(date +%s)"
   if ! start_llm_profile "${profile}"; then
     if [[ "${profile}" == "solo" ]]; then
       cmd_restore_media
@@ -537,6 +820,9 @@ cmd_ensure_up() {
     die "Fallo al crear/arrancar murray-llm."
   fi
 
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    progress_begin_step "wait_health" "Esperando /health 200"
+  fi
   if ! wait_for_health; then
     stop_llm_container
     if [[ "${profile}" == "solo" ]]; then
@@ -544,10 +830,16 @@ cmd_ensure_up() {
     fi
     die "murray-llm no alcanzo /health 200 en ${HEALTH_TIMEOUT_SEC}s."
   fi
+  load_sec=$(( $(date +%s) - load_started ))
+  total_sec=$(( $(date +%s) - cold_started ))
 
   printf '%s\n' "${profile}" > "${PROFILE_FILE}"
   touch_activity
+  record_startup_timing "${profile}" "${total_sec}" "${pause_sec}" "${load_sec}"
   log "murray-llm listo en profile=${profile} -> ${HEALTH_URL}"
+  if [[ "${PROGRESS_JSON}" -eq 1 ]]; then
+    emit_progress_done "${model_name}" false
+  fi
 }
 
 slots_busy() {
@@ -562,11 +854,17 @@ slots_busy() {
 
 cmd_status() {
   local json=0
-  if [[ "${1:-}" == "--json" ]]; then
-    json=1
-  fi
+  local fast=0
+  local arg
+  for arg in "$@"; do
+    case "${arg}" in
+      --json) json=1 ;;
+      --fast) fast=1 ;;
+    esac
+  done
 
   local state health profile model rss idle_age timeout_left paused now last
+  local mem_avail evidence_max keep_portal timing_json
   state="$(container_status)"
   health="$(health_code)"
   profile="$(current_profile)"
@@ -574,7 +872,11 @@ cmd_status() {
   if container_running; then
     model="$(docker inspect -f '{{range .Config.Cmd}}{{.}} {{end}}' "${CONTAINER_NAME}" 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i=="--model") {print $(i+1); exit}}')"
   fi
-  rss="$(docker stats --no-stream --format '{{.MemUsage}}' "${CONTAINER_NAME}" 2>/dev/null || printf 'n/a')"
+  if [[ "${fast}" -eq 1 ]]; then
+    rss="skipped"
+  else
+    rss="$(docker stats --no-stream --format '{{.MemUsage}}' "${CONTAINER_NAME}" 2>/dev/null || printf 'n/a')"
+  fi
   now="$(date +%s)"
   last=0
   if [[ -r "${ACTIVITY_FILE}" ]]; then
@@ -595,6 +897,13 @@ cmd_status() {
   fi
 
   if [[ "${json}" -eq 1 ]]; then
+    mem_avail="$(json_int_or_default "$(mem_available_mib)" "0")"
+    evidence_max="$(json_int_or_default "${LLM_EVIDENCE_MAX}" "1000")"
+    keep_portal=false
+    if [[ "${LLM_SOLO_KEEP_PORTAL}" == "1" ]]; then
+      keep_portal=true
+    fi
+    timing_json="$(read_timing_estimates_json)"
     jq -n \
       --arg state "${state}" \
       --arg health "${health}" \
@@ -605,7 +914,17 @@ cmd_status() {
       --argjson timeout_left "${timeout_left}" \
       --arg paused "${paused}" \
       --arg health_url "${HEALTH_URL}" \
-      '{state:$state, health_http:$health, profile:$profile, model:$model, rss:$rss, idle_age_sec:$idle_age, idle_timeout_remaining_sec:$timeout_left, paused_containers:$paused, health_url:$health_url}'
+      --argjson mem_available_mib "${mem_avail}" \
+      --argjson normal_mem_min_mib "${NORMAL_MEM_MIN_MIB}" \
+      --argjson solo_mem_min_mib "${SOLO_MEM_MIN_MIB}" \
+      --arg llm_model_normal "${LLM_MODEL_NORMAL}" \
+      --arg llm_model_solo "${LLM_MODEL_SOLO}" \
+      --arg llm_mem_normal "${LLM_MEM_NORMAL}" \
+      --arg llm_mem_solo "${LLM_MEM_SOLO}" \
+      --argjson llm_solo_keep_portal "${keep_portal}" \
+      --argjson llm_evidence_max "${evidence_max}" \
+      --argjson timing_estimates "${timing_json}" \
+      '{state:$state, health_http:$health, profile:$profile, model:$model, rss:$rss, idle_age_sec:$idle_age, idle_timeout_remaining_sec:$timeout_left, paused_containers:$paused, health_url:$health_url, mem_available_mib:$mem_available_mib, normal_mem_min_mib:$normal_mem_min_mib, solo_mem_min_mib:$solo_mem_min_mib, llm_model_normal:$llm_model_normal, llm_model_solo:$llm_model_solo, llm_mem_normal:$llm_mem_normal, llm_mem_solo:$llm_mem_solo, llm_solo_keep_portal:$llm_solo_keep_portal, llm_evidence_max:$llm_evidence_max, timing_estimates:$timing_estimates}'
   else
     printf 'state=%s\n' "${state}"
     printf 'health_http=%s\n' "${health}"
@@ -655,9 +974,9 @@ usage() {
 Uso: murray-llm-ctl <subcommand> [opciones]
 
   download-models [--normal-only|--solo-only]
-  ensure-up [--profile normal|solo] [--force]
+  ensure-up [--profile normal|solo] [--force] [--progress-json]
   touch
-  status [--json]
+  status [--json] [--fast]
   stop
   restore-media
   watchdog-tick
@@ -666,8 +985,24 @@ EOF
 
 main() {
   local cmd="${1:-}"
+  local arg
   [[ -n "${cmd}" ]] || { usage; exit 1; }
   shift || true
+
+  if [[ "${cmd}" == "ensure-up" ]]; then
+    PROGRESS_PROFILE="normal"
+    local prev=""
+    for arg in "$@"; do
+      if [[ "${arg}" == "--progress-json" ]]; then
+        PROGRESS_JSON=1
+        PROGRESS_START_EPOCH="$(date +%s)"
+      fi
+      if [[ "${prev}" == "--profile" ]]; then
+        PROGRESS_PROFILE="${arg}"
+      fi
+      prev="${arg}"
+    done
+  fi
 
   load_config
 
