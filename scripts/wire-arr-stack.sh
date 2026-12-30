@@ -922,7 +922,7 @@ wire_prowlarr() {
   fi
 
   # Formato: "<definition_o_nombre_lowercase>:<usa_cloudflare 0|1>"
-  # Trackers públicos sin cuenta validados en Prowlarr v3.2+ (tag cloudflare solo donde hace falta para no saturar Byparr)
+  # Trackers públicos sin cuenta validados en Prowlarr v3.2+ (tag cloudflare solo donde CF bloquea)
   local -a curated_trackers=(
     "1337x:1"
     "yts:0"
@@ -930,10 +930,10 @@ wire_prowlarr() {
     "knaben:0"
     "limetorrents:1"
     "nyaasi:0"
-    "uindex:0"
-    "extratorrent-st:0"
+    "uindex:1"
+    "extratorrent-st:1"
     "torrentdownload:0"
-    "torrentdownloads:0"
+    "torrentdownloads:1"
   )
 
   local entry def_id use_cf candidate_json tracker_name tag_arg="${cf_tag_id:-0}" added_trackers=0
@@ -941,10 +941,26 @@ wire_prowlarr() {
     def_id="${entry%%:*}"
     use_cf="${entry#*:}"
 
-    if jq -e --arg d "${def_id}" '
-      .[] | select(((.definitionName // "") | ascii_downcase) == $d or ((.name // "") | ascii_downcase | gsub("[^a-z0-9]"; "")) == $d)
-    ' "${existing_idx_file}" >/dev/null 2>&1; then
-      log_info "Tracker público '${def_id}' ya configurado en Prowlarr."
+    local existing_one
+    existing_one="$(jq -c --arg d "${def_id}" '
+      [ .[] | select(((.definitionName // "") | ascii_downcase) == $d or ((.name // "") | ascii_downcase | gsub("[^a-z0-9]"; "")) == $d) ] | first // empty
+    ' "${existing_idx_file}" 2>/dev/null || true)"
+    if [[ -n "${existing_one}" ]]; then
+      if [[ "${use_cf}" -eq 1 && "${tag_arg}" -gt 0 ]] && ! printf '%s' "${existing_one}" | jq -e --argjson tag "${tag_arg}" '(.tags // []) | index($tag) != null' >/dev/null 2>&1; then
+        local upd_id upd_name upd_payload
+        upd_id="$(printf '%s' "${existing_one}" | jq -r '.id')"
+        upd_name="$(printf '%s' "${existing_one}" | jq -r '.name')"
+        upd_payload="$(printf '%s' "${existing_one}" | jq --argjson tag "${tag_arg}" '.tags = (((.tags // []) + [$tag]) | unique)')"
+        if API_TIMEOUT=75 api_call -X PUT "${auth_hdr[@]}" -d "${upd_payload}" "${prowlarr_url}/indexer/${upd_id}"; then
+          log_ok "Tracker '${upd_name}' actualizado con [tag:cloudflare] y testeado OK."
+        elif API_TIMEOUT=30 api_call -X PUT "${auth_hdr[@]}" -d "${upd_payload}" "${prowlarr_url}/indexer/${upd_id}?forceSave=true"; then
+          log_warn "Tracker '${upd_name}' actualizado con [tag:cloudflare] vía forceSave (test live lento/bloqueado)."
+        else
+          log_warn "No se pudo actualizar tag cloudflare en '${upd_name}' (HTTP ${API_LAST_CODE}: ${API_LAST_BODY})."
+        fi
+      else
+        log_info "Tracker público '${def_id}' ya configurado en Prowlarr."
+      fi
       continue
     fi
 
