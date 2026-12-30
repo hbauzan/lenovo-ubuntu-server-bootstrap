@@ -41,6 +41,9 @@ readonly ASK_WRAP_SRC="${REPO_ROOT}/scripts/murray-ask"
 readonly ASK_PY_DST="${STACK_DIR}/murray-ask.py"
 readonly ASK_WRAP_DST="${STACK_DIR}/murray-ask"
 readonly ASK_BIN="/usr/local/bin/murray-ask"
+readonly INFO_SRC="${REPO_ROOT}/scripts/murray-info.sh"
+readonly INFO_DST="${STACK_DIR}/murray-info.sh"
+readonly INFO_BIN="/usr/local/bin/murray-info"
 
 resolve_owner() {
   local target_user uid gid
@@ -126,6 +129,9 @@ deploy_stack_ai_files() {
 
   if is_dry_run; then
     log_dry "Desplegaria compose AI, ${CTL_DST}, ${SHA_DST}, murray-kb-sync y symlink ${CTL_BIN}."
+    if [[ -f "${INFO_SRC}" ]]; then
+      log_dry "Instalaria/actualizaria ${INFO_DST} (0755) y symlink ${INFO_BIN}."
+    fi
     return 0
   fi
 
@@ -150,6 +156,11 @@ deploy_stack_ai_files() {
   install -d -m 0755 /usr/local/bin
   ln -sfn "${CTL_DST}" "${CTL_BIN}"
   log_ok "murray-llm-ctl instalado en ${CTL_BIN}."
+  if [[ -f "${INFO_SRC}" ]]; then
+    install -m 0755 -o "${uid}" -g "${gid}" "${INFO_SRC}" "${INFO_DST}"
+    ln -sfn "${INFO_DST}" "${INFO_BIN}"
+    log_ok "murray-info instalado en ${INFO_BIN}."
+  fi
 }
 
 deploy_curated_kb() {

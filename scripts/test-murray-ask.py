@@ -749,6 +749,174 @@ class MurrayAskTests(unittest.TestCase):
         self.assertNotIn("asegurando murray-llm", proc.stderr)
         self.assertNotIn("evaluando prompt", proc.stderr)
 
+    def test_rrf_fts_only_local_bundle_not_penalized_against_hybrid_bundle(self) -> None:
+        cfg = self.fx.cfg()
+        retriever = MA.Retriever(cfg, json_mode=True)
+        retriever.discover()
+        for bundle in retriever.bundles:
+            bundle.has_vec = bundle.path.name == "manuals-bundle.sqlite"
+
+        class FakeEmbedder:
+            def embed_query(self, text: str) -> list[float]:
+                return [0.0] * MA.EMBED_DIM
+
+        retriever.embedder = FakeEmbedder()
+        retriever.vector_ready = True
+
+        def fake_vec(bundle, embedding, scopes):
+            if not bundle.has_vec:
+                return []
+            hits = retriever._fts_bundle(
+                bundle, MA.sanitize_fts_query("Prowlarr 429 Cloudflare"), scopes
+            )
+            out = []
+            for hit in hits:
+                out.append(
+                    MA.ChunkHit(
+                        bundle=hit.bundle,
+                        chunk_id=hit.chunk_id,
+                        scope=hit.scope,
+                        citation=hit.citation,
+                        heading_path=hit.heading_path,
+                        content=hit.content,
+                        source="r3",
+                    )
+                )
+            return out
+
+        retriever._vec_bundle = fake_vec  # type: ignore[method-assign]
+        hits = retriever.search("Prowlarr 429 Cloudflare", ["fandango3", "arr"])
+        self.assertTrue(hits)
+        local = next(h for h in hits if h.scope == "fandango3")
+        manual = next(h for h in hits if h.scope == "arr")
+        self.assertGreater(
+            local.score,
+            manual.score,
+            f"FTS-only fandango3 {local.score:.5f} should outrank dual-hit arr {manual.score:.5f}",
+        )
+        self.assertEqual(hits[0].scope, "fandango3")
+        retriever.close()
+
+    def test_pack_evidence_per_chunk_cap_prevents_single_chunk_monopoly(self) -> None:
+        builder = MA.PromptBuilder(4096)
+        hits = []
+        for i in range(5):
+            content = "chunkpayloadword " * 150
+            self.assertGreaterEqual(MA.token_est(content), 600)
+            hits.append(
+                MA.ChunkHit(
+                    bundle="manuals-bundle.sqlite",
+                    chunk_id=i,
+                    scope="ubuntu",
+                    citation=f"[manual:ubuntu/big.md#H{i}]",
+                    heading_path=f"H{i}",
+                    content=content,
+                    score=1.0 - i * 0.01,
+                )
+            )
+        packed, used = builder.pack_evidence(hits, 1000)
+        self.assertGreaterEqual(len(used), 3)
+        self.assertLessEqual(MA.token_est(packed), 1000)
+        for hit in used:
+            self.assertIn(hit.citation, packed)
+        built = builder.build(
+            question="como aplico netplan en ubuntu?",
+            concise=True,
+            hits=hits,
+        )
+        user = built["messages"][-1]["content"]
+        self.assertIn("QUESTION:\ncomo aplico netplan en ubuntu?", user)
+        self.assertGreaterEqual(built["generation_headroom"], 900)
+        self.assertLessEqual(built["prompt_tokens"], built["max_prompt_tokens"])
+
+    def test_handoff_short_preserves_last_answer_with_many_hits(self) -> None:
+        hits = [
+            MA.ChunkHit(
+                bundle="local-state.sqlite",
+                chunk_id=i,
+                scope="fandango3",
+                citation=f"[kb:doc{i}.md#H]",
+                heading_path="H",
+                content=f"content {i}",
+                score=0.05 - i * 0.001,
+            )
+            for i in range(6)
+        ]
+        answer = (
+            "Prowlarr 429 se chequea con Byparr.\n"
+            "El runbook vive en fandango3 y no hay que inventar comandos."
+        )
+        state = MA.SessionState(
+            session_id="handoff-4c",
+            last_hits=hits,
+            last_answer=answer,
+            last_question="por que 429?",
+        )
+        fields = MA.synthesize_handoff_fields(state)
+        self.assertLessEqual(len(fields["facts"]), 5)
+        self.assertTrue(fields["facts"][0].startswith("Resumen previo:"))
+        self.assertIn("Prowlarr 429 se chequea con Byparr.", fields["facts"][0])
+        self.assertNotIn("\n", fields["facts"][0])
+        store = MA.HandoffStore(self.fx.handoffs_dir)
+        path = store.save(
+            "many-hits",
+            profile="normal",
+            scopes="fandango3,arr",
+            goal=fields["goal"],
+            facts=fields["facts"],
+            blocker=fields["blocker"],
+            next_step=fields["next_step"],
+            extended=fields["extended"],
+            session_id="handoff-4c",
+            status_date="2026-12-29",
+        )
+        text = path.read_text(encoding="utf-8")
+        short, marked = store.extract_short(text)
+        self.assertTrue(marked)
+        self.assertIn("## SHORT CONTEXT", short)
+        self.assertIn("Prowlarr 429 se chequea con Byparr.", short)
+        self.assertIn("Resumen previo:", short)
+
+        empty = MA.synthesize_handoff_fields(MA.SessionState(session_id="empty"))
+        self.assertEqual(
+            empty["facts"],
+            ["Sin respuesta LLM; handoff sintetizado offline desde el estado de sesion."],
+        )
+
+    def test_system_prompt_and_cleanup(self) -> None:
+        builder = MA.PromptBuilder(4096)
+        self.assertFalse(hasattr(builder, "evidence_min"))
+        for concise in (True, False):
+            text = builder.system_prompt(concise)
+            self.assertIn("HANDOFF CONTEXT", text)
+            self.assertIn("murray-ask", text)
+            self.assertIn("-c", text)
+            self.assertNotIn("un scope -c", text)
+            self.assertNotIn("scope -c agregar", text)
+            self.assertLess(MA.token_est(text), builder.system_cap)
+        src = ENGINE.read_text(encoding="utf-8")
+        self.assertNotIn("self.evidence_min", src)
+        self.assertIn("/quiet-lore /deep /fresh", src)
+
+    def test_json_mode_emits_zero_stderr_with_noisy_ctl(self) -> None:
+        ctl = self.fx.root / "noisy-murray-llm-ctl"
+        ctl.write_text(
+            "#!/bin/sh\n"
+            "printf 'noisy stdout from mock ctl\\n'\n"
+            "printf 'noisy stderr from mock ctl\\n' >&2\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(ctl, 0o755)
+        cfg = self.fx.cfg()
+        cfg.ctl_bin = ctl
+        buf = io.StringIO()
+        with mock.patch("sys.stderr", buf):
+            MA.ensure_profile(cfg, "normal", json_mode=True)
+        err = buf.getvalue()
+        self.assertEqual(err, "")
+        self.assertEqual(len(err.encode("utf-8")), 0)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(MurrayAskTests)

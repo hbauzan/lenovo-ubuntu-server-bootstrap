@@ -674,8 +674,6 @@ class Retriever:
             self.discover()
         self.emit_fallback_notice()
         match = sanitize_fts_query(question)
-        r2: list[ChunkHit] = []
-        r3: list[ChunkHit] = []
         query_vec: list[float] | None = None
         if self.vector_ready and self.embedder is not None:
             try:
@@ -685,26 +683,49 @@ class Retriever:
                 self.fallback_reason = f"query embed failed: {exc}"
                 self.emit_fallback_notice()
                 query_vec = None
+        r2_groups: list[list[ChunkHit]] = []
+        r3_groups: list[list[ChunkHit]] = []
+        has_vec_flags: list[bool] = []
         for bundle in self.bundles:
-            r2.extend(self._fts_bundle(bundle, match, scopes))
+            r2_groups.append(self._fts_bundle(bundle, match, scopes))
+            has_vec_flags.append(bool(bundle.has_vec))
             if query_vec is not None:
-                r3.extend(self._vec_bundle(bundle, query_vec, scopes))
-        fused = self._rrf(r2, r3)
+                r3_groups.append(self._vec_bundle(bundle, query_vec, scopes))
+            else:
+                r3_groups.append([])
+        fused = self._rrf(
+            r2_groups,
+            r3_groups,
+            has_vec_flags,
+            hybrid=query_vec is not None,
+        )
         if extra_chunks:
             fused = extra_chunks + fused
         return fused
 
-    def _rrf(self, r2: list[ChunkHit], r3: list[ChunkHit]) -> list[ChunkHit]:
+    def _rrf(
+        self,
+        r2_groups: list[list[ChunkHit]],
+        r3_groups: list[list[ChunkHit]],
+        has_vec_flags: list[bool],
+        *,
+        hybrid: bool,
+    ) -> list[ChunkHit]:
         scores: dict[tuple[str, int], float] = {}
         best: dict[tuple[str, int], ChunkHit] = {}
-        for rank, hit in enumerate(r2, start=1):
-            key = (hit.bundle, hit.chunk_id)
-            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
-            best[key] = hit
-        for rank, hit in enumerate(r3, start=1):
-            key = (hit.bundle, hit.chunk_id)
-            scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
-            best.setdefault(key, hit)
+        for idx, hits in enumerate(r2_groups):
+            has_vec = has_vec_flags[idx] if idx < len(has_vec_flags) else False
+            # FTS-only bundles get 2-modality weight when hybrid vectors are active.
+            fts_weight = 2.0 if hybrid and not has_vec else 1.0
+            for rank, hit in enumerate(hits, start=1):
+                key = (hit.bundle, hit.chunk_id)
+                scores[key] = scores.get(key, 0.0) + fts_weight / (RRF_K + rank)
+                best[key] = hit
+        for hits in r3_groups:
+            for rank, hit in enumerate(hits, start=1):
+                key = (hit.bundle, hit.chunk_id)
+                scores[key] = scores.get(key, 0.0) + 1.0 / (RRF_K + rank)
+                best.setdefault(key, hit)
         out: list[ChunkHit] = []
         for key, score in scores.items():
             hit = best[key]
@@ -1041,7 +1062,6 @@ class PromptBuilder:
         self.history_cap = 600
         self.short_cap = 400
         self.full_cap = 900
-        self.evidence_min = 1800
         self.evidence_max = (
             evidence_max_from_env() if evidence_max is None else clamp_evidence_max(evidence_max)
         )
@@ -1051,8 +1071,11 @@ class PromptBuilder:
             text = (
                 "Sos un sysadmin senior en espanol rioplatense (voseo). "
                 "Responde seco, denso y exacto. Cita fuentes como [kb:...], [manual:...], [status:...]. "
+                "EVIDENCE: y HANDOFF CONTEXT: (si esta presente) son evidencia valida; "
+                "preguntas sobre turnos previos se responden desde HANDOFF CONTEXT:. "
                 "No inventes flags, paths ni claves ausentes de la evidencia. "
-                "Si falta evidencia, decilo y sugeri un scope -c. Cero teatralidad."
+                "Si falta evidencia, decilo y sugeri volver a correr murray-ask con otro -c <scope> "
+                "(ej. -c fandango3,arr); nunca inventes un comando llamado 'scope'. Cero teatralidad."
             )
         else:
             text = (
@@ -1061,8 +1084,11 @@ class PromptBuilder:
                 "1 frase teatral de apertura, luego respuesta tecnica fria y densa "
                 "(tablas/bullets/comandos/citas [kb:...] [manual:...] [status:...]), "
                 "luego 1 frase corta de cierre. Nunca monologos. "
+                "EVIDENCE: y HANDOFF CONTEXT: (si esta presente) son evidencia valida; "
+                "preguntas sobre turnos previos se responden desde HANDOFF CONTEXT:. "
                 "Nunca inventes flags, paths o config keys ausentes de la evidencia. "
-                "Si falta evidencia, decilo y sugeri que scope -c agregar."
+                "Si falta evidencia, decilo y sugeri volver a correr murray-ask con otro -c <scope> "
+                "(ej. -c fandango3,arr); nunca inventes un comando llamado 'scope'."
             )
         return self._trim_tokens(text, self.system_cap)
 
@@ -1076,15 +1102,36 @@ class PromptBuilder:
         parts: list[str] = []
         used: list[ChunkHit] = []
         spent = 0
+        per_chunk_cap: int | None = None
+        if budget >= 400:
+            per_chunk_cap = min(350, max(180, budget // 2))
         for hit in hits:
-            block = f"{hit.citation}\n{hit.content.strip()}\n"
+            content = hit.content.strip()
+            citation = hit.citation
+            if per_chunk_cap is not None:
+                probe = f"{citation}\n{content}\n"
+                if token_est(probe) > per_chunk_cap:
+                    # Keep the citation header; trim content so the whole block fits the cap.
+                    content_limit = max(0, per_chunk_cap * 4 - len(citation) - 2)
+                    content = content[:content_limit].rstrip()
+                    probe = f"{citation}\n{content}\n"
+                    while content and token_est(probe) > per_chunk_cap:
+                        content = content[:-1].rstrip()
+                        probe = f"{citation}\n{content}\n"
+            block = f"{citation}\n{content}\n"
             cost = token_est(block)
             if spent + cost > budget:
                 remain_chars = max(0, (budget - spent) * 4)
                 if remain_chars < 80:
                     break
-                block = f"{hit.citation}\n{hit.content.strip()[:remain_chars]}\n"
+                content_limit = max(0, remain_chars - len(citation) - 2)
+                content = content[:content_limit]
+                block = f"{citation}\n{content}\n"
                 cost = token_est(block)
+                while content and spent + cost > budget:
+                    content = content[:-1]
+                    block = f"{citation}\n{content}\n"
+                    cost = token_est(block)
                 if spent + cost > budget:
                     break
             parts.append(block)
@@ -1452,10 +1499,11 @@ def refresh_snapshot(cfg: Config) -> None:
 
 def synthesize_handoff_fields(state: SessionState) -> dict[str, Any]:
     facts = []
-    for hit in state.last_hits[:5]:
-        facts.append(f"{hit.citation} score={hit.score:.4f}")
     if state.last_answer:
-        facts.append(state.last_answer.replace("\n", " ")[:180])
+        summary = " ".join(state.last_answer.split())[:240]
+        facts.append(f"Resumen previo: {summary}")
+    for hit in state.last_hits[:4]:
+        facts.append(f"{hit.citation} score={hit.score:.4f}")
     if not facts:
         facts = ["Sin respuesta LLM; handoff sintetizado offline desde el estado de sesion."]
     extended = [
@@ -1755,7 +1803,7 @@ def run_repl(
     context = args.context
     concise = bool(args.concise)
     quiet = bool(args.quiet_lore or args.no_quips)
-    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /fresh /handoffs /handoff /sources /sleep")
+    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /deep /fresh /handoffs /handoff /sources /sleep")
     while True:
         try:
             line = input("murray> ").strip()
