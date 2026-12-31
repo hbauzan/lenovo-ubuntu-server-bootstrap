@@ -3,6 +3,67 @@
   "use strict";
 
   var MONO = 'ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+  var METRICS_POLL_MS = 10000;
+  var SKULL_PENS = { K: "#000000", W: "#FFFFFF", O: "#FF8800", B: "#0055AA" };
+  var MINI_SKULLS = {
+    idle_0: [
+      "................", "....KKKKKKKK....", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KWKKWWWWKKWK..", "..KWKBBWWBBKWK..", "..KWKKWWWWKKWK..", "..KWWWWKKWWWWK..",
+      "..KWWWKKKKWWWK..", "..KWWWWWWWWWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    idle_1: [
+      "................", "....KKKKKKKK....", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KWKKWWWWKKWK..", "..KWKKWWWWKKWK..", "..KWKKWWWWKKWK..", "..KWWWWKKWWWWK..",
+      "..KWWWKKKKWWWK..", "..KWWWWWWWWWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    think_0: [
+      ".......O........", "....KKKKKKKK....", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KKBBWWWWKKWK..", "..KKBBWWWWKKWK..", "..KKKKWWWWKKWK..", "..KWWWWKKWWWWK..",
+      "..KWWWKKKKWWWK..", "..KWWWWWWWWWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    think_1: [
+      "........O.......", "....KKKKKKKK....", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KWKKWWWWBBKK..", "..KWKKWWWWBBKK..", "..KWKKWWWWKKKK..", "..KWWWWKKWWWWK..",
+      "..KWWWKKKKWWWK..", "..KWWWWWWWWWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    write_0: [
+      "................", "....KKKKKKKK....", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KWKKWWWWKKWK..", "..KWKOOWWOOKWK..", "..KWKKWWWWKKWK..", "..KWWWWKKWWWWK..",
+      "..KWWKWWWWKWWK..", "..KWWKKKKKKWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    write_1: [
+      "................", "....KKKKKKKK....", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KWKKWWWWKKWK..", "..KWKOOWWOOKWK..", "..KWKKWWWWKKWK..", "..KWWWWKKWWWWK..",
+      "..KWKKKKKKKKWK..", "..KWWKWWWWKWWK..", "...KWKKKKKKWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    sleep_0: [
+      ".............O..", "....KKKKKKKK..O.", "...KWWWWWWWWK...", "..KWWWWWWWWWWK..",
+      "..KWWWWWWWWWWK..", "..KWKKKKKKKKWK..", "..KWWWWWWWWWWK..", "..KWWWWKKWWWWK..",
+      "..KWWWKKKKWWWK..", "..KWWWWWWWWWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ],
+    sleep_1: [
+      "............O...", "....KKKKKKKK.O..", "...KWWWWWWWWK.O.", "..KWWWWWWWWWWK..",
+      "..KWWWWWWWWWWK..", "..KWKKKKKKKKWK..", "..KWWWWWWWWWWK..", "..KWWWWKKWWWWK..",
+      "..KWWWKKKKWWWK..", "..KWWWWWWWWWWK..", "...KWWWWWWWWK...", "...KKWWWWWWKK...",
+      "....KKKKKKKK....", "................"
+    ]
+  };
+  var SKULL_MOOD_PREFIX = {
+    idle: "idle",
+    think: "think",
+    thinking: "think",
+    write: "write",
+    writing: "write",
+    sleep: "sleep",
+    sleeping: "sleep"
+  };
   var rec = null;
   var root = null;
   var uiState = "offline";
@@ -23,6 +84,15 @@
   var persona = "murray";
   var muteQuips = false;
   var resume = "none";
+  var pendingCfg = {
+    persona: "murray",
+    muteQuips: false,
+    deep: false,
+    resume: "none",
+    noRag: false,
+    contextAll: false,
+    selectedScopes: []
+  };
   var streaming = false;
   var savingHandoff = false;
   var savingHandoffInFlight = false;
@@ -40,11 +110,25 @@
   var abortChat = null;
   var abortSleep = null;
   var abortSave = null;
+  var abortMetrics = null;
   var pollTimer = 0;
   var copyTimer = 0;
   var chatTimer = 0;
   var chatStartedAt = 0;
+  var metricsTimer = 0;
+  var metricsInFlight = false;
+  var lastMetricsText = "";
   var openSeq = 0;
+  var skullMood = "idle";
+  var skullFrame = 0;
+  var chatPhase = "";
+  var streamTokenCount = 0;
+  var firstTokenAt = 0;
+  var prefillStartedAt = 0;
+  var prefillTokens = 0;
+  var prefillChunks = 0;
+  var chatProgPct = 0;
+  var finalTokenCount = 0;
   var dom = emptyDom();
 
   function emptyDom() {
@@ -57,11 +141,17 @@
       streamCites: null,
       stopBtn: null,
       sleepBtn: null,
+      applyBtn: null,
       ctxToggle: null,
       ctxHost: null,
       handoffSel: null,
       confirmBtn: null,
-      textarea: null
+      textarea: null,
+      statusSkull: null,
+      chatProg: null,
+      chatProgFill: null,
+      metrics: null,
+      statusBar: null
     };
   }
 
@@ -131,6 +221,61 @@
     }
   }
 
+  function stagingReady() {
+    return uiState === "ready";
+  }
+
+  function cfgPersona() { return stagingReady() ? pendingCfg.persona : persona; }
+  function cfgMuteQuips() { return stagingReady() ? pendingCfg.muteQuips : muteQuips; }
+  function cfgDeep() { return stagingReady() ? pendingCfg.deep : deep; }
+  function cfgResume() { return stagingReady() ? pendingCfg.resume : resume; }
+  function cfgNoRag() { return stagingReady() ? pendingCfg.noRag : noRag; }
+  function cfgContextAll() { return stagingReady() ? pendingCfg.contextAll : contextAll; }
+  function cfgScopes() { return stagingReady() ? pendingCfg.selectedScopes : selectedScopes; }
+
+  function sortedScopes(list) {
+    return (list || []).slice().sort().join(",");
+  }
+
+  function syncPendingFromActive() {
+    pendingCfg = {
+      persona: persona,
+      muteQuips: !!muteQuips,
+      deep: !!deep,
+      resume: resume || "none",
+      noRag: !!noRag,
+      contextAll: !!contextAll,
+      selectedScopes: selectedScopes.slice()
+    };
+  }
+
+  function contextStagingDirty() {
+    return pendingCfg.noRag !== noRag ||
+      pendingCfg.contextAll !== contextAll ||
+      sortedScopes(pendingCfg.selectedScopes) !== sortedScopes(selectedScopes);
+  }
+
+  function isConfigDirty() {
+    return pendingCfg.persona !== persona ||
+      !!pendingCfg.muteQuips !== !!muteQuips ||
+      !!pendingCfg.deep !== !!deep ||
+      (pendingCfg.resume || "none") !== (resume || "none") ||
+      contextStagingDirty();
+  }
+
+  function activeConfigSummary() {
+    var bits = [];
+    bits.push(persona === "concise" ? "Concise" : "Murray");
+    if (muteQuips) bits.push("Mute");
+    if (deep) bits.push("Deep");
+    bits.push(resume && resume !== "none" ? ("handoff " + resume) : "handoff none");
+    if (noRag) bits.push("Sin KB");
+    else if (contextAll) bits.push("all");
+    else if (selectedScopes.length) bits.push(selectedScopes.join(","));
+    else bits.push("auto");
+    return bits.join(" · ");
+  }
+
   function contextsPayload() {
     if (noRag) return ["none"];
     if (contextAll) return ["all"];
@@ -139,10 +284,14 @@
 
   function contextSummary() {
     var mark = contextsOpen ? "[-]" : "[+]";
-    if (noRag) return "Contextos: Sin KB (charla libre) " + mark;
-    if (contextAll) return "Contextos: all " + mark;
-    if (!selectedScopes.length) return "Contextos: auto " + mark;
-    return "Contextos: " + selectedScopes.join(", ") + " " + mark;
+    var star = (stagingReady() && contextStagingDirty()) ? "*" : "";
+    var rag = cfgNoRag();
+    var all = cfgContextAll();
+    var scopes = cfgScopes();
+    if (rag) return "Contextos: Sin KB (charla libre)" + star + " " + mark;
+    if (all) return "Contextos: all" + star + " " + mark;
+    if (!scopes.length) return "Contextos: auto" + star + " " + mark;
+    return "Contextos: " + scopes.join(", ") + star + " " + mark;
   }
 
   function newSessionId() {
@@ -173,29 +322,163 @@
     chatStartedAt = 0;
   }
 
+  function stopMetricsPoll() {
+    if (metricsTimer) {
+      clearInterval(metricsTimer);
+      metricsTimer = 0;
+    }
+    abortOne(abortMetrics);
+    abortMetrics = null;
+    metricsInFlight = false;
+  }
+
   function chatElapsedLabel() {
     if (!chatStartedAt) return "00:00";
     return mmss((Date.now() - chatStartedAt) / 1000);
   }
 
   function statusLineText() {
-    if (!liveStatus) return "";
-    if (streaming && chatStartedAt) return liveStatus + " · " + chatElapsedLabel();
-    return liveStatus;
+    if (liveStatus) return liveStatus;
+    if (uiState === "ready" && !streaming) return "Listo";
+    return "";
+  }
+
+  function paintMiniSkull(canvas, mood, frame, unit) {
+    if (!canvas) return;
+    var moodName = String(mood || "idle");
+    var prefix = SKULL_MOOD_PREFIX[moodName] || "idle";
+    var frameIdx = Number(frame) ? 1 : 0;
+    var key = prefix + "_" + frameIdx;
+    var rows = MINI_SKULLS[key] || MINI_SKULLS.idle_0;
+    canvas.setAttribute("data-mood", moodName);
+    canvas.setAttribute("data-frame", String(frameIdx));
+    canvas.setAttribute("data-sprite", key);
+    var scale = unit || 1;
+    var h = rows.length;
+    var w = rows[0] ? rows[0].length : 16;
+    canvas.width = w * scale;
+    canvas.height = h * scale;
+    canvas.style.width = (w * scale) + "px";
+    canvas.style.height = (h * scale) + "px";
+    if (typeof canvas.getContext !== "function") return;
+    var ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = false;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    for (var y = 0; y < h; y++) {
+      var row = rows[y] || "";
+      for (var x = 0; x < w; x++) {
+        var pen = SKULL_PENS[row.charAt(x)];
+        if (!pen) continue;
+        ctx.fillStyle = pen;
+        ctx.fillRect(x * scale, y * scale, scale, scale);
+      }
+    }
+  }
+
+  function paintStatusSkull() {
+    if (!dom.statusSkull) return;
+    paintMiniSkull(dom.statusSkull, skullMood, skullFrame, 2);
+  }
+
+  function paintChatProg() {
+    if (!dom.chatProg || !dom.chatProgFill) return;
+    if (!streaming) {
+      dom.chatProg.hidden = true;
+      return;
+    }
+    dom.chatProg.hidden = false;
+    var pct = Math.max(0, Math.min(100, Number(chatProgPct) || 0));
+    dom.chatProgFill.style.width = pct + "%";
+  }
+
+  function paintStreamBody() {
+    if (!dom.streamBody) return;
+    var asst = currentAssistant();
+    if (!asst) return;
+    if (streaming && !asst.text) {
+      dom.streamBody.textContent = "Pensando...";
+      return;
+    }
+    if (streaming) {
+      dom.streamBody.textContent = asst.text + " █";
+      return;
+    }
+    dom.streamBody.textContent = asst.text || "";
+  }
+
+  function refreshPrefillProgress() {
+    if (chatPhase !== "prefill" || !prefillStartedAt) return;
+    var profile = (preflight && preflight.active_profile) || selectedProfile || "normal";
+    var rate = profile === "solo" ? 8.0 : 8.5;
+    var estSec = Math.max(2, (Number(prefillTokens) || 0) / rate);
+    var prefillElapsed = Math.max(0, (Date.now() - prefillStartedAt) / 1000);
+    chatProgPct = Math.min(95, Math.max(15, Math.round((prefillElapsed / estSec) * 100)));
+  }
+
+  function refreshLiveStatusText() {
+    if (!streaming) return;
+    var elapsed = chatElapsedLabel();
+    if (chatPhase === "writing") {
+      var genSec = Math.max(0.25, firstTokenAt ? (Date.now() - firstTokenAt) / 1000 : 0.25);
+      var tokRate = (streamTokenCount / genSec).toFixed(1);
+      liveStatus = "Escribiendo · " + streamTokenCount + " tok · " + tokRate + " tok/s · " + elapsed;
+      chatProgPct = 100;
+      return;
+    }
+    if (chatPhase === "prefill") {
+      refreshPrefillProgress();
+      if (noRag || prefillChunks === 0) {
+        liveStatus = "Evaluando prompt (~" + prefillTokens + " tok, sin KB)... · " + elapsed;
+      } else {
+        liveStatus = "Evaluando prompt (~" + prefillTokens + " tok, " + prefillChunks + " chunks)... · " + elapsed;
+      }
+      return;
+    }
+    if (chatPhase === "retrieving") {
+      liveStatus = "Recuperando KB (FTS5+Vec)... · " + elapsed;
+      chatProgPct = 18;
+      return;
+    }
+    liveStatus = (noRag ? "Preparando charla libre (sin KB)..." : "Enviando / recuperando KB...") + " · " + elapsed;
+    chatProgPct = 10;
+  }
+
+  function paintChatLive() {
+    if (streaming) refreshLiveStatusText();
+    paintStatus();
+    paintStatusSkull();
+    paintChatProg();
+    paintStreamBody();
   }
 
   function startChatTimer() {
     stopChatTimer();
     chatStartedAt = Date.now();
-    paintStatus();
+    paintChatLive();
     chatTimer = setInterval(function () {
-      paintStatus();
-    }, 1000);
+      skullFrame = skullFrame ? 0 : 1;
+      paintChatLive();
+    }, 500);
+  }
+
+  function resetChatLive() {
+    stopChatTimer();
+    streamTokenCount = 0;
+    firstTokenAt = 0;
+    prefillStartedAt = 0;
+    prefillTokens = 0;
+    prefillChunks = 0;
+    chatProgPct = 0;
+    chatPhase = "";
+    skullMood = "idle";
+    skullFrame = 0;
   }
 
   function clearTimers() {
     stopPollTimer();
     stopChatTimer();
+    stopMetricsPoll();
     if (copyTimer) {
       clearTimeout(copyTimer);
       copyTimer = 0;
@@ -209,15 +492,18 @@
     abortOne(abortChat);
     abortOne(abortSleep);
     abortOne(abortSave);
+    abortOne(abortMetrics);
     abortPreflight = null;
     abortWake = null;
     abortPoll = null;
     abortChat = null;
     abortSleep = null;
     abortSave = null;
+    abortMetrics = null;
     streaming = false;
     sleeping = false;
     savingHandoffInFlight = false;
+    metricsInFlight = false;
     clearTimers();
   }
 
@@ -299,6 +585,110 @@
       wrap.fail = { kind: "offline", status: 0, error: "network" };
       throw wrap;
     });
+  }
+
+  function dashNum(value, digits) {
+    if (value == null || value === "" || !isFinite(Number(value))) return "--";
+    if (digits == null) return String(value);
+    return Number(value).toFixed(digits);
+  }
+
+  function gibLabel(mib) {
+    if (mib == null || !isFinite(Number(mib))) return "--";
+    return (Number(mib) / 1024).toFixed(1);
+  }
+
+  function formatMetrics(data) {
+    data = data || {};
+    var cpu = data.cpu || {};
+    var ram = data.ram || {};
+    var thermal = data.thermal || {};
+    var load = data.load || {};
+    var cpuPct = cpu.pct == null ? "--" : String(Math.round(Number(cpu.pct)));
+    var coresUsed = dashNum(cpu.cores_used, 1);
+    var logical = cpu.logical_cpus == null ? "--" : String(cpu.logical_cpus);
+    var physical = cpu.physical_cores == null ? "--" : String(cpu.physical_cores);
+    var iow = dashNum(cpu.iowait_pct, 1);
+    var ramPct = ram.pct == null ? "--" : String(Math.round(Number(ram.pct)));
+    var rss = ram.api_rss_mib == null ? "--" : String(ram.api_rss_mib);
+    var temp = thermal.cpu_temp_c == null ? "--" : String(Math.round(Number(thermal.cpu_temp_c)));
+    return "CPU " + cpuPct + "% (" + coresUsed + "/" + logical + "T·" + physical + "C) | IOw " +
+      iow + "% | RAM " + gibLabel(ram.used_mib) + "/" + gibLabel(ram.total_mib) + "G (" +
+      ramPct + "%·API " + rss + "M) | Temp " + temp + "°C | Load " +
+      dashNum(load.m1, 2) + "/" + dashNum(load.m5, 2) + "/" + dashNum(load.m15, 2);
+  }
+
+  function paintMetrics() {
+    if (!dom.metrics) return;
+    dom.metrics.textContent = lastMetricsText || formatMetrics(null);
+  }
+
+  function appendMetricsBar() {
+    var bar = el("div", "murray-metrics", lastMetricsText || formatMetrics(null));
+    root.appendChild(bar);
+    dom.metrics = bar;
+  }
+
+  function handleIdleAsleep() {
+    stopMetricsPoll();
+    abortOne(abortMetrics);
+    abortMetrics = null;
+    if (preflight) {
+      preflight.llm_state = "asleep";
+      preflight.active_profile = "stopped";
+      preflight.active_model = "";
+    }
+    notice = "Murray se durmio por inactividad (0 MB)";
+    fallbackSelectedProfile();
+    renderPreflight();
+  }
+
+  function wakeErrorStopsMetrics() {
+    return uiState === "loading" && wakeSnap && wakeSnap.state === "error";
+  }
+
+  function fetchMetrics(seq) {
+    if (metricsInFlight) return;
+    if (stale(seq) || (uiState !== "loading" && uiState !== "ready") || wakeErrorStopsMetrics()) return;
+    metricsInFlight = true;
+    abortOne(abortMetrics);
+    abortMetrics = newAbort();
+    var ctrl = abortMetrics;
+    apiJson("/metrics", {
+      signal: ctrl ? ctrl.signal : undefined,
+      _ctrl: ctrl
+    }).then(function (data) {
+      metricsInFlight = false;
+      if (stale(seq) || (uiState !== "loading" && uiState !== "ready") || wakeErrorStopsMetrics()) return;
+      lastMetricsText = formatMetrics(data);
+      paintMetrics();
+      if (data && data.llm_state === "asleep" && uiState === "ready" && !streaming && !sleeping) {
+        handleIdleAsleep();
+      }
+    }, function (err) {
+      metricsInFlight = false;
+      if (isAbort(err, ctrl) || stale(seq)) return;
+      var fail = err.fail || {};
+      if (fail.kind === "offline" && uiState === "ready" && !streaming) {
+        stopMetricsPoll();
+        renderOffline(offlineDetailFromFail(fail));
+      }
+    });
+  }
+
+  function startMetricsPoll() {
+    if (uiState !== "loading" && uiState !== "ready") return;
+    if (wakeErrorStopsMetrics()) return;
+    if (metricsTimer) return;
+    var seq = openSeq;
+    fetchMetrics(seq);
+    metricsTimer = setInterval(function () {
+      if (stale(seq) || (uiState !== "loading" && uiState !== "ready") || wakeErrorStopsMetrics()) {
+        stopMetricsPoll();
+        return;
+      }
+      fetchMetrics(seq);
+    }, METRICS_POLL_MS);
   }
 
   function createSseParser(onEvent) {
@@ -415,6 +805,16 @@
     return b;
   }
 
+  function sleepButton() {
+    var b = btn("", "", onSleepClick);
+    var canvas = document.createElement("canvas");
+    canvas.className = "murray-mini-skull";
+    paintMiniSkull(canvas, "sleeping", 0, 1);
+    b.appendChild(canvas);
+    b.appendChild(document.createTextNode("Sleep"));
+    return b;
+  }
+
   function checkLabel(text, checked, onChange, disabled) {
     var lab = el("label");
     var inp = document.createElement("input");
@@ -465,6 +865,7 @@
   function renderOffline(detail) {
     lastOfflineDetail = String(detail || lastOfflineDetail || "502");
     uiState = "offline";
+    stopMetricsPoll();
     wipeRoot();
     root.appendChild(el("div", "murray-banner", "MURRAY API OFFLINE (" + lastOfflineDetail + ")"));
     root.appendChild(el("div", "murray-hint", "API socket down or unreachable. Check: systemctl status murray-ask-api.socket"));
@@ -483,11 +884,12 @@
 
   function fillHandoffSelect(sel) {
     clearNode(sel);
+    var current = cfgResume();
     function add(value, label) {
       var opt = document.createElement("option");
       opt.value = value;
       opt.textContent = label;
-      if (resume === value) opt.selected = true;
+      if (current === value) opt.selected = true;
       sel.appendChild(opt);
     }
     add("none", "Clean (none)");
@@ -513,52 +915,108 @@
     var sel = document.createElement("select");
     fillHandoffSelect(sel);
     sel.disabled = !!disabled;
-    sel.addEventListener("change", function () { resume = sel.value || "none"; });
+    sel.addEventListener("change", function () {
+      if (stagingReady()) {
+        pendingCfg.resume = sel.value || "none";
+        paintApplyBtn();
+      } else {
+        resume = sel.value || "none";
+      }
+    });
     wrap.appendChild(sel);
     if (uiState === "ready" || streaming) dom.handoffSel = sel;
     return wrap;
+  }
+
+  function paintApplyBtn() {
+    if (!dom.applyBtn) return;
+    var dirty = isConfigDirty() && !streaming;
+    dom.applyBtn.disabled = !dirty;
+    dom.applyBtn.className = dirty ? "murray-btn accent" : "murray-btn";
   }
 
   function paintContextToggle() {
     if (dom.ctxToggle) dom.ctxToggle.textContent = contextSummary();
   }
 
+  function applyPendingConfig() {
+    if (streaming || !isConfigDirty()) return;
+    persona = pendingCfg.persona === "concise" ? "concise" : "murray";
+    muteQuips = !!pendingCfg.muteQuips;
+    deep = !!pendingCfg.deep;
+    resume = pendingCfg.resume || "none";
+    noRag = !!pendingCfg.noRag;
+    contextAll = !!pendingCfg.contextAll;
+    selectedScopes = pendingCfg.selectedScopes.slice();
+    contextsOpen = false;
+    syncPendingFromActive();
+    liveStatus = "Config aplicada: " + activeConfigSummary();
+    renderReady();
+  }
+
   function renderContextChecks(host, live, locked) {
     clearNode(host);
-    host.appendChild(checkLabel("Sin KB (charla libre)", noRag, function (on) {
+    host.appendChild(checkLabel("Sin KB (charla libre)", cfgNoRag(), function (on) {
       if (locked) return;
-      noRag = !!on;
-      if (noRag) {
-        contextAll = false;
-        selectedScopes = [];
+      if (stagingReady()) {
+        pendingCfg.noRag = !!on;
+        if (pendingCfg.noRag) {
+          pendingCfg.contextAll = false;
+          pendingCfg.selectedScopes = [];
+        }
+      } else {
+        noRag = !!on;
+        if (noRag) {
+          contextAll = false;
+          selectedScopes = [];
+        }
       }
       renderContextChecks(host, live, locked);
       paintContextToggle();
+      paintApplyBtn();
     }, !!locked));
-    host.appendChild(checkLabel("all", contextAll, function (on) {
+    host.appendChild(checkLabel("all", cfgContextAll(), function (on) {
       if (locked) return;
-      contextAll = on;
-      if (on) {
-        noRag = false;
-        selectedScopes = [];
+      if (stagingReady()) {
+        pendingCfg.contextAll = on;
+        if (on) {
+          pendingCfg.noRag = false;
+          pendingCfg.selectedScopes = [];
+        }
+      } else {
+        contextAll = on;
+        if (on) {
+          noRag = false;
+          selectedScopes = [];
+        }
       }
       renderContextChecks(host, live, locked);
       paintContextToggle();
-    }, !!locked || noRag));
+      paintApplyBtn();
+    }, !!locked || cfgNoRag()));
     var scopes = (preflight && preflight.scopes) || [];
     scopes.forEach(function (row) {
       var scope = row.scope;
-      var checked = !noRag && !contextAll && selectedScopes.indexOf(scope) !== -1;
+      var checked = !cfgNoRag() && !cfgContextAll() && cfgScopes().indexOf(scope) !== -1;
       var lab = checkLabel(scope + " (" + (row.chunks || 0) + ")", checked, function (on) {
         if (locked) return;
-        noRag = false;
-        contextAll = false;
-        var idx = selectedScopes.indexOf(scope);
-        if (on && idx === -1) selectedScopes.push(scope);
-        if (!on && idx !== -1) selectedScopes.splice(idx, 1);
+        if (stagingReady()) {
+          pendingCfg.noRag = false;
+          pendingCfg.contextAll = false;
+          var idx = pendingCfg.selectedScopes.indexOf(scope);
+          if (on && idx === -1) pendingCfg.selectedScopes.push(scope);
+          if (!on && idx !== -1) pendingCfg.selectedScopes.splice(idx, 1);
+        } else {
+          noRag = false;
+          contextAll = false;
+          var j = selectedScopes.indexOf(scope);
+          if (on && j === -1) selectedScopes.push(scope);
+          if (!on && j !== -1) selectedScopes.splice(j, 1);
+        }
         renderContextChecks(host, live, locked);
         paintContextToggle();
-      }, contextAll || noRag || !!locked);
+        paintApplyBtn();
+      }, cfgContextAll() || cfgNoRag() || !!locked);
       lab.title = scope + ": " + (row.chunks || 0) + " chunks";
       host.appendChild(lab);
     });
@@ -599,10 +1057,17 @@
 
   function renderPreflight() {
     uiState = "preflight";
+    stopMetricsPoll();
     fallbackSelectedProfile();
     wipeRoot();
     var mem = preflight && typeof preflight.mem_available_mib === "number" ? preflight.mem_available_mib : 0;
-    root.appendChild(el("div", "murray-banner", "STATUS: APAGADO (0 MB)"));
+    var bannerRow = el("div", "murray-banner-row");
+    var sleepSkull = document.createElement("canvas");
+    sleepSkull.className = "murray-mini-skull";
+    paintMiniSkull(sleepSkull, "sleeping", 0, 1);
+    bannerRow.appendChild(sleepSkull);
+    bannerRow.appendChild(el("div", "murray-banner", "STATUS: APAGADO (0 MB)"));
+    root.appendChild(bannerRow);
     root.appendChild(el("div", "murray-status", "RAM disponible: " + mem + " MiB"));
     if (notice) root.appendChild(el("div", "murray-error", notice));
     if (busyNote) root.appendChild(el("div", "murray-hint", busyNote));
@@ -704,13 +1169,17 @@
     if (snap.quip && !muteQuips && persona !== "concise") {
       root.appendChild(el("div", "murray-quip", snap.quip));
     }
+    appendMetricsBar();
     if (snap.state === "error") {
       root.appendChild(el("div", "murray-error", snap.error || "Wake error"));
       root.appendChild(btn("Volver a Pre-Flight", "", function () {
         notice = "";
         loadPreflight();
       }));
+      stopMetricsPoll();
+      return;
     }
+    startMetricsPoll();
   }
 
   function renderAnswerBody(host, text) {
@@ -751,6 +1220,8 @@
       wrap.appendChild(el("div", "murray-msg-role", msg.role === "user" ? "Tu" : "Murray"));
       var body = el("div", "murray-msg-body");
       if (msg.role === "assistant" && !msg.streaming) renderAnswerBody(body, msg.text);
+      else if (msg.role === "assistant" && msg.streaming && !msg.text) body.textContent = "Pensando...";
+      else if (msg.role === "assistant" && msg.streaming) body.textContent = (msg.text || "") + " █";
       else body.textContent = msg.text || "";
       wrap.appendChild(body);
       var cites = el("div", "murray-cites");
@@ -847,15 +1318,31 @@
     var tag = shortModelTag(profile, model, (profileById(profile) || {}).label);
     var bar = el("div", "murray-toolbar");
     bar.appendChild(el("div", "murray-banner", "READY: " + profile + " (" + tag + ")"));
-    var sleepBtn = btn("Sleep", "", onSleepClick);
+    var sleepBtn = sleepButton();
     sleepBtn.disabled = !!sleeping;
     bar.appendChild(sleepBtn);
     dom.sleepBtn = sleepBtn;
-    bar.appendChild(radioLabel("murray-persona-ready", "murray", "Murray", persona === "murray", streaming, function () { persona = "murray"; }));
-    bar.appendChild(radioLabel("murray-persona-ready", "concise", "Concise", persona === "concise", streaming, function () { persona = "concise"; }));
-    bar.appendChild(checkLabel("Mute Quips", muteQuips, function (on) { muteQuips = on; }, streaming));
-    bar.appendChild(checkLabel("Deep", deep, function (on) { deep = on; }, streaming));
+    bar.appendChild(radioLabel("murray-persona-ready", "murray", "Murray", cfgPersona() === "murray", streaming, function () {
+      pendingCfg.persona = "murray";
+      paintApplyBtn();
+    }));
+    bar.appendChild(radioLabel("murray-persona-ready", "concise", "Concise", cfgPersona() === "concise", streaming, function () {
+      pendingCfg.persona = "concise";
+      paintApplyBtn();
+    }));
+    bar.appendChild(checkLabel("Mute Quips", cfgMuteQuips(), function (on) {
+      pendingCfg.muteQuips = on;
+      paintApplyBtn();
+    }, streaming));
+    bar.appendChild(checkLabel("Deep", cfgDeep(), function (on) {
+      pendingCfg.deep = on;
+      paintApplyBtn();
+    }, streaming));
     bar.appendChild(renderHandoffSelect(streaming));
+    var applyBtn = btn("Aplicar", isConfigDirty() && !streaming ? "accent" : "", applyPendingConfig);
+    applyBtn.disabled = !isConfigDirty() || streaming;
+    bar.appendChild(applyBtn);
+    dom.applyBtn = applyBtn;
     var saveBtn = btn("Save Handoff", "", beginSaveHandoff);
     saveBtn.disabled = completedTurns < 1 || streaming || savingHandoff || savingHandoffInFlight;
     bar.appendChild(saveBtn);
@@ -879,10 +1366,28 @@
     if (!liveQuip) quip.hidden = true;
     root.appendChild(quip);
     dom.quip = quip;
+    var statusBar = el("div", "murray-statusbar");
+    var statusSkull = document.createElement("canvas");
+    statusSkull.className = "murray-status-skull";
+    paintMiniSkull(statusSkull, streaming ? skullMood : "idle", streaming ? skullFrame : 0, 2);
+    statusBar.appendChild(statusSkull);
+    dom.statusSkull = statusSkull;
+    var lines = el("div", "murray-status-lines");
     var statusNode = el("div", "murray-status", statusLineText());
     if (!statusLineText()) statusNode.hidden = true;
-    root.appendChild(statusNode);
+    lines.appendChild(statusNode);
     dom.status = statusNode;
+    var chatProg = el("div", "murray-chat-prog");
+    var chatFill = document.createElement("i");
+    chatFill.style.width = (streaming ? chatProgPct : 0) + "%";
+    chatProg.appendChild(chatFill);
+    chatProg.hidden = !streaming;
+    lines.appendChild(chatProg);
+    statusBar.appendChild(lines);
+    root.appendChild(statusBar);
+    dom.statusBar = statusBar;
+    dom.chatProg = chatProg;
+    dom.chatProgFill = chatFill;
 
     if (savingHandoff) {
       var saveRow = el("div", "murray-handoff-save");
@@ -939,8 +1444,10 @@
       dom.stopBtn = stopBtn;
     } else inputbar.appendChild(btn("Send", "accent", sendChat));
     root.appendChild(inputbar);
+    appendMetricsBar();
     dom.textarea = ta;
     if (!streaming) ta.focus();
+    startMetricsPoll();
   }
 
   function render() {
@@ -967,6 +1474,7 @@
     if (state === "ready") {
       if (!sessionId) sessionId = newSessionId();
       selectedProfile = preflight.active_profile === "solo" ? "solo" : (preflight.active_profile || selectedProfile);
+      syncPendingFromActive();
       renderReady();
       return;
     }
@@ -1048,6 +1556,7 @@
         transcript = [];
         lastHandoff = null;
         contextsOpen = false;
+        syncPendingFromActive();
         renderReady();
         return;
       }
@@ -1093,6 +1602,7 @@
       }
       if (!sessionId) sessionId = newSessionId();
       contextsOpen = false;
+      syncPendingFromActive();
       renderReady();
       return;
     }
@@ -1189,6 +1699,7 @@
     sleeping = true;
     busyNote = "";
     notice = "";
+    stopMetricsPoll();
     if (dom.sleepBtn) dom.sleepBtn.disabled = true;
     abortOne(abortSleep);
     abortSleep = newAbort();
@@ -1212,6 +1723,8 @@
       liveStatus = "";
       liveQuip = "";
       contextsOpen = false;
+      resetChatLive();
+      syncPendingFromActive();
       if (preflight) {
         preflight.llm_state = "asleep";
         preflight.active_profile = "stopped";
@@ -1241,7 +1754,6 @@
   function stopChat() {
     abortOne(abortChat);
     abortChat = null;
-    stopChatTimer();
     streaming = false;
     liveQuip = "";
     var msg = currentAssistant();
@@ -1253,6 +1765,7 @@
       if (msg) msg.streaming = false;
       liveStatus = "Detenido.";
     }
+    resetChatLive();
     renderReady();
   }
 
@@ -1268,15 +1781,19 @@
       return;
     }
     if (event === "status" && payload) {
-      if (payload.stage === "retrieving") liveStatus = "Recuperando KB...";
-      else if (payload.stage === "prefill") {
-        if (payload.no_rag || payload.chunks === 0) {
-          liveStatus = "Evaluando prompt (~" + (payload.prompt_tokens || 0) + " tok, sin KB)...";
-        } else {
-          liveStatus = "Evaluando prompt (~" + (payload.prompt_tokens || 0) + " tok, " + (payload.chunks || 0) + " chunks)...";
-        }
+      if (payload.stage === "retrieving") {
+        chatPhase = "retrieving";
+        skullMood = "thinking";
+        chatProgPct = 18;
+      } else if (payload.stage === "prefill") {
+        chatPhase = "prefill";
+        skullMood = "thinking";
+        prefillStartedAt = Date.now();
+        prefillTokens = Number(payload.prompt_tokens) || 0;
+        prefillChunks = Number(payload.chunks) || 0;
+        refreshPrefillProgress();
       }
-      paintStatus();
+      paintChatLive();
       return;
     }
     if (event === "sources" && asst) {
@@ -1287,10 +1804,11 @@
     }
     if (event === "token" && asst) {
       asst.text += (payload && payload.delta) || "";
-      liveStatus = "Generando respuesta...";
-      paintStatus();
-      if (dom.streamBody) dom.streamBody.textContent = asst.text;
-      else if (uiState === "ready") renderReady();
+      streamTokenCount += 1;
+      if (!firstTokenAt) firstTokenAt = Date.now();
+      chatPhase = "writing";
+      skullMood = "writing";
+      paintChatLive();
       pinIfSticky(stick);
       return;
     }
@@ -1299,18 +1817,20 @@
       if (asst) asst.streaming = false;
       completedTurns += 1;
       streaming = false;
-      stopChatTimer();
-      liveStatus = "";
+      finalTokenCount = streamTokenCount;
+      var elapsed = chatElapsedLabel();
+      liveStatus = "Listo · " + finalTokenCount + " tok · " + elapsed;
       liveQuip = "";
+      resetChatLive();
       if (uiState === "ready") renderReady();
       return;
     }
     if (event === "error") {
       if (asst) asst.streaming = false;
       streaming = false;
-      stopChatTimer();
       liveStatus = "";
       notice = (payload && payload.error) || "Chat error";
+      resetChatLive();
       if (uiState === "ready") renderReady();
     }
   }
@@ -1324,7 +1844,14 @@
     notice = "";
     busyNote = "";
     liveQuip = "";
-    liveStatus = noRag ? "Preparando charla libre (sin KB)..." : "Recuperando KB...";
+    chatPhase = "send";
+    skullMood = "thinking";
+    skullFrame = 0;
+    streamTokenCount = 0;
+    firstTokenAt = 0;
+    prefillStartedAt = 0;
+    chatProgPct = 10;
+    liveStatus = (noRag ? "Preparando charla libre (sin KB)..." : "Enviando / recuperando KB...") + " · 00:00";
     transcript.push({ role: "user", text: text });
     transcript.push({ role: "assistant", text: "", citations: [], streaming: true, citesOpen: null });
     draft = "";
@@ -1357,10 +1884,10 @@
           if (stale(seq)) return;
           var fail = classifyFailure(resp, body);
           streaming = false;
-          stopChatTimer();
           liveStatus = "";
           popEmptyTurn();
           draft = text;
+          resetChatLive();
           if (fail.kind === "asleep") {
             notice = "Murray se durmió por inactividad (0 MB)";
             loadPreflight();
@@ -1386,7 +1913,6 @@
       return readSseStream(resp, parser).then(function () {
         if (stale(seq)) return;
         if (streaming) {
-          stopChatTimer();
           streaming = false;
           liveStatus = "";
           var asst = currentAssistant();
@@ -1398,6 +1924,7 @@
             asst.streaming = false;
             notice = "Conexion SSE interrumpida antes de completar la respuesta.";
           }
+          resetChatLive();
           if (uiState === "ready") renderReady();
         }
       });
@@ -1408,10 +1935,10 @@
         return;
       }
       streaming = false;
-      stopChatTimer();
       liveStatus = "";
       popEmptyTurn();
       draft = text;
+      resetChatLive();
       renderOffline("network");
     });
   }
@@ -1481,6 +2008,7 @@
     sleeping = false;
     savingHandoffInFlight = false;
     contextsOpen = false;
+    resetChatLive();
     clearDom();
   }
 
@@ -1509,6 +2037,10 @@
       },
       shortModelTag: shortModelTag,
       progressPct: progressPct,
+      miniSkulls: MINI_SKULLS,
+      paintMiniSkull: paintMiniSkull,
+      formatMetrics: formatMetrics,
+      isConfigDirty: isConfigDirty,
       snapshot: function () {
         return {
           uiState: uiState,
@@ -1521,13 +2053,29 @@
           savingHandoffInFlight: savingHandoffInFlight,
           pollTimer: pollTimer,
           chatTimer: chatTimer,
+          metricsTimer: metricsTimer,
           openSeq: openSeq,
           contextsOpen: contextsOpen,
           noRag: noRag,
           liveStatus: liveStatus,
           liveQuip: liveQuip,
           notice: notice,
-          busyNote: busyNote
+          busyNote: busyNote,
+          configDirty: isConfigDirty(),
+          skullMood: skullMood,
+          pendingCfg: {
+            persona: pendingCfg.persona,
+            muteQuips: pendingCfg.muteQuips,
+            deep: pendingCfg.deep,
+            resume: pendingCfg.resume,
+            noRag: pendingCfg.noRag,
+            contextAll: pendingCfg.contextAll,
+            selectedScopes: pendingCfg.selectedScopes.slice()
+          },
+          persona: persona,
+          deep: deep,
+          muteQuips: muteQuips,
+          resume: resume
         };
       },
       render: render

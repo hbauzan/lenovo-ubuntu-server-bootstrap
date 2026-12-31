@@ -32,6 +32,9 @@ DEFAULT_IDLE_EXIT_SEC = 120
 DEFAULT_SLEEP_EXIT_DELAY = 2.0
 DEFAULT_WAKE_SOCK = "/run/murray-llm/wake/wake.sock"
 SD_LISTEN_FD = 3
+METRICS_CACHE_SEC = 2.0
+HWMON_CPU_NAMES = {"coretemp", "k10temp", "zenpower", "acpitz"}
+HWMON_PREFERRED = {"coretemp", "k10temp", "zenpower"}
 
 
 def load_murray_ask():
@@ -51,6 +54,307 @@ def load_murray_ask():
 
 
 MA = load_murray_ask()
+
+
+def _clamp_pct(value: float) -> float:
+    if value < 0.0:
+        return 0.0
+    if value > 100.0:
+        return 100.0
+    return round(value, 1)
+
+
+def _read_text(path: str) -> str | None:
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _read_int(path: str) -> int | None:
+    text = _read_text(path)
+    if text is None:
+        return None
+    token = text.strip().split()
+    if not token:
+        return None
+    try:
+        return int(token[0])
+    except ValueError:
+        return None
+
+
+def _sane_temp_c(raw: int | None) -> float | None:
+    if raw is None:
+        return None
+    temp_c = round(raw / 1000.0, 1)
+    if 0.0 < temp_c < 130.0:
+        return temp_c
+    return None
+
+
+def _kib_to_mib(kib: int | None) -> int | None:
+    if kib is None:
+        return None
+    return max(0, int(kib) // 1024)
+
+
+class HostMetricsCollector:
+    """Pure-stdlib /proc + /sys sampler. Missing paths degrade to null/[]."""
+
+    def __init__(self, proc_root: str = "/proc", sys_root: str = "/sys") -> None:
+        self.proc_root = proc_root.rstrip("/") or "/proc"
+        self.sys_root = sys_root.rstrip("/") or "/sys"
+        self._prev_cpu: tuple[int, int, int] | None = None
+        self.capture_baseline()
+
+    def _proc(self, *parts: str) -> str:
+        return os.path.join(self.proc_root, *parts)
+
+    def _sys(self, *parts: str) -> str:
+        return os.path.join(self.sys_root, *parts)
+
+    def _listdir(self, path: str) -> list[str]:
+        try:
+            return os.listdir(path)
+        except OSError:
+            return []
+
+    def _parse_cpu_stat(self) -> tuple[tuple[int, int, int] | None, int]:
+        text = _read_text(self._proc("stat"))
+        sample: tuple[int, int, int] | None = None
+        logical = 0
+        if text:
+            for line in text.splitlines():
+                if len(line) > 3 and line.startswith("cpu") and line[3].isdigit():
+                    logical += 1
+                    continue
+                if not (line.startswith("cpu ") or line.startswith("cpu\t")):
+                    continue
+                parts = line.split()
+                try:
+                    fields = [int(tok) for tok in parts[1:9]]
+                except ValueError:
+                    continue
+                if len(fields) < 4:
+                    continue
+                while len(fields) < 8:
+                    fields.append(0)
+                idle = fields[3]
+                iowait = fields[4]
+                sample = (sum(fields[:8]), idle + iowait, iowait)
+        if logical <= 0:
+            logical = int(os.cpu_count() or 1)
+        return sample, max(1, logical)
+
+    def capture_baseline(self) -> None:
+        sample, _logical = self._parse_cpu_stat()
+        if sample is not None:
+            self._prev_cpu = sample
+
+    def _physical_cores(self, logical: int) -> int:
+        cpu_root = self._sys("devices", "system", "cpu")
+        pairs: set[tuple[int, int]] = set()
+        for name in self._listdir(cpu_root):
+            if not (name.startswith("cpu") and name[3:].isdigit()):
+                continue
+            pkg = _read_int(os.path.join(cpu_root, name, "topology", "physical_package_id"))
+            core = _read_int(os.path.join(cpu_root, name, "topology", "core_id"))
+            if pkg is None or core is None:
+                continue
+            pairs.add((pkg, core))
+        return len(pairs) if pairs else logical
+
+    def cpu_metrics(self) -> dict[str, Any]:
+        sample, logical = self._parse_cpu_stat()
+        physical = self._physical_cores(logical)
+        cpu_pct: float | None = None
+        iowait_pct: float | None = None
+        cores_used: float | None = None
+        if sample is not None and self._prev_cpu is not None:
+            d_total = sample[0] - self._prev_cpu[0]
+            d_idle = sample[1] - self._prev_cpu[1]
+            d_iowait = sample[2] - self._prev_cpu[2]
+            if d_total > 0:
+                cpu_pct = _clamp_pct(100.0 * (d_total - d_idle) / float(d_total))
+                iowait_pct = _clamp_pct(100.0 * d_iowait / float(d_total))
+                cores_used = round((cpu_pct / 100.0) * logical, 2)
+        if sample is not None:
+            self._prev_cpu = sample
+        return {
+            "pct": cpu_pct,
+            "iowait_pct": iowait_pct,
+            "cores_used": cores_used,
+            "physical_cores": physical,
+            "logical_cpus": logical,
+        }
+
+    def _meminfo(self) -> dict[str, int]:
+        text = _read_text(self._proc("meminfo"))
+        parsed: dict[str, int] = {}
+        if not text:
+            return parsed
+        for line in text.splitlines():
+            if ":" not in line:
+                continue
+            key, rest = line.split(":", 1)
+            bits = rest.split()
+            if not bits:
+                continue
+            try:
+                parsed[key] = int(bits[0])
+            except ValueError:
+                continue
+        return parsed
+
+    def _api_rss_mib(self) -> int | None:
+        text = _read_text(self._proc("self", "status"))
+        if not text:
+            return None
+        for line in text.splitlines():
+            if not line.startswith("VmRSS:"):
+                continue
+            bits = line.split()
+            if len(bits) < 2:
+                return None
+            try:
+                return _kib_to_mib(int(bits[1]))
+            except ValueError:
+                return None
+        return None
+
+    def ram_metrics(self) -> dict[str, Any]:
+        info = self._meminfo()
+        total_kib = info.get("MemTotal")
+        avail_kib = info.get("MemAvailable")
+        if avail_kib is None and "MemFree" in info:
+            avail_kib = (
+                int(info.get("MemFree") or 0)
+                + int(info.get("Buffers") or 0)
+                + int(info.get("Cached") or 0)
+            )
+        swap_total_kib = info.get("SwapTotal")
+        swap_free_kib = info.get("SwapFree")
+        ram_total = _kib_to_mib(total_kib) if total_kib is not None else None
+        ram_avail = _kib_to_mib(avail_kib) if avail_kib is not None else None
+        ram_used = None
+        ram_pct = None
+        if ram_total is not None and ram_avail is not None:
+            ram_used = max(0, ram_total - ram_avail)
+            if ram_total > 0:
+                ram_pct = _clamp_pct(100.0 * ram_used / float(ram_total))
+        swap_total = _kib_to_mib(swap_total_kib) if swap_total_kib is not None else None
+        swap_used = None
+        if swap_total is not None and swap_free_kib is not None:
+            swap_used = max(0, swap_total - (_kib_to_mib(swap_free_kib) or 0))
+        return {
+            "used_mib": ram_used,
+            "total_mib": ram_total,
+            "avail_mib": ram_avail,
+            "pct": ram_pct,
+            "swap_used_mib": swap_used,
+            "swap_total_mib": swap_total,
+            "api_rss_mib": self._api_rss_mib(),
+        }
+
+    def _hwmon_temps(self, base: str) -> list[dict[str, Any]]:
+        files = self._listdir(base)
+        inputs: dict[str, int] = {}
+        labels: dict[str, str] = {}
+        for name in files:
+            if name.startswith("temp") and name.endswith("_input"):
+                idx = name[4:-6]
+                value = _read_int(os.path.join(base, name))
+                if value is not None:
+                    inputs[idx] = value
+            elif name.startswith("temp") and name.endswith("_label"):
+                idx = name[4:-6]
+                labels[idx] = (_read_text(os.path.join(base, name)) or "").strip()
+        sensors: list[dict[str, Any]] = []
+        for idx in sorted(inputs, key=lambda item: int(item) if item.isdigit() else 0):
+            temp_c = _sane_temp_c(inputs[idx])
+            if temp_c is None:
+                continue
+            sensors.append({"label": labels.get(idx) or f"temp{idx}", "temp_c": temp_c})
+        return sensors
+
+    def _thermal_zones(self) -> list[dict[str, Any]]:
+        root = self._sys("class", "thermal")
+        sensors: list[dict[str, Any]] = []
+        preferred: list[dict[str, Any]] = []
+        for name in sorted(self._listdir(root)):
+            if not name.startswith("thermal_zone"):
+                continue
+            base = os.path.join(root, name)
+            label = (_read_text(os.path.join(base, "type")) or name).strip() or name
+            temp_c = _sane_temp_c(_read_int(os.path.join(base, "temp")))
+            if temp_c is None:
+                continue
+            row = {"label": label, "temp_c": temp_c}
+            if label == "x86_pkg_temp":
+                preferred.append(row)
+            else:
+                sensors.append(row)
+        return preferred + sensors
+
+    def thermal_metrics(self) -> dict[str, Any]:
+        hwmon_root = self._sys("class", "hwmon")
+        preferred: list[dict[str, Any]] = []
+        acpitz: list[dict[str, Any]] = []
+        for name in sorted(self._listdir(hwmon_root)):
+            if not name.startswith("hwmon"):
+                continue
+            base = os.path.join(hwmon_root, name)
+            chip = (_read_text(os.path.join(base, "name")) or "").strip()
+            if chip not in HWMON_CPU_NAMES:
+                continue
+            rows = self._hwmon_temps(base)
+            if chip in HWMON_PREFERRED:
+                preferred.extend(rows)
+            elif chip == "acpitz":
+                acpitz.extend(rows)
+        sensors = preferred or acpitz or self._thermal_zones()
+        cpu_temp = None
+        for row in sensors:
+            label = str(row.get("label") or "")
+            if label.startswith("Package") or label == "x86_pkg_temp":
+                cpu_temp = row.get("temp_c")
+                break
+        if cpu_temp is None and sensors:
+            cpu_temp = max(float(row["temp_c"]) for row in sensors)
+        return {"cpu_temp_c": cpu_temp, "sensors": sensors[:4]}
+
+    def load_metrics(self) -> dict[str, Any]:
+        text = _read_text(self._proc("loadavg"))
+        values: list[float] | None = None
+        if text:
+            bits = text.split()
+            try:
+                values = [float(bits[0]), float(bits[1]), float(bits[2])]
+            except (IndexError, ValueError):
+                values = None
+        if values is None:
+            try:
+                loaded = os.getloadavg()
+                values = [float(loaded[0]), float(loaded[1]), float(loaded[2])]
+            except (OSError, AttributeError):
+                values = None
+        if values is None:
+            return {"m1": None, "m5": None, "m15": None}
+        return {
+            "m1": round(values[0], 2),
+            "m5": round(values[1], 2),
+            "m15": round(values[2], 2),
+        }
+
+    def collect(self) -> dict[str, Any]:
+        return {
+            "cpu": self.cpu_metrics(),
+            "ram": self.ram_metrics(),
+            "thermal": self.thermal_metrics(),
+            "load": self.load_metrics(),
+        }
 
 
 class WakeError(RuntimeError):
@@ -233,6 +537,9 @@ class AppState:
         wake_sock: str,
         idle_exit_sec: int,
         sleep_exit_delay: float,
+        proc_root: str = "/proc",
+        sys_root: str = "/sys",
+        metrics_cache_sec: float = METRICS_CACHE_SEC,
     ):
         self.cfg = MA.Config.from_env()
         self.retriever = MA.Retriever(self.cfg, json_mode=True, lazy_embedder=True)
@@ -260,6 +567,11 @@ class AppState:
         self.server: socketserver.BaseServer | None = None
         self.shutting_down = False
         self._idle_stop = threading.Event()
+        self.metrics = HostMetricsCollector(proc_root=proc_root, sys_root=sys_root)
+        self.metrics_cache_sec = float(metrics_cache_sec)
+        self._metrics_lock = threading.Lock()
+        self._metrics_cache: dict[str, Any] | None = None
+        self._metrics_cache_ts = 0.0
 
     def begin_request(self) -> None:
         with self.lock:
@@ -304,6 +616,44 @@ class AppState:
         if self.llm_health_ok():
             return "ready"
         return "asleep"
+
+    def metrics_llm_state(self) -> str:
+        with self.lock:
+            if self.wake_in_progress:
+                return "loading"
+            if self.chat_in_progress:
+                return "ready"
+        return self.llm_state()
+
+    def metrics_profile(self, llm_state: str) -> str:
+        if llm_state == "ready" and self.active_profile in {"normal", "solo"}:
+            return self.active_profile
+        if llm_state == "asleep":
+            return "stopped"
+        return "normal"
+
+    def host_metrics(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._metrics_lock:
+            if (
+                self._metrics_cache is not None
+                and self.metrics_cache_sec > 0
+                and (now - self._metrics_cache_ts) < self.metrics_cache_sec
+            ):
+                cached = self._metrics_cache
+                return {
+                    "cpu": dict(cached["cpu"]),
+                    "ram": dict(cached["ram"]),
+                    "thermal": {
+                        "cpu_temp_c": cached["thermal"].get("cpu_temp_c"),
+                        "sensors": [dict(row) for row in cached["thermal"].get("sensors") or []],
+                    },
+                    "load": dict(cached["load"]),
+                }
+            payload = self.metrics.collect()
+            self._metrics_cache = payload
+            self._metrics_cache_ts = now
+            return payload
 
     def current_profile(self, status: dict[str, Any] | None = None) -> str:
         if not self.llm_health_ok():
@@ -643,6 +993,8 @@ def make_handler(state: AppState):
                     self._handle_preflight()
                 elif path == "/api/ask/health":
                     self._handle_health()
+                elif path == "/api/ask/metrics":
+                    self._handle_metrics()
                 elif path == "/api/ask/contexts":
                     self._handle_contexts()
                 elif path == "/api/ask/handoffs":
@@ -752,6 +1104,24 @@ def make_handler(state: AppState):
                 "scopes": state.scope_rows(),
                 "handoffs": {"count": len(items), "items": items},
                 "wake_status": state.tracker_snapshot(),
+            }
+            self._send_json(200, payload)
+
+        def _handle_metrics(self) -> None:
+            llm_state = state.metrics_llm_state()
+            host = state.host_metrics()
+            payload = {
+                "ok": True,
+                "ts": time.time(),
+                "llm_state": llm_state,
+                "profile": state.metrics_profile(llm_state),
+                "chat_in_progress": bool(state.chat_in_progress),
+                "wake_in_progress": bool(state.wake_in_progress),
+                "embedder_loaded": state.embedder_loaded(),
+                "cpu": host.get("cpu") or {},
+                "ram": host.get("ram") or {},
+                "thermal": host.get("thermal") or {"cpu_temp_c": None, "sensors": []},
+                "load": host.get("load") or {},
             }
             self._send_json(200, payload)
 

@@ -1378,6 +1378,293 @@ class MurrayAskAPITests(unittest.TestCase):
             API.MA.retrieve_for_question = orig  # type: ignore[method-assign]
 
 
+def _write(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+def write_metrics_fixture(root: Path, *, cpu_line: str, cores: int = 4) -> tuple[Path, Path]:
+    proc = root / "proc"
+    sys_root = root / "sys"
+    _write(proc / "stat", cpu_line + "\n" + "\n".join(f"cpu{i} 1 0 1 1 0 0 0 0" for i in range(cores)) + "\n")
+    _write(
+        proc / "meminfo",
+        "\n".join(
+            [
+                "MemTotal:       18677760 kB",
+                "MemFree:         2000000 kB",
+                "MemAvailable:   13946880 kB",
+                "Buffers:          100000 kB",
+                "Cached:          3000000 kB",
+                "SwapTotal:       8388608 kB",
+                "SwapFree:        8339456 kB",
+            ]
+        )
+        + "\n",
+    )
+    _write(proc / "self" / "status", "Name:\tpython\nVmRSS:\t  465920 kB\n")
+    _write(proc / "loadavg", "2.14 1.45 0.92 1/200 1234\n")
+    for idx, core_id in enumerate((0, 0, 1, 1)[:cores]):
+        topo = sys_root / "devices" / "system" / "cpu" / f"cpu{idx}" / "topology"
+        _write(topo / "physical_package_id", "0\n")
+        _write(topo / "core_id", f"{core_id}\n")
+    hw = sys_root / "class" / "hwmon" / "hwmon0"
+    _write(hw / "name", "coretemp\n")
+    _write(hw / "temp1_input", "64000\n")
+    _write(hw / "temp1_label", "Package id 0\n")
+    _write(hw / "temp2_input", "63000\n")
+    _write(hw / "temp2_label", "Core 0\n")
+    _write(hw / "temp3_input", "64000\n")
+    _write(hw / "temp3_label", "Core 1\n")
+    return proc, sys_root
+
+
+class HostMetricsCollectorTests(unittest.TestCase):
+    def test_fixture_cpu_ram_thermal_load(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="murray-metrics-") as tmp:
+            root = Path(tmp)
+            proc, sys_root = write_metrics_fixture(
+                root, cpu_line="cpu  100 0 100 800 0 0 0 0 0 0"
+            )
+            collector = API.HostMetricsCollector(str(proc), str(sys_root))
+            _write(
+                proc / "stat",
+                "cpu  150 0 150 850 50 0 0 0 0 0\n"
+                + "\n".join(f"cpu{i} 1 0 1 1 0 0 0 0" for i in range(4))
+                + "\n",
+            )
+            payload = collector.collect()
+            cpu = payload["cpu"]
+            self.assertEqual(cpu["pct"], 50.0)
+            self.assertEqual(cpu["iowait_pct"], 25.0)
+            self.assertEqual(cpu["logical_cpus"], 4)
+            self.assertEqual(cpu["physical_cores"], 2)
+            self.assertEqual(cpu["cores_used"], 2.0)
+            ram = payload["ram"]
+            self.assertEqual(ram["total_mib"], 18240)
+            self.assertEqual(ram["avail_mib"], 13620)
+            self.assertEqual(ram["used_mib"], 4620)
+            self.assertEqual(ram["pct"], 25.3)
+            self.assertEqual(ram["swap_total_mib"], 8192)
+            self.assertEqual(ram["swap_used_mib"], 48)
+            self.assertEqual(ram["api_rss_mib"], 455)
+            thermal = payload["thermal"]
+            self.assertEqual(thermal["cpu_temp_c"], 64.0)
+            self.assertEqual(thermal["sensors"][0]["label"], "Package id 0")
+            self.assertEqual(len(thermal["sensors"]), 3)
+            self.assertEqual(payload["load"], {"m1": 2.14, "m5": 1.45, "m15": 0.92})
+
+    def test_memavailable_fallback_and_thermal_zone(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="murray-metrics-") as tmp:
+            root = Path(tmp)
+            proc = root / "proc"
+            sys_root = root / "sys"
+            _write(proc / "stat", "cpu  10 0 10 80 0 0 0 0\ncpu0 1 0 1 1 0 0 0 0\n")
+            _write(
+                proc / "meminfo",
+                "MemTotal: 2048000 kB\nMemFree: 512000 kB\nBuffers: 128000 kB\nCached: 256000 kB\nSwapTotal: 0 kB\nSwapFree: 0 kB\n",
+            )
+            zone = sys_root / "class" / "thermal" / "thermal_zone0"
+            _write(zone / "type", "x86_pkg_temp\n")
+            _write(zone / "temp", "57000\n")
+            collector = API.HostMetricsCollector(str(proc), str(sys_root))
+            ram = collector.ram_metrics()
+            self.assertEqual(ram["total_mib"], 2000)
+            self.assertEqual(ram["avail_mib"], 875)
+            self.assertEqual(ram["used_mib"], 1125)
+            thermal = collector.thermal_metrics()
+            self.assertEqual(thermal["cpu_temp_c"], 57.0)
+            self.assertEqual(thermal["sensors"][0]["label"], "x86_pkg_temp")
+
+    def test_missing_proc_sys_degrades(self) -> None:
+        collector = API.HostMetricsCollector("/no/such/proc", "/no/such/sys")
+        payload = collector.collect()
+        self.assertIsNone(payload["cpu"]["pct"])
+        self.assertIsNone(payload["cpu"]["iowait_pct"])
+        self.assertIsNone(payload["cpu"]["cores_used"])
+        self.assertGreaterEqual(payload["cpu"]["logical_cpus"], 1)
+        self.assertIsNone(payload["ram"]["total_mib"])
+        self.assertIsNone(payload["ram"]["api_rss_mib"])
+        self.assertEqual(payload["thermal"]["sensors"], [])
+        self.assertIsNone(payload["thermal"]["cpu_temp_c"])
+        if payload["load"]["m1"] is not None:
+            self.assertIsInstance(payload["load"]["m1"], float)
+
+    def test_hwmon_prefers_coretemp_over_acpitz(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="murray-metrics-") as tmp:
+            root = Path(tmp)
+            proc, sys_root = write_metrics_fixture(
+                root, cpu_line="cpu  100 0 100 800 0 0 0 0"
+            )
+            acpitz = sys_root / "class" / "hwmon" / "hwmon1"
+            _write(acpitz / "name", "acpitz\n")
+            _write(acpitz / "temp1_input", "40000\n")
+            _write(acpitz / "temp1_label", "acpitz\n")
+            collector = API.HostMetricsCollector(str(proc), str(sys_root))
+            thermal = collector.thermal_metrics()
+            labels = [row["label"] for row in thermal["sensors"]]
+            self.assertIn("Package id 0", labels)
+            self.assertNotIn("acpitz", labels)
+
+
+class MetricsEndpointTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.fx = APIFixture()
+        self.fx.start_inprocess()
+        self.fx.state.metrics_cache_sec = 0.0
+
+    def tearDown(self) -> None:
+        self.fx.stop()
+
+    def _metrics(self) -> dict:
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/metrics")
+        self.assertEqual(status, 200)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        for key in (
+            "ts",
+            "llm_state",
+            "profile",
+            "chat_in_progress",
+            "wake_in_progress",
+            "embedder_loaded",
+            "cpu",
+            "ram",
+            "thermal",
+            "load",
+        ):
+            self.assertIn(key, payload)
+        for key in ("pct", "iowait_pct", "cores_used", "physical_cores", "logical_cpus"):
+            self.assertIn(key, payload["cpu"])
+        for key in (
+            "used_mib",
+            "total_mib",
+            "avail_mib",
+            "pct",
+            "swap_used_mib",
+            "swap_total_mib",
+            "api_rss_mib",
+        ):
+            self.assertIn(key, payload["ram"])
+        self.assertIn("cpu_temp_c", payload["thermal"])
+        self.assertIn("sensors", payload["thermal"])
+        for key in ("m1", "m5", "m15"):
+            self.assertIn(key, payload["load"])
+        return payload
+
+    def test_metrics_asleep_skips_touch_status_fast_and_onnx(self) -> None:
+        before = list(self.fx.wake.commands)
+        touch_calls = {"n": 0}
+        status_calls = {"n": 0}
+        orig_touch = self.fx.state.wake.touch
+        orig_status = self.fx.state.wake.status_fast
+
+        def wrapped_touch():
+            touch_calls["n"] += 1
+            return orig_touch()
+
+        def wrapped_status():
+            status_calls["n"] += 1
+            return orig_status()
+
+        self.fx.state.wake.touch = wrapped_touch  # type: ignore[method-assign]
+        self.fx.state.wake.status_fast = wrapped_status  # type: ignore[method-assign]
+        payload = self._metrics()
+        self.assertEqual(payload["llm_state"], "asleep")
+        self.assertEqual(payload["profile"], "stopped")
+        self.assertFalse(payload["embedder_loaded"])
+        self.assertFalse(payload["chat_in_progress"])
+        self.assertEqual(touch_calls["n"], 0)
+        self.assertEqual(status_calls["n"], 0)
+        self.assertEqual(self.fx.wake.commands, before)
+        self.assertNotIn("TOUCH", self.fx.wake.commands[len(before) :])
+        self.assertIsNone(self.fx.state.retriever.embedder)
+        src = API_PY.read_text(encoding="utf-8")
+        start = src.index("def _handle_metrics")
+        end = src.index("def _handle_health")
+        handler = src[start:end]
+        self.assertNotIn("wake.touch", handler)
+        self.assertNotIn("status_fast", handler)
+        self.assertNotIn("preload_embedder", handler)
+        self.assertNotIn("subprocess", handler)
+
+    def test_metrics_ready_and_chat_in_progress(self) -> None:
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/wake",
+            body={"profile": "normal", "preload_embedder": False, "mute_quips": True},
+        )
+        self.fx.wait_ready()
+        payload = self._metrics()
+        self.assertEqual(payload["llm_state"], "ready")
+        self.assertEqual(payload["profile"], "normal")
+        self.assertFalse(payload["embedder_loaded"])
+        self.fx.llm.hold.clear()
+        results: dict[str, tuple] = {}
+
+        def first_chat() -> None:
+            results["first"] = read_sse_unix(
+                self.fx.http_sock,
+                "POST",
+                "/api/ask/chat",
+                body={
+                    "message": "Prowlarr 429 Byparr",
+                    "contexts": ["fandango3"],
+                    "session_id": "sess-metrics",
+                    "mute_quips": True,
+                },
+                timeout=10,
+            )
+
+        thread = threading.Thread(target=first_chat)
+        thread.start()
+        deadline = time.monotonic() + 3
+        saw_busy = False
+        busy_payload = None
+        while time.monotonic() < deadline:
+            busy_payload = self._metrics()
+            if busy_payload.get("chat_in_progress"):
+                saw_busy = True
+                break
+            time.sleep(0.05)
+        self.fx.llm.hold.set()
+        thread.join(timeout=8)
+        self.assertTrue(saw_busy)
+        assert busy_payload is not None
+        self.assertEqual(busy_payload["llm_state"], "ready")
+        self.assertTrue(busy_payload["chat_in_progress"])
+        self.assertFalse(busy_payload["embedder_loaded"])
+
+    def test_metrics_cache_does_not_collapse_cpu_delta(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="murray-metrics-cache-") as tmp:
+            proc, sys_root = write_metrics_fixture(
+                Path(tmp), cpu_line="cpu  100 0 100 800 0 0 0 0"
+            )
+            self.fx.state.metrics = API.HostMetricsCollector(str(proc), str(sys_root))
+            self.fx.state.metrics_cache_sec = 2.0
+            self.fx.state._metrics_cache = None
+            _write(
+                proc / "stat",
+                "cpu  250 0 150 900 0 0 0 0\n"
+                + "\n".join(f"cpu{i} 1 0 1 1 0 0 0 0" for i in range(4))
+                + "\n",
+            )
+            first = self.fx.state.host_metrics()
+            self.assertEqual(first["cpu"]["pct"], 66.7)
+            _write(
+                proc / "stat",
+                "cpu  200 0 200 1800 0 0 0 0\n"
+                + "\n".join(f"cpu{i} 1 0 1 1 0 0 0 0" for i in range(4))
+                + "\n",
+            )
+            cached = self.fx.state.host_metrics()
+            self.assertEqual(cached["cpu"]["pct"], 66.7)
+            self.fx.state.metrics_cache_sec = 0.0
+            fresh = self.fx.state.host_metrics()
+            self.assertEqual(fresh["cpu"]["pct"], 0.0)
+
+
 class MurrayAskAPIProcessTests(unittest.TestCase):
     def test_idle_auto_exit_when_asleep(self) -> None:
         fx = APIFixture()

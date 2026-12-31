@@ -521,6 +521,9 @@ canvas {
   border: var(--u) solid #000000;
   padding: calc(1 * var(--u)) calc(4 * var(--u));
   cursor: inherit;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(2 * var(--u));
 }
 .murray-root .murray-btn:active { background: #FF8800; color: #000000; }
 .murray-root .murray-btn:disabled {
@@ -694,4 +697,44 @@ canvas {
 .murray-inputbar { flex: 0 0 auto; }
 .murray-toolbar,
 .murray-ctxbar { flex: 0 0 auto; }
+.murray-banner-row,
+.murray-statusbar {
+  display: flex;
+  align-items: center;
+  gap: calc(2 * var(--u));
+  flex: 0 0 auto;
+}
+.murray-status-lines {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1 * var(--u));
+  flex: 1;
+  min-width: 0;
+}
+.murray-mini-skull,
+.murray-status-skull {
+  display: block;
+  flex: 0 0 auto;
+}
+.murray-chat-prog {
+  height: calc(4 * var(--u));
+  border: var(--u) solid #000000;
+  background: #FFFFFF;
+}
+.murray-chat-prog > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: #FF8800;
+}
+.murray-metrics {
+  flex: 0 0 auto;
+  background: #000000;
+  color: #FFFFFF;
+  border: var(--u) solid #FFFFFF;
+  padding: calc(1 * var(--u)) calc(2 * var(--u));
+  white-space: normal;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
 
