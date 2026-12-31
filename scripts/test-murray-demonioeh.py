@@ -361,6 +361,72 @@ class DemonioehTests(unittest.TestCase):
         finally:
             fx.close()
 
+    def test_proposal_id_path_traversal_rejected(self) -> None:
+        self.fx.engine.arm("supervised")
+        for proposal_id in ("p-../../evil", "p-/../foo"):
+            with self.assertRaises(MD.DemonioehError) as ctx:
+                self.fx.engine.approve(proposal_id)
+            self.assertEqual(ctx.exception.code, "invalid_proposal_id")
+            with self.assertRaises(MD.DemonioehError) as ctx:
+                self.fx.engine.reject(proposal_id)
+            self.assertEqual(ctx.exception.code, "invalid_proposal_id")
+
+    def test_load_diag_module_extensionless_binary(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="murray-diag-bin-") as td:
+            candidate = Path(td) / "murray-diag"
+            candidate.write_bytes((REPO_ROOT / "scripts" / "murray-diag.py").read_bytes())
+            previous = os.environ.get("MURRAY_DIAG_BIN")
+            os.environ["MURRAY_DIAG_BIN"] = str(candidate)
+            try:
+                loaded = MD.load_diag_module()
+                self.assertTrue(callable(getattr(loaded, "redact_text", None)))
+                self.assertEqual(loaded.redact_text("ok", []), "ok")
+            finally:
+                if previous is None:
+                    os.environ.pop("MURRAY_DIAG_BIN", None)
+                else:
+                    os.environ["MURRAY_DIAG_BIN"] = previous
+                MD.DIAG = MD.load_diag_module()
+
+    def test_broker_rejects_bad_types_and_flag_injection(self) -> None:
+        env = self.fx.env()
+        cases = (
+            {"action": "ARM", "mode": "supervised", "ttl_sec": "abc"},
+            {"action": "ARM", "mode": "supervised", "ttl_sec": True},
+            {"action": "PROPOSE", "slug": "x", "code": "print(1)\n", "backup_targets": "/etc/hosts"},
+            {"action": "APPROVE", "proposal_id": "--override-circuit-breaker"},
+            {"action": "ROLLBACK", "run_id": "--help"},
+        )
+        for payload in cases:
+            rc, out, reset = self._broker_call(payload, env)
+            self.assertNotEqual(rc, 0, payload)
+            self.assertFalse(reset, payload)
+            self.assertNotIn("Traceback", out, payload)
+            data = json.loads(out)
+            self.assertFalse(data["ok"], payload)
+            self.assertEqual(data["error"], "forbidden_request", payload)
+
+    def test_capture_is_byte_bounded_and_rollback_missing_backup(self) -> None:
+        self.fx.engine.arm("unchained")
+        noisy = self.fx.engine.run("noisy", "print('A' * 200000)\n")
+        self.assertEqual(noisy["exit_code"], 0)
+        self.assertLessEqual(len(noisy["stdout"].encode("utf-8")), MD.CAPTURE_BYTES)
+
+        target = self.fx.root / "missing-backup.conf"
+        target.write_text("original\n", encoding="utf-8")
+        result = self.fx.engine.run(
+            "mutate",
+            f"from pathlib import Path\nPath({str(target)!r}).write_text('mutated\\n')\n",
+            backup_targets=[str(target)],
+        )
+        backup_dir = self.fx.state_dir / "backups" / result["run_id"]
+        for child in backup_dir.iterdir():
+            if child.name != "manifest.json":
+                child.unlink()
+        with self.assertRaises(MD.DemonioehError) as ctx:
+            self.fx.engine.rollback(result["run_id"])
+        self.assertEqual(ctx.exception.code, "backup_file_missing")
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(DemonioehTests)

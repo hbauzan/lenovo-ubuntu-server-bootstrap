@@ -16,10 +16,12 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import Any, Callable
 
@@ -35,6 +37,7 @@ TTL_MIN = 60
 TTL_MAX = 7200
 SLUG_RE = re.compile(r"^[a-z0-9-]{1,48}$")
 RUN_ID_RE = re.compile(r"^[a-z0-9-]{6,40}$")
+PROPOSAL_ID_RE = re.compile(r"^p-[a-z0-9-]{4,38}$")
 ARM_MODES = {"supervised", "unchained"}
 
 BREAKER_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -78,15 +81,48 @@ MEDIUM_RISK_RE = re.compile(
 )
 
 
+def diag_module_candidates() -> list[Path]:
+    here = Path(__file__).resolve().parent
+    candidates: list[Path] = []
+    env_bin = os.environ.get("MURRAY_DIAG_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend(
+        [
+            here / "murray-diag.py",
+            here / "murray-diag",
+            Path("/usr/local/bin/murray-diag"),
+        ]
+    )
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(path)
+    return ordered
+
+
 def load_diag_module():
-    path = Path(__file__).resolve().parent / "murray-diag.py"
-    spec = importlib.util.spec_from_file_location("murray_diag", path)
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"cannot load {path}")
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["murray_diag"] = mod
-    spec.loader.exec_module(mod)
-    return mod
+    last_error: Exception | None = None
+    for path in diag_module_candidates():
+        if not path.is_file():
+            continue
+        try:
+            loader = SourceFileLoader("murray_diag", str(path))
+            spec = importlib.util.spec_from_loader("murray_diag", loader)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["murray_diag"] = mod
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            sys.modules.pop("murray_diag", None)
+    raise RuntimeError(f"cannot load murray-diag ({last_error})")
 
 
 DIAG = load_diag_module()
@@ -578,9 +614,12 @@ class DemonioehEngine:
         return result
 
     def _load_proposal(self, proposal_id: str) -> tuple[Path, dict[str, Any]]:
-        if not RUN_ID_RE.fullmatch(proposal_id) and not proposal_id.startswith("p-"):
+        if not PROPOSAL_ID_RE.fullmatch(proposal_id):
             raise DemonioehError("invalid_proposal_id")
-        path = self.cfg.pending_dir / f"{proposal_id}.json"
+        pending_root = self.cfg.pending_dir.resolve()
+        path = (self.cfg.pending_dir / f"{proposal_id}.json").resolve()
+        if path.parent != pending_root:
+            raise DemonioehError("invalid_proposal_id")
         payload = read_json(path)
         if payload is None:
             raise DemonioehError("proposal_not_found")
@@ -692,8 +731,29 @@ class DemonioehEngine:
             )
         except OSError as exc:
             raise DemonioehError("exec_failed", str(exc)) from exc
+        captured: dict[str, bytes] = {"stdout": b"", "stderr": b""}
+
+        def _drain(pipe: Any, key: str) -> None:
+            kept = bytearray()
+            try:
+                while True:
+                    chunk = pipe.read(65536)
+                    if not chunk:
+                        break
+                    if len(kept) < CAPTURE_BYTES:
+                        kept.extend(chunk[: CAPTURE_BYTES - len(kept)])
+            except OSError:
+                pass
+            captured[key] = bytes(kept)
+
+        readers = [
+            threading.Thread(target=_drain, args=(proc.stdout, "stdout"), daemon=True),
+            threading.Thread(target=_drain, args=(proc.stderr, "stderr"), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
         try:
-            stdout_b, stderr_b = proc.communicate(timeout=timeout_sec)
+            proc.wait(timeout=timeout_sec)
             exit_code = int(proc.returncode)
         except subprocess.TimeoutExpired:
             timed_out = True
@@ -701,10 +761,12 @@ class DemonioehEngine:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 proc.kill()
-            stdout_b, stderr_b = proc.communicate()
+            proc.wait()
             exit_code = -9
-        stdout = stdout_b.decode("utf-8", errors="replace")[:CAPTURE_BYTES]
-        stderr = stderr_b.decode("utf-8", errors="replace")[:CAPTURE_BYTES]
+        for reader in readers:
+            reader.join(timeout=2)
+        stdout = captured["stdout"].decode("utf-8", errors="replace")
+        stderr = captured["stderr"].decode("utf-8", errors="replace")
         secrets = self.secrets()
         stdout = DIAG.redact_text(stdout, secrets)
         stderr = DIAG.redact_text(stderr, secrets)
@@ -727,7 +789,7 @@ class DemonioehEngine:
         return result
 
     def rollback(self, run_id: str) -> dict[str, Any]:
-        if not RUN_ID_RE.fullmatch(run_id):
+        if run_id.startswith("-") or not RUN_ID_RE.fullmatch(run_id):
             raise DemonioehError("invalid_run_id")
         manifest_path = self.cfg.backups_dir / run_id / "manifest.json"
         if not manifest_path.is_file():
@@ -740,6 +802,8 @@ class DemonioehEngine:
         for item in manifest:
             original = Path(str(item["original"]))
             backup = self.cfg.backups_dir / run_id / str(item["backup"])
+            if not backup.is_file():
+                raise DemonioehError("backup_file_missing", str(backup))
             data = backup.read_bytes()
             atomic_write(original, data, int(item.get("mode") or 0o640))
             restored.append(str(original))
@@ -799,6 +863,7 @@ def build_parser() -> argparse.ArgumentParser:
     approve.add_argument("--override-circuit-breaker", action="store_true")
     reject = sub.add_parser("reject")
     reject.add_argument("proposal_id")
+    reject.add_argument("--rejected-by", default="operator")
     reject.add_argument("--reason", default="")
     run = sub.add_parser("run")
     run.add_argument("--slug", required=True)
@@ -841,7 +906,9 @@ def main(argv: list[str] | None = None) -> int:
                 override_circuit_breaker=bool(args.override_circuit_breaker),
             )
         elif args.cmd == "reject":
-            payload = engine.reject(args.proposal_id, reason=args.reason)
+            payload = engine.reject(
+                args.proposal_id, rejected_by=args.rejected_by, reason=args.reason
+            )
         elif args.cmd == "run":
             payload = engine.run(
                 args.slug,
