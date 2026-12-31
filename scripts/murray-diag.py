@@ -73,22 +73,33 @@ PEM_RE = re.compile(
 AUTH_RE = re.compile(r"(?i)(Authorization:\s*)(Bearer|Basic)\s+\S+")
 XML_API_RE = re.compile(r"(?i)<ApiKey>[^<]*</ApiKey>")
 XML_PASS_RE = re.compile(r"(?i)<Password>[^<]*</Password>")
-URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
+URL_CRED_RE = re.compile(
+    r"([a-zA-Z][a-zA-Z0-9+.-]{0,32}://)([^/\s:@]{1,128}):([^/\s@]{1,256})@"
+)
 QUERY_RE = re.compile(
     r"(?i)([?&](?:apikey|api[_-]?key|token|key|secret|password|pass|claim)=)[^&\s]+"
 )
 ASSIGN_RE = re.compile(
-    r"(?i)\b(?!Authorization\b)([A-Z0-9_.-]*(?:password|passwd|pass|secret|api[_-]?key|token|auth|claim|encryption[_-]?key)[A-Z0-9_.-]*)\s*[:=]\s*\S+"
+    r"(?i)\b(?!Authorization\b)([A-Z0-9_.-]{0,48}(?:password|passwd|pass|secret|api[_-]?key|token|auth|claim|encryption[_-]?key)[A-Z0-9_.-]{0,24})\s*[:=]\s*\S+"
 )
 GENERIC_RE = re.compile(
     r"(?i)(password|passwd|pass|secret|api[_-]?key|token|auth|claim|encryption[_-]?key)\s*[:=]\s*\S+"
+)
+HTTP_429_RE = re.compile(r"\b429\b")
+INDEXER_FAILURE_FIELDS = (
+    "mostRecentFailure",
+    "initialFailure",
+    "message",
+    "lastError",
+    "error",
+    "failure",
 )
 ASSERT_RES = (
     re.compile(r"BEGIN [A-Z0-9 ]*PRIVATE KEY"),
     re.compile(r"(?i)<ApiKey>(?!\[REDACTED\])[^<\s][^<]*</ApiKey>"),
     re.compile(r"(?i)<Password>(?!\[REDACTED\])[^<\s][^<]*</Password>"),
     re.compile(r"(?i)Authorization:\s*(?:Bearer|Basic)\s+(?!\[REDACTED\])\S+"),
-    re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]+:(?!\[REDACTED\]@)[^/\s@]+@"),
+    re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]{0,32}://[^/\s:@]{1,128}:(?!\[REDACTED\]@)[^/\s@]{1,256}@"),
     re.compile(
         r"(?i)(?:MEDIA_PASS|PLEX_CLAIM|BACKUP_ENCRYPTION_KEY)\s*[:=]\s*(?!\[REDACTED\])\S+"
     ),
@@ -989,14 +1000,21 @@ def collect_docker(
     }
 
 
+def _row_has_http_429(row: dict[str, Any]) -> bool:
+    for field in INDEXER_FAILURE_FIELDS:
+        value = row.get(field)
+        if value is None or value == "":
+            continue
+        if HTTP_429_RE.search(str(value)):
+            return True
+    return False
+
+
 def _count_indexer_issues(payload: Any) -> dict[str, int]:
     disabled = 0
     http_429 = 0
     backoff = 0
     rows = payload if isinstance(payload, list) else []
-    blob = json.dumps(payload).lower() if payload is not None else ""
-    if "429" in blob:
-        http_429 = blob.count("429")
     for row in rows:
         if not isinstance(row, dict):
             continue
@@ -1004,8 +1022,7 @@ def _count_indexer_issues(payload: Any) -> dict[str, int]:
         if disabled_till:
             disabled += 1
             backoff += 1
-        text = json.dumps(row).lower()
-        if "429" in text:
+        if _row_has_http_429(row):
             http_429 += 1
     return {"disabled": disabled, "http_429": http_429, "backoff": backoff, "total": len(rows)}
 
@@ -1096,7 +1113,11 @@ def collect_arr(ctx: DiagContext, service: str | None) -> dict[str, Any]:
         key = bazarr_api_key(ctx.config_root)
         health = None
         if key:
-            health = http_get(ctx, f"http://{host}:6767/api/system/health?apikey={key}")
+            health = http_get(
+                ctx,
+                f"http://{host}:6767/api/system/health",
+                headers={"X-API-KEY": key},
+            )
         out["bazarr"] = {
             "reachable": bool(root.get("status")),
             "root_status": root.get("status"),
@@ -1289,11 +1310,15 @@ def collect_summary(ctx: DiagContext, service: str | None, tail: int, include_st
         "portal": portal,
     }
     issues = derive_issues(domains)
+    warnings: list[str] = []
+    for block in (os_data, storage, docker):
+        warnings.extend(block.get("warnings") or [])
     container_states = {
         name: {"status": info.get("status"), "health": info.get("health"), "oom_killed": info.get("oom_killed")}
         for name, info in (docker.get("containers") or {}).items()
     }
     return {
+        "warnings": sorted(set(warnings)),
         "os": {
             "pretty_name": (os_data.get("os_release") or {}).get("pretty_name"),
             "kernel": os_data.get("kernel"),
@@ -1383,10 +1408,13 @@ def collect_diagnostics(
         collected["portal"] = collect_portal(ctx)
     if domain == "summary":
         summary = collect_summary(ctx, service, tail, include_stats)
-        payload["summary"] = {k: v for k, v in summary.items() if k != "issues"}
+        payload["summary"] = {k: v for k, v in summary.items() if k not in {"issues", "warnings"}}
         payload["issues"] = summary["issues"]
         collected = {
-            "os": {"failed_units": summary["os"].get("failed_units")},
+            "os": {
+                "failed_units": summary["os"].get("failed_units"),
+                "warnings": summary.get("warnings") or [],
+            },
             "storage": summary["storage"],
             "docker": {"containers": {n: v for n, v in summary["docker"].items()}},
             "arr": summary["arr"],

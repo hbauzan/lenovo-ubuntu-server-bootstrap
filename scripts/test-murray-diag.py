@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -80,6 +81,7 @@ class FakeHost:
         self.ai = root / "ai-kb"
         self.calls: list[list[str]] = []
         self.http_calls: list[str] = []
+        self.http_headers: list[dict[str, str]] = []
         self.timeouts: list[float] = []
         self.max_bytes_seen: list[int] = []
         self.missing_bins: set[str] = set()
@@ -291,8 +293,9 @@ class FakeHost:
         insecure_tls: bool = False,
         max_bytes: int = 65536,
     ) -> dict[str, Any]:
-        del headers, insecure_tls, max_bytes
+        del insecure_tls, max_bytes
         self.http_calls.append(url)
+        self.http_headers.append(dict(headers or {}))
         if "/api/ask" in url:
             raise AssertionError(f"zero-wake violated: {url}")
         body = "{}"
@@ -329,7 +332,7 @@ class FakeHost:
         elif url.endswith("/api/users/admin/check"):
             status = 204
             body = ""
-        elif ":6767/api/system/health" in url:
+        elif url.endswith("/api/system/health") and ":6767" in url:
             body = json.dumps([])
         elif url.endswith("/docs"):
             body = "<html>byparr</html>"
@@ -378,7 +381,7 @@ class MurrayDiagTests(unittest.TestCase):
         self.assertIn("arr", all_payload)
         self.assertIn("media", all_payload)
         self.assertIn("portal", all_payload)
-        self.assertGreaterEqual(all_payload["arr"]["prowlarr"]["indexerstatus"]["http_429"], 1)
+        self.assertEqual(all_payload["arr"]["prowlarr"]["indexerstatus"]["http_429"], 1)
         self.assertEqual(all_payload["arr"]["sonarr"]["queue"]["stuck"], 1)
 
     def test_service_validation_and_tail_clamp(self) -> None:
@@ -450,6 +453,9 @@ class MurrayDiagTests(unittest.TestCase):
         self.assertTrue(payload["ok"])
         self.assertIsNone(payload["os"]["memory"]["ram_total_mib"])
         self.assertIn("docker missing", payload["warnings"])
+        summary = MD.collect_diagnostics(domain="summary", ctx=ctx)
+        self.assertTrue(summary["ok"])
+        self.assertIn("docker missing", summary["warnings"])
 
     def test_cmd_timeout_and_log_truncation_bounds(self) -> None:
         MD.collect_diagnostics(domain="docker", service="sonarr", tail=40, ctx=self.ctx)
@@ -486,6 +492,36 @@ class MurrayDiagTests(unittest.TestCase):
         nested = MD.redact_obj({"log": raw, "items": [MEDIA_PASS]}, self.ctx.secrets)
         blob = json.dumps(nested)
         self.assertNotIn(MEDIA_PASS, blob)
+
+    def test_redact_text_64kib_under_100ms(self) -> None:
+        started = time.perf_counter()
+        MD.redact_text("x" * 65536, [])
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.1, f"redact_text(64KiB) took {elapsed:.4f}s")
+        sample = "https://murray:UrlPasswordLeak44@host/api"
+        self.assertNotIn("UrlPasswordLeak44", MD.redact_text(sample, []))
+
+    def test_indexer_429_counts_once_and_ignores_indexer_id(self) -> None:
+        one = MD._count_indexer_issues([{"indexerId": 1, "mostRecentFailure": "HTTP 429"}])
+        self.assertEqual(one["http_429"], 1)
+        self.assertEqual(one["total"], 1)
+        ident = MD._count_indexer_issues([{"indexerId": 429, "mostRecentFailure": None}])
+        self.assertEqual(ident["http_429"], 0)
+        self.assertEqual(ident["total"], 1)
+
+    def test_bazarr_health_uses_header_not_query_key(self) -> None:
+        MD.collect_diagnostics(domain="arr", ctx=self.ctx)
+        self.assertTrue(self.host.http_calls)
+        self.assertFalse(any(BAZARR_KEY in url for url in self.host.http_calls))
+        self.assertFalse(any("apikey=" in url.lower() for url in self.host.http_calls))
+        health_idx = [
+            idx
+            for idx, url in enumerate(self.host.http_calls)
+            if url.endswith("/api/system/health") and ":6767" in url
+        ]
+        self.assertTrue(health_idx)
+        headers = self.host.http_headers[health_idx[0]]
+        self.assertEqual(headers.get("X-API-KEY"), BAZARR_KEY)
 
 
 if __name__ == "__main__":
