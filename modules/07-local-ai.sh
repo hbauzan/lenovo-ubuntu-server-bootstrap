@@ -193,6 +193,43 @@ deploy_stack_ai_files() {
   fi
 }
 
+# scumm-portal es codigo del borde. --only 07 tiene que refrescar Caddyfiles
+# (y, en 5e, el Workbench) sin tocar la CA del operador en CONFIG_ROOT.
+deploy_scumm_portal() {
+  local owner uid gid
+  owner="$(resolve_owner)"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+  local src_portal="${REPO_ROOT}/stacks/media/scumm-portal"
+  local dst_portal="${STACK_DIR}/scumm-portal"
+
+  if [[ ! -d "${src_portal}" ]]; then
+    die "Falta ${src_portal}."
+  fi
+
+  if is_dry_run; then
+    log_dry "Sincronizaria ${src_portal} -> ${dst_portal} (0755 dirs / 0644 files, owner ${uid}:${gid}). No tocaria ${STACK_DIR}/config/scumm-portal/ (CA/data)."
+    return 0
+  fi
+
+  # Sync in-place: Docker ata el bind-mount al inode de site/ y Caddyfile.*.
+  # Un rm -rf de dst_portal orfanaria el /srv del scumm-portal vivo.
+  install -d -m 0755 -o "${uid}" -g "${gid}" "${STACK_DIR}" "${dst_portal}"
+  cp -a "${src_portal}/." "${dst_portal}/"
+  local rel
+  while IFS= read -r -d '' rel; do
+    rel="${rel#./}"
+    if [[ ! -e "${src_portal}/${rel}" && ! -L "${src_portal}/${rel}" ]]; then
+      rm -rf "${dst_portal:?}/${rel}"
+    fi
+  done < <(cd "${dst_portal}" && find . -mindepth 1 -depth -print0)
+  chown -R "${uid}:${gid}" "${dst_portal}"
+  find "${dst_portal}" -type d -exec chmod 0755 {} +
+  find "${dst_portal}" -type f -exec chmod 0644 {} +
+  log_ok "scumm-portal sincronizado en ${dst_portal} (Caddyfiles + Workbench). CA en ${STACK_DIR}/config/scumm-portal intacta."
+}
+
 deploy_curated_kb() {
   local owner uid gid
   owner="$(resolve_owner)"
@@ -311,6 +348,7 @@ merge_env_ai_defaults() {
 AI_ROOT
 AI_BIND_ADDR
 AI_PORT
+AI_API_SOCK_DIR
 LLM_THREADS
 LLM_THREADS_BATCH
 LLM_CPUS
@@ -748,6 +786,7 @@ main() {
   create_ai_directories
   install_tmpfiles
   deploy_stack_ai_files
+  deploy_scumm_portal
   deploy_curated_kb
   install_kb_runtime
   merge_env_ai_defaults

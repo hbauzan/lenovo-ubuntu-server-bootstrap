@@ -403,8 +403,14 @@ deploy_media_stack_files() {
 
   if is_dry_run; then
     log_dry "Desplegaría docker-compose.yml, docker-compose.lenovo.yml, scumm-portal/, recyclarr.yml y .env en ${STACK_DIR}."
+    log_dry "Crearía /run/murray-llm/api (0755 ${uid}:${gid}) antes de docker compose up, para que el bind-mount de scumm-portal no nazca root:root."
     return 0
   fi
+
+  # /run es tmpfs: un host fresco sin módulo 07 no tiene tmpfiles todavía.
+  # Si Docker crea el mountpoint, queda root-owned y Caddy no lee el socket.
+  install -d -m 0755 -o "${uid}" -g "${gid}" /run/murray-llm/api
+  log_ok "Directorio /run/murray-llm/api listo (${uid}:${gid}) para scumm-portal."
 
   # Actualizar definiciones del stack (respaldo automático si difiere de versión previa)
   local file
@@ -419,13 +425,23 @@ deploy_media_stack_files() {
   log_ok "Plantillas Compose desplegadas en ${STACK_DIR}."
 
   # scumm-portal es código del borde, no config del operador. Cada [1] lo
-  # refresca. La CA queda en CONFIG_ROOT/scumm-portal y este rm no la toca.
+  # refresca in-place: Docker ata el bind-mount al inode de site/ y Caddyfile.*.
+  # La CA queda en CONFIG_ROOT/scumm-portal y este sync no la toca.
   if [[ -d "${src_stack}/scumm-portal" ]]; then
-    rm -rf "${STACK_DIR}/scumm-portal"
-    cp -a "${src_stack}/scumm-portal" "${STACK_DIR}/scumm-portal"
-    chown -R "${uid}:${gid}" "${STACK_DIR}/scumm-portal"
-    find "${STACK_DIR}/scumm-portal" -type d -exec chmod 0755 {} +
-    find "${STACK_DIR}/scumm-portal" -type f -exec chmod 0644 {} +
+    local src_portal="${src_stack}/scumm-portal"
+    local dst_portal="${STACK_DIR}/scumm-portal"
+    install -d -m 0755 -o "${uid}" -g "${gid}" "${STACK_DIR}" "${dst_portal}"
+    cp -a "${src_portal}/." "${dst_portal}/"
+    local rel
+    while IFS= read -r -d '' rel; do
+      rel="${rel#./}"
+      if [[ ! -e "${src_portal}/${rel}" && ! -L "${src_portal}/${rel}" ]]; then
+        rm -rf "${dst_portal:?}/${rel}"
+      fi
+    done < <(cd "${dst_portal}" && find . -mindepth 1 -depth -print0)
+    chown -R "${uid}:${gid}" "${dst_portal}"
+    find "${dst_portal}" -type d -exec chmod 0755 {} +
+    find "${dst_portal}" -type f -exec chmod 0644 {} +
     log_ok "scumm-portal desplegado en ${STACK_DIR}/scumm-portal (Caddyfiles + Workbench)."
   fi
 

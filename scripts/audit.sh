@@ -413,6 +413,70 @@ check_local_ai() {
   fi
 }
 
+# Zero-wake: systemctl + lectura de unit/compose. Nunca curl /api/ask/*
+# (eso activaria murray-ask-api.service y romperia el idle 0 MB).
+check_murray_ask_edge() {
+  if systemctl is-active --quiet murray-llm-wake.socket 2>/dev/null; then
+    emit_check "PASS" "murray-llm-wake.socket" "active"
+  else
+    emit_check "WARN" "murray-llm-wake.socket" "ausente o inactivo (host fresco o modulo 07 pendiente)"
+  fi
+
+  if systemctl is-active --quiet murray-ask-api.socket 2>/dev/null; then
+    emit_check "PASS" "murray-ask-api.socket" "active"
+  else
+    emit_check "WARN" "murray-ask-api.socket" "ausente o inactivo (host fresco o modulo 07 pendiente)"
+  fi
+
+  local api_unit="/etc/systemd/system/murray-ask-api.service"
+  local api_load="" api_active=""
+  if command -v systemctl >/dev/null 2>&1; then
+    api_load="$(systemctl show -p LoadState --value murray-ask-api.service 2>/dev/null || true)"
+    api_active="$(systemctl show -p ActiveState --value murray-ask-api.service 2>/dev/null || true)"
+  fi
+  if [[ -z "${api_load}" || "${api_load}" == "not-found" ]]; then
+    emit_check "WARN" "murray-ask-api runtime" "unit ausente (host fresco o modulo 07 pendiente)"
+  elif [[ "${api_active}" == "failed" ]]; then
+    emit_check "WARN" "murray-ask-api runtime" "unit failed"
+  elif [[ "${api_active}" == "active" ]]; then
+    emit_check "PASS" "murray-ask-api runtime" "activo on-demand"
+  else
+    emit_check "PASS" "murray-ask-api runtime" "inactive (0 MB idle esperado)"
+  fi
+
+  if [[ -f "${api_unit}" ]]; then
+    local inacc
+    inacc="$(grep -E '^InaccessiblePaths=' "${api_unit}" 2>/dev/null || true)"
+    if grep -Fq 'docker.sock' <<<"${inacc}" && grep -Fq '.env' <<<"${inacc}"; then
+      emit_check "PASS" "murray-ask-api sandbox" "InaccessiblePaths incluye docker.sock y .env"
+    else
+      emit_check "FAIL" "murray-ask-api sandbox" "InaccessiblePaths no bloquea docker.sock y .env"
+    fi
+  else
+    emit_check "WARN" "murray-ask-api sandbox" "unit ausente; no se inspecciono InaccessiblePaths"
+  fi
+
+  local compose_file="${STACK_DIR}/docker-compose.yml"
+  if [[ ! -f "${compose_file}" ]]; then
+    emit_check "WARN" "scumm-portal isolation" "No existe ${compose_file}"
+    return 0
+  fi
+
+  local portal_block
+  portal_block="$(awk '
+    /^  scumm-portal:[[:space:]]*(#.*)?$/ { in_svc=1; next }
+    in_svc && (/^  [A-Za-z0-9_-]+:/ || /^[^[:space:]#]/) { exit }
+    in_svc { sub(/#.*$/, ""); print }
+  ' "${compose_file}")"
+  if [[ -z "${portal_block//[[:space:]]/}" ]]; then
+    emit_check "FAIL" "scumm-portal isolation" "bloque scumm-portal ausente en ${compose_file}"
+  elif grep -Eq 'docker\.sock|/run/murray-llm/wake|/run/murray-llm([}:[:space:]"'\'']|$)' <<<"${portal_block}"; then
+    emit_check "FAIL" "scumm-portal isolation" "scumm-portal referencia docker.sock, /run/murray-llm/wake o el directorio padre /run/murray-llm"
+  else
+    emit_check "PASS" "scumm-portal isolation" "sin docker.sock ni /run/murray-llm/wake"
+  fi
+}
+
 check_daily_snapshot() {
   local ai_root status_dir latest now mtime age
   ai_root="$(read_env_var "${ENV_FILE}" "AI_ROOT" "/srv/ai-kb")"
@@ -506,6 +570,7 @@ main() {
 
   printf '\n%s-- Local LLM (murray-llm, 0 MB idle) --%s\n' "${C_BOLD}" "${C_RESET}"
   check_local_ai
+  check_murray_ask_edge
   check_daily_snapshot
   check_murray_ask
 

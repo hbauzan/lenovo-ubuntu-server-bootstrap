@@ -8,6 +8,13 @@
 
 {$PORTAL_DOMAIN} {
 	tls {$ACME_EMAIL}
-	root * /srv
-	file_server
+	handle /api/ask/* {
+		reverse_proxy unix//run/murray-llm/api/http.sock {
+			flush_interval -1
+		}
+	}
+	handle {
+		root * /srv
+		file_server
+	}
 }

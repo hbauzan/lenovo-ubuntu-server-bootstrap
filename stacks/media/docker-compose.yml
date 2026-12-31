@@ -71,6 +71,9 @@ services:
       - ./scumm-portal/site:/srv:ro
       - ${CONFIG_ROOT:-/opt/stacks/media/config}/scumm-portal/data:/data
       - ${CONFIG_ROOT:-/opt/stacks/media/config}/scumm-portal/config:/config
+      # Directorio (no el inode del socket): Caddy proxea /api/ask/* a
+      # unix//run/murray-llm/api/http.sock. Solo esta carpeta entra al borde.
+      - ${AI_API_SOCK_DIR:-/run/murray-llm/api}:/run/murray-llm/api
     ports:
       - "${EDGE_BIND_IP:-0.0.0.0}:80:80"
       - "${EDGE_BIND_IP:-0.0.0.0}:443:443"
