@@ -737,4 +737,46 @@ canvas {
   word-break: break-word;
   overflow-wrap: anywhere;
 }
+.murray-opsbar,
+.murray-diag-panel,
+.murray-demonioeh-arm,
+.murray-tools,
+.murray-tool {
+  flex: 0 0 auto;
+}
+.murray-opsbar,
+.murray-diag-panel,
+.murray-demonioeh-arm {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(2 * var(--u));
+  align-items: center;
+}
+.murray-diag-panel,
+.murray-tool {
+  background: #FFFFFF;
+  color: #000000;
+  border: var(--u) solid #000000;
+  padding: calc(2 * var(--u));
+}
+.murray-tool-title { color: #0055AA; }
+.murray-demonioeh-banner {
+  display: flex;
+  flex-wrap: wrap;
+  gap: calc(2 * var(--u));
+  align-items: center;
+  background: #FF8800;
+  color: #000000;
+  border: var(--u) solid #000000;
+  padding: calc(2 * var(--u));
+}
+.murray-tool pre,
+.murray-diag-panel pre {
+  margin: calc(1 * var(--u)) 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+  background: #FFFFFF;
+  color: #000000;
+}
 

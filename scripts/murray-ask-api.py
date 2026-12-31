@@ -32,6 +32,7 @@ DEFAULT_IDLE_EXIT_SEC = 120
 DEFAULT_SLEEP_EXIT_DELAY = 2.0
 DEFAULT_WAKE_SOCK = "/run/murray-llm/wake/wake.sock"
 DEFAULT_DIAG_SOCK = "/run/murray-llm/diag/diag.sock"
+DEFAULT_DEMONIOEH_SOCK = "/run/murray-llm/demonioeh/exec.sock"
 SD_LISTEN_FD = 3
 METRICS_CACHE_SEC = 2.0
 HWMON_CPU_NAMES = {"coretemp", "k10temp", "zenpower", "acpitz"}
@@ -542,6 +543,7 @@ class AppState:
         sys_root: str = "/sys",
         metrics_cache_sec: float = METRICS_CACHE_SEC,
         diag_sock: str = DEFAULT_DIAG_SOCK,
+        demonioeh_sock: str = DEFAULT_DEMONIOEH_SOCK,
     ):
         self.cfg = MA.Config.from_env()
         self.retriever = MA.Retriever(self.cfg, json_mode=True, lazy_embedder=True)
@@ -556,6 +558,9 @@ class AppState:
         self.llm = MA.LLMClient(self.cfg)
         self.wake = WakeSocketClient(wake_sock)
         self.diag = MA.DiagClient(diag_sock, allow_local_fallback=False)
+        self.demonioeh = MA.DemonioehClient(
+            exec_sock=demonioeh_sock, allow_local_fallback=False
+        )
         self.idle_exit_sec = int(idle_exit_sec)
         self.sleep_exit_delay = float(sleep_exit_delay)
         self.lock = threading.RLock()
@@ -1008,6 +1013,8 @@ def make_handler(state: AppState):
                     self._handle_wake_events()
                 elif path == "/api/ask/diag":
                     self._handle_diag()
+                elif path == "/api/ask/demonioeh/status":
+                    self._handle_demonioeh_status()
                 else:
                     self._send_json(404, {"ok": False, "error": "not_found"})
             except (BrokenPipeError, ConnectionResetError):
@@ -1035,6 +1042,16 @@ def make_handler(state: AppState):
                     self._handle_chat(body)
                 elif path == "/api/ask/handoffs/save":
                     self._handle_handoff_save(body)
+                elif path == "/api/ask/demonioeh/arm":
+                    self._handle_demonioeh_arm(body)
+                elif path == "/api/ask/demonioeh/disarm":
+                    self._handle_demonioeh_disarm(body)
+                elif path == "/api/ask/demonioeh/approve":
+                    self._handle_demonioeh_approve(body)
+                elif path == "/api/ask/demonioeh/reject":
+                    self._handle_demonioeh_reject(body)
+                elif path == "/api/ask/demonioeh/rollback":
+                    self._handle_demonioeh_rollback(body)
                 else:
                     self._send_json(404, {"ok": False, "error": "not_found"})
             except (BrokenPipeError, ConnectionResetError):
@@ -1151,6 +1168,146 @@ def make_handler(state: AppState):
                 self._send_json(503, {"ok": False, "error": "diag_unavailable"})
                 return
             self._send_json(200, payload)
+
+        def _demonioeh_http_code(self, payload: dict[str, Any]) -> int:
+            if payload.get("ok"):
+                return 200
+            err = str(payload.get("error") or "")
+            if err == "demonioeh_disabled":
+                return 403
+            if err == "demonioeh_unavailable":
+                return 503
+            if err in {"proposal_not_found", "backup_not_found", "script_missing"}:
+                return 404
+            if err in {"proposal_not_pending", "script_tampered", "demonioeh_disarmed"}:
+                return 409
+            return 400
+
+        def _call_demonioeh(self, fn_name: str, *args: Any, **kwargs: Any) -> tuple[int, dict[str, Any]]:
+            try:
+                payload = getattr(state.demonioeh, fn_name)(*args, **kwargs)
+            except RuntimeError:
+                return 503, {"ok": False, "error": "demonioeh_unavailable"}
+            if not isinstance(payload, dict):
+                return 503, {"ok": False, "error": "demonioeh_unavailable"}
+            return self._demonioeh_http_code(payload), payload
+
+        def _handle_demonioeh_status(self) -> None:
+            try:
+                payload = state.demonioeh.status()
+            except RuntimeError:
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "available": False,
+                        "enabled": False,
+                        "armed": False,
+                        "mode": "off",
+                    },
+                )
+                return
+            if not isinstance(payload, dict):
+                self._send_json(
+                    200,
+                    {
+                        "ok": True,
+                        "available": False,
+                        "enabled": False,
+                        "armed": False,
+                        "mode": "off",
+                    },
+                )
+                return
+            out = dict(payload)
+            out["available"] = True
+            out.setdefault("ok", True)
+            self._send_json(200, out)
+
+        def _handle_demonioeh_arm(self, body: dict[str, Any]) -> None:
+            mode = str(body.get("mode") or "").strip()
+            if mode not in {"supervised", "unchained"}:
+                self._send_json(400, {"ok": False, "error": "invalid_mode"})
+                return
+            ttl_raw = body.get("ttl_sec", 1800)
+            if isinstance(ttl_raw, bool) or not isinstance(ttl_raw, int):
+                if ttl_raw is None:
+                    ttl_raw = 1800
+                else:
+                    self._send_json(400, {"ok": False, "error": "invalid_ttl_sec"})
+                    return
+            armed_by = body.get("armed_by", "api")
+            if armed_by is None:
+                armed_by = "api"
+            if not isinstance(armed_by, str):
+                self._send_json(400, {"ok": False, "error": "invalid_armed_by"})
+                return
+            code, payload = self._call_demonioeh(
+                "arm", mode, ttl_sec=int(ttl_raw), armed_by=armed_by
+            )
+            self._send_json(code, payload)
+
+        def _handle_demonioeh_disarm(self, body: dict[str, Any]) -> None:
+            reason = body.get("reason", "api")
+            if reason is None:
+                reason = "api"
+            if not isinstance(reason, str):
+                self._send_json(400, {"ok": False, "error": "invalid_reason"})
+                return
+            code, payload = self._call_demonioeh("disarm", reason=reason)
+            self._send_json(code, payload)
+
+        def _handle_demonioeh_approve(self, body: dict[str, Any]) -> None:
+            proposal_id = body.get("proposal_id")
+            if not isinstance(proposal_id, str) or not proposal_id:
+                self._send_json(400, {"ok": False, "error": "invalid_proposal_id"})
+                return
+            approved_by = body.get("approved_by", "api")
+            if approved_by is None:
+                approved_by = "api"
+            if not isinstance(approved_by, str):
+                self._send_json(400, {"ok": False, "error": "invalid_approved_by"})
+                return
+            override = body.get("override_circuit_breaker", False)
+            if override is None:
+                override = False
+            if not isinstance(override, bool):
+                self._send_json(400, {"ok": False, "error": "invalid_override"})
+                return
+            code, payload = self._call_demonioeh(
+                "approve",
+                proposal_id,
+                approved_by=approved_by,
+                override_circuit_breaker=override,
+            )
+            self._send_json(code, payload)
+
+        def _handle_demonioeh_reject(self, body: dict[str, Any]) -> None:
+            proposal_id = body.get("proposal_id")
+            if not isinstance(proposal_id, str) or not proposal_id:
+                self._send_json(400, {"ok": False, "error": "invalid_proposal_id"})
+                return
+            rejected_by = body.get("rejected_by", "api")
+            if rejected_by is None:
+                rejected_by = "api"
+            reason = body.get("reason", "")
+            if reason is None:
+                reason = ""
+            if not isinstance(rejected_by, str) or not isinstance(reason, str):
+                self._send_json(400, {"ok": False, "error": "invalid_reject"})
+                return
+            code, payload = self._call_demonioeh(
+                "reject", proposal_id, rejected_by=rejected_by, reason=reason
+            )
+            self._send_json(code, payload)
+
+        def _handle_demonioeh_rollback(self, body: dict[str, Any]) -> None:
+            run_id = body.get("run_id")
+            if not isinstance(run_id, str) or not run_id:
+                self._send_json(400, {"ok": False, "error": "invalid_run_id"})
+                return
+            code, payload = self._call_demonioeh("rollback", run_id)
+            self._send_json(code, payload)
 
         def _handle_health(self) -> None:
             status = state.safe_status_fast()
@@ -1322,6 +1479,10 @@ def make_handler(state: AppState):
                     return
                 state.sleep_in_progress = True
             try:
+                try:
+                    state.demonioeh.disarm(reason="sleep")
+                except Exception:
+                    pass
                 state.retriever.unload_embedder()
                 try:
                     state.wake.stop()
@@ -1423,7 +1584,29 @@ def make_handler(state: AppState):
             no_rag = self._wants_no_rag(body)
             diag_domain = str(body.get("diag_domain") or "").strip()
             allow_diag_tools = bool(body.get("allow_diag_tools"))
+            allow_demonioeh_tools = bool(body.get("allow_demonioeh_tools"))
+            demonioeh_mode = "off"
+            if allow_demonioeh_tools:
+                try:
+                    live = state.demonioeh.status()
+                except RuntimeError:
+                    live = {}
+                if (
+                    isinstance(live, dict)
+                    and live.get("enabled")
+                    and live.get("armed")
+                    and str(live.get("mode") or "") in {"supervised", "unchained"}
+                ):
+                    demonioeh_mode = str(live.get("mode"))
+                else:
+                    allow_demonioeh_tools = False
+            demonioeh_on = demonioeh_mode in {"supervised", "unchained"}
+            tools_on = bool(allow_diag_tools or demonioeh_on)
+            max_steps = (
+                MA.MAX_DEMONIOEH_TOOL_STEPS if demonioeh_on else MA.MAX_DIAG_TOOL_STEPS
+            )
             diag_context = ""
+            tool_context = ""
             contexts = body.get("contexts")
             context = None
             if isinstance(contexts, list) and contexts:
@@ -1575,6 +1758,8 @@ def make_handler(state: AppState):
                         no_rag=True,
                         diag_tools_enabled=allow_diag_tools,
                         diag_context=diag_context,
+                        demonioeh_mode=demonioeh_mode,
+                        tool_context=tool_context,
                     )
                     citations: list[dict[str, Any]] = []
                     self._sse_event("sources", {"citations": citations})
@@ -1602,6 +1787,8 @@ def make_handler(state: AppState):
                         resume_mode=resume_mode,
                         diag_tools_enabled=allow_diag_tools,
                         diag_context=diag_context,
+                        demonioeh_mode=demonioeh_mode,
+                        tool_context=tool_context,
                     )
                     citations = [
                         {
@@ -1641,7 +1828,7 @@ def make_handler(state: AppState):
                             return
                         first_token_seen.set()
                         pieces.append(delta)
-                        if not allow_diag_tools:
+                        if not tools_on:
                             try:
                                 self._sse_event("token", {"delta": delta})
                             except (BrokenPipeError, ConnectionResetError, OSError):
@@ -1650,45 +1837,160 @@ def make_handler(state: AppState):
                     if cancel_event.is_set():
                         return
                     answer = "".join(pieces)
-                    calls = MA.extract_tool_calls(answer) if allow_diag_tools else []
-                    if not calls or steps >= MA.MAX_DIAG_TOOL_STEPS:
+                    raw_calls = MA.extract_tool_calls(answer) if tools_on else []
+                    calls = []
+                    for item in raw_calls:
+                        tool = item.get("tool")
+                        if tool == "diag" and allow_diag_tools:
+                            calls.append(item)
+                        elif tool == "python_exec" and demonioeh_on:
+                            calls.append(item)
+                    if not calls or steps >= max_steps:
                         break
                     call = calls[0]
                     steps += 1
-                    domain = str(call.get("domain") or "summary")
-                    service = call.get("service")
-                    self._sse_event(
-                        "tool",
-                        {
-                            "kind": "diag",
-                            "phase": "call",
-                            "domain": domain,
-                            "service": service,
-                            "step": steps,
-                        },
-                    )
-                    if cancel_event.is_set():
-                        return
-                    try:
-                        diag_payload = state.diag.query(
-                            domain=domain,
-                            service=None if service in (None, "") else str(service),
-                            tail=int(call.get("tail") or 40),
+                    if call.get("tool") == "python_exec":
+                        slug = str(call.get("slug") or "script")
+                        code = str(call.get("code") or "")
+                        summary = str(call.get("summary") or "")
+                        timeout_sec = call.get("timeout_sec", 60)
+                        if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int):
+                            timeout_sec = 60
+                        targets_raw = call.get("backup_targets")
+                        targets = (
+                            [str(item) for item in targets_raw if isinstance(item, str)]
+                            if isinstance(targets_raw, list)
+                            else []
                         )
-                        diag_context = MA.format_diag_for_prompt(diag_payload)
-                    except (RuntimeError, ValueError, TypeError) as exc:
-                        diag_payload = {"ok": False, "error": str(exc)}
-                        diag_context = MA.format_diag_for_prompt(diag_payload)
-                    self._sse_event(
-                        "tool",
-                        {
-                            "kind": "diag",
-                            "phase": "result",
-                            "domain": domain,
-                            "step": steps,
-                            "payload": diag_payload,
-                        },
-                    )
+                        if demonioeh_mode == "supervised":
+                            try:
+                                proposal = state.demonioeh.propose(
+                                    slug,
+                                    code,
+                                    summary=summary,
+                                    backup_targets=targets,
+                                    timeout_sec=int(timeout_sec),
+                                )
+                            except RuntimeError:
+                                proposal = {"ok": False, "error": "demonioeh_unavailable"}
+                            if not proposal.get("ok"):
+                                self._sse_event(
+                                    "tool",
+                                    {
+                                        "kind": "python_result",
+                                        "phase": "result",
+                                        "step": steps,
+                                        "ok": False,
+                                        "error": proposal.get("error"),
+                                        "detail": proposal.get("detail"),
+                                    },
+                                )
+                                tool_context = MA.format_demonioeh_for_prompt(proposal)
+                            else:
+                                self._sse_event(
+                                    "tool",
+                                    {
+                                        "kind": "python_proposal",
+                                        "phase": "proposal",
+                                        "step": steps,
+                                        "proposal_id": proposal.get("proposal_id"),
+                                        "slug": proposal.get("slug") or slug,
+                                        "summary": proposal.get("summary") or summary,
+                                        "risk": proposal.get("risk"),
+                                        "reasons": proposal.get("reasons") or [],
+                                        "breaker_hits": proposal.get("breaker_hits") or [],
+                                        "backup_targets": proposal.get("backup_targets") or targets,
+                                        "code": code,
+                                        "status": "pending_approval",
+                                    },
+                                )
+                                answer = MA.strip_tool_tags(answer)
+                                if answer:
+                                    self._sse_event("token", {"delta": answer})
+                                session.last_hits = list(packed.get("hits") or hits)
+                                session.last_answer = answer
+                                session.last_question = message
+                                session.history.append({"role": "user", "content": message})
+                                session.history.append({"role": "assistant", "content": answer})
+                                state.sessions.save(session)
+                                self._sse_event(
+                                    "done",
+                                    {
+                                        "session_id": session_id,
+                                        "elapsed_s": round(time.monotonic() - t0, 3),
+                                        "prompt_tokens": packed.get("prompt_tokens"),
+                                        "pending_proposal_id": proposal.get("proposal_id"),
+                                    },
+                                )
+                                return
+                        else:
+                            self._sse_event(
+                                "tool",
+                                {
+                                    "kind": "python_exec",
+                                    "phase": "call",
+                                    "step": steps,
+                                    "slug": slug,
+                                    "summary": summary,
+                                },
+                            )
+                            if cancel_event.is_set():
+                                return
+                            try:
+                                result = state.demonioeh.run(
+                                    slug,
+                                    code,
+                                    summary=summary,
+                                    backup_targets=targets,
+                                    timeout_sec=int(timeout_sec),
+                                )
+                            except RuntimeError:
+                                result = {"ok": False, "error": "demonioeh_unavailable"}
+                            self._sse_event(
+                                "tool",
+                                {
+                                    "kind": "python_result",
+                                    "phase": "result",
+                                    "step": steps,
+                                    "payload": result,
+                                },
+                            )
+                            tool_context = MA.format_demonioeh_for_prompt(result)
+                    else:
+                        domain = str(call.get("domain") or "summary")
+                        service = call.get("service")
+                        self._sse_event(
+                            "tool",
+                            {
+                                "kind": "diag",
+                                "phase": "call",
+                                "domain": domain,
+                                "service": service,
+                                "step": steps,
+                            },
+                        )
+                        if cancel_event.is_set():
+                            return
+                        try:
+                            diag_payload = state.diag.query(
+                                domain=domain,
+                                service=None if service in (None, "") else str(service),
+                                tail=int(call.get("tail") or 40),
+                            )
+                            diag_context = MA.format_diag_for_prompt(diag_payload)
+                        except (RuntimeError, ValueError, TypeError) as exc:
+                            diag_payload = {"ok": False, "error": str(exc)}
+                            diag_context = MA.format_diag_for_prompt(diag_payload)
+                        self._sse_event(
+                            "tool",
+                            {
+                                "kind": "diag",
+                                "phase": "result",
+                                "domain": domain,
+                                "step": steps,
+                                "payload": diag_payload,
+                            },
+                        )
                     packed = builder.build(
                         question=message,
                         concise=concise,
@@ -1697,10 +1999,12 @@ def make_handler(state: AppState):
                         history=session.history,
                         resume_mode=resume_mode,
                         no_rag=no_rag,
-                        diag_tools_enabled=allow_diag_tools and steps < MA.MAX_DIAG_TOOL_STEPS,
+                        diag_tools_enabled=allow_diag_tools and steps < max_steps,
                         diag_context=diag_context,
+                        demonioeh_mode=demonioeh_mode if demonioeh_on and steps < max_steps else "off",
+                        tool_context=tool_context,
                     )
-                if allow_diag_tools:
+                if tools_on:
                     answer = MA.strip_tool_tags(answer)
                     if answer:
                         self._sse_event("token", {"delta": answer})
@@ -1839,6 +2143,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("MURRAY_DIAG_SOCK", DEFAULT_DIAG_SOCK),
     )
     parser.add_argument(
+        "--demonioeh-sock",
+        default=os.environ.get("MURRAY_DEMONIOEH_SOCK", DEFAULT_DEMONIOEH_SOCK),
+    )
+    parser.add_argument(
         "--idle-exit-sec",
         type=int,
         default=int(os.environ.get("API_IDLE_EXIT_SEC", str(DEFAULT_IDLE_EXIT_SEC))),
@@ -1917,6 +2225,7 @@ def main(argv: list[str] | None = None) -> int:
         idle_exit_sec=args.idle_exit_sec,
         sleep_exit_delay=args.sleep_exit_delay,
         diag_sock=args.diag_sock,
+        demonioeh_sock=args.demonioeh_sock,
     )
     handler = make_handler(state)
     owned_unix = None

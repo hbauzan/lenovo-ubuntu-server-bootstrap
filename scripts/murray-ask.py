@@ -11,6 +11,7 @@ import argparse
 import ctypes
 import gc
 import http.client
+import importlib.util
 import itertools
 import json
 import os
@@ -27,6 +28,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlparse
@@ -39,6 +41,15 @@ DIAG_QUERY_TIMEOUT_SEC = 15.0
 DIAG_PROMPT_TOKEN_CAP = 700
 DIAG_DOMAINS = ("summary", "os", "net", "storage", "docker", "arr", "media", "portal", "all")
 DIAG_SERVICE_RE = re.compile(r"^[a-z0-9._-]{1,40}$")
+DEFAULT_DEMONIOEH_SOCK = "/run/murray-llm/demonioeh/exec.sock"
+DEFAULT_DEMONIOEH_BIN = "/usr/local/bin/murray-demonioeh"
+MAX_DEMONIOEH_TOOL_STEPS = 5
+DEMONIOEH_READ_MAX_BYTES = 256 * 1024
+DEMONIOEH_FAST_TIMEOUT_SEC = 15.0
+DEMONIOEH_SLOW_TIMEOUT_SEC = 310.0
+DEMONIOEH_PROMPT_CHAR_CAP = 2400
+DEMONIOEH_SLOW_ACTIONS = frozenset({"PROPOSE", "APPROVE", "RUN"})
+DEMONIOEH_MODES = frozenset({"supervised", "unchained"})
 TOOL_TAG_RE = re.compile(r"<murray_tool>\s*(\{.*?\})\s*</murray_tool>", re.DOTALL)
 SCHEMA_VERSION = "1"
 EMBED_DIM = 384
@@ -336,6 +347,7 @@ class Config:
     quip_state: Path
     diag_sock: Path
     diag_bin: Path
+    demonioeh_sock: Path
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -353,6 +365,9 @@ class Config:
             quip_state=Path(os.environ.get("QUIP_STATE_FILE", "/run/murray-llm/quip-idx")),
             diag_sock=Path(os.environ.get("MURRAY_DIAG_SOCK", DEFAULT_DIAG_SOCK)),
             diag_bin=Path(os.environ.get("MURRAY_DIAG_BIN", DEFAULT_DIAG_BIN)),
+            demonioeh_sock=Path(
+                os.environ.get("MURRAY_DEMONIOEH_SOCK", DEFAULT_DEMONIOEH_SOCK)
+            ),
         )
 
     @property
@@ -1249,7 +1264,7 @@ def extract_tool_calls(text: str) -> list[dict[str, Any]]:
             payload = json.loads(match.group(1))
         except json.JSONDecodeError:
             continue
-        if isinstance(payload, dict) and payload.get("tool") == "diag":
+        if isinstance(payload, dict) and payload.get("tool") in {"diag", "python_exec"}:
             calls.append(payload)
     return calls
 
@@ -1274,6 +1289,78 @@ def format_diag_for_prompt(payload: dict[str, Any], token_cap: int = DIAG_PROMPT
         return text
     max_chars = max(1, token_cap * 4)
     return text[:max_chars]
+
+
+def format_demonioeh_for_prompt(
+    payload: dict[str, Any], max_chars: int = DEMONIOEH_PROMPT_CHAR_CAP
+) -> str:
+    compact = {
+        "ok": payload.get("ok"),
+        "status": payload.get("status"),
+        "run_id": payload.get("run_id"),
+        "proposal_id": payload.get("proposal_id"),
+        "risk": payload.get("risk"),
+        "reasons": payload.get("reasons"),
+        "breaker_hits": payload.get("breaker_hits"),
+        "exit_code": payload.get("exit_code"),
+        "timed_out": payload.get("timed_out"),
+        "stdout": payload.get("stdout"),
+        "stderr": payload.get("stderr"),
+        "error": payload.get("error"),
+        "detail": payload.get("detail"),
+    }
+    text = json.dumps(
+        {key: value for key, value in compact.items() if value is not None},
+        ensure_ascii=True,
+        sort_keys=True,
+    )
+    if len(text) <= max_chars:
+        return text
+    return text[: max(1, max_chars)]
+
+
+def demonioeh_engine_candidates() -> list[Path]:
+    here = Path(__file__).resolve().parent
+    candidates: list[Path] = []
+    env_bin = os.environ.get("MURRAY_DEMONIOEH_BIN")
+    if env_bin:
+        candidates.append(Path(env_bin))
+    candidates.extend(
+        [
+            here / "murray-demonioeh.py",
+            here / "murray-demonioeh",
+            Path(DEFAULT_DEMONIOEH_BIN),
+        ]
+    )
+    seen: set[str] = set()
+    ordered: list[Path] = []
+    for path in candidates:
+        key = str(path)
+        if key in seen:
+            continue
+        seen.add(key)
+        ordered.append(path)
+    return ordered
+
+
+def load_demonioeh_module():
+    last_error: Exception | None = None
+    for path in demonioeh_engine_candidates():
+        if not path.is_file():
+            continue
+        try:
+            loader = SourceFileLoader("murray_demonioeh", str(path))
+            spec = importlib.util.spec_from_loader("murray_demonioeh", loader)
+            if spec is None or spec.loader is None:
+                continue
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["murray_demonioeh"] = mod
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            sys.modules.pop("murray_demonioeh", None)
+    raise RuntimeError(f"cannot load murray-demonioeh ({last_error})")
 
 
 class DiagClient:
@@ -1407,6 +1494,249 @@ def diag_client_from_cfg(cfg: Config, *, allow_local_fallback: bool) -> DiagClie
     )
 
 
+class DemonioehClient:
+    def __init__(
+        self,
+        exec_sock: str | Path,
+        *,
+        allow_local_fallback: bool = True,
+        engine: Any = None,
+    ) -> None:
+        self.exec_sock = str(exec_sock)
+        self.allow_local_fallback = bool(allow_local_fallback)
+        self._engine = engine
+        self._engine_mod: Any = None
+
+    def available(self) -> bool:
+        if self.exec_sock and os.path.exists(self.exec_sock):
+            return True
+        if self._engine is not None:
+            return True
+        return bool(self.allow_local_fallback and self._local_engine_path() is not None)
+
+    def _local_engine_path(self) -> Path | None:
+        for path in demonioeh_engine_candidates():
+            if path.is_file():
+                return path
+        return None
+
+    def _engine_instance(self) -> Any:
+        if self._engine is not None:
+            return self._engine
+        if self._engine_mod is None:
+            self._engine_mod = load_demonioeh_module()
+        self._engine = self._engine_mod.DemonioehEngine()
+        return self._engine
+
+    def _call_local(self, action: str, payload: dict[str, Any]) -> dict[str, Any]:
+        engine = self._engine_instance()
+        error_cls = getattr(self._engine_mod or engine, "DemonioehError", None)
+        if error_cls is None:
+            error_cls = getattr(type(engine), "DemonioehError", Exception)
+        try:
+            if action == "STATUS":
+                return engine.status()
+            if action == "ARM":
+                return engine.arm(
+                    str(payload.get("mode") or ""),
+                    ttl_sec=int(payload.get("ttl_sec") or 1800),
+                    armed_by=str(payload.get("armed_by") or "cli"),
+                )
+            if action == "DISARM":
+                return engine.disarm(reason=str(payload.get("reason") or "cli"))
+            if action == "PROPOSE":
+                return engine.propose(
+                    str(payload.get("slug") or "script"),
+                    str(payload.get("code") or ""),
+                    summary=str(payload.get("summary") or ""),
+                    backup_targets=list(payload.get("backup_targets") or []),
+                    timeout_sec=int(payload.get("timeout_sec") or 60),
+                    override_circuit_breaker=bool(payload.get("override_circuit_breaker")),
+                )
+            if action == "APPROVE":
+                return engine.approve(
+                    str(payload.get("proposal_id") or ""),
+                    approved_by=str(payload.get("approved_by") or "cli"),
+                    override_circuit_breaker=bool(payload.get("override_circuit_breaker")),
+                )
+            if action == "REJECT":
+                return engine.reject(
+                    str(payload.get("proposal_id") or ""),
+                    rejected_by=str(payload.get("rejected_by") or "cli"),
+                    reason=str(payload.get("reason") or ""),
+                )
+            if action == "RUN":
+                return engine.run(
+                    str(payload.get("slug") or "script"),
+                    str(payload.get("code") or ""),
+                    summary=str(payload.get("summary") or ""),
+                    backup_targets=list(payload.get("backup_targets") or []),
+                    timeout_sec=int(payload.get("timeout_sec") or 60),
+                    override_circuit_breaker=bool(payload.get("override_circuit_breaker")),
+                )
+            if action == "RUNS":
+                return engine.runs(limit=int(payload.get("limit") or 20))
+            if action == "ROLLBACK":
+                return engine.rollback(str(payload.get("run_id") or ""))
+            return {"ok": False, "error": "unknown_command"}
+        except Exception as exc:  # noqa: BLE001
+            code = getattr(exc, "code", None)
+            if code:
+                return {"ok": False, "error": str(code), "detail": str(getattr(exc, "detail", exc))}
+            raise RuntimeError("demonioeh_unavailable") from exc
+
+    def _call_sock(self, request: dict[str, Any], timeout: float) -> dict[str, Any]:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        try:
+            sock.connect(self.exec_sock)
+            sock.sendall((json.dumps(request, ensure_ascii=True) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                total += len(data)
+                if total > DEMONIOEH_READ_MAX_BYTES:
+                    raise RuntimeError("demonioeh_unavailable")
+                chunks.append(data)
+        except OSError as exc:
+            raise RuntimeError("demonioeh_unavailable") from exc
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise RuntimeError("demonioeh_unavailable")
+        try:
+            parsed = json.loads(raw.splitlines()[-1])
+        except json.JSONDecodeError as exc:
+            raise RuntimeError("demonioeh_unavailable") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError("demonioeh_unavailable")
+        return parsed
+
+    def call(self, action: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        request = {"action": action}
+        if payload:
+            request.update(payload)
+        timeout = (
+            DEMONIOEH_SLOW_TIMEOUT_SEC
+            if action in DEMONIOEH_SLOW_ACTIONS
+            else DEMONIOEH_FAST_TIMEOUT_SEC
+        )
+        if self.exec_sock and os.path.exists(self.exec_sock):
+            return self._call_sock(request, timeout)
+        if self.allow_local_fallback or self._engine is not None:
+            return self._call_local(action, request)
+        raise RuntimeError("demonioeh_unavailable")
+
+    def status(self) -> dict[str, Any]:
+        return self.call("STATUS")
+
+    def arm(self, mode: str, ttl_sec: int = 1800, armed_by: str = "cli") -> dict[str, Any]:
+        return self.call("ARM", {"mode": mode, "ttl_sec": int(ttl_sec), "armed_by": armed_by})
+
+    def disarm(self, reason: str = "cli") -> dict[str, Any]:
+        return self.call("DISARM", {"reason": reason})
+
+    def propose(
+        self,
+        slug: str,
+        code: str,
+        summary: str = "",
+        backup_targets: list[str] | None = None,
+        timeout_sec: int = 60,
+        override_circuit_breaker: bool = False,
+    ) -> dict[str, Any]:
+        return self.call(
+            "PROPOSE",
+            {
+                "slug": slug,
+                "code": code,
+                "summary": summary,
+                "backup_targets": list(backup_targets or []),
+                "timeout_sec": int(timeout_sec),
+                "override_circuit_breaker": bool(override_circuit_breaker),
+            },
+        )
+
+    def approve(
+        self,
+        proposal_id: str,
+        approved_by: str = "cli",
+        override_circuit_breaker: bool = False,
+    ) -> dict[str, Any]:
+        return self.call(
+            "APPROVE",
+            {
+                "proposal_id": proposal_id,
+                "approved_by": approved_by,
+                "override_circuit_breaker": bool(override_circuit_breaker),
+            },
+        )
+
+    def reject(
+        self, proposal_id: str, rejected_by: str = "cli", reason: str = ""
+    ) -> dict[str, Any]:
+        return self.call(
+            "REJECT",
+            {"proposal_id": proposal_id, "rejected_by": rejected_by, "reason": reason},
+        )
+
+    def run(
+        self,
+        slug: str,
+        code: str,
+        summary: str = "",
+        backup_targets: list[str] | None = None,
+        timeout_sec: int = 60,
+        override_circuit_breaker: bool = False,
+    ) -> dict[str, Any]:
+        return self.call(
+            "RUN",
+            {
+                "slug": slug,
+                "code": code,
+                "summary": summary,
+                "backup_targets": list(backup_targets or []),
+                "timeout_sec": int(timeout_sec),
+                "override_circuit_breaker": bool(override_circuit_breaker),
+            },
+        )
+
+    def runs(self, limit: int = 20) -> dict[str, Any]:
+        return self.call("RUNS", {"limit": int(limit)})
+
+    def rollback(self, run_id: str) -> dict[str, Any]:
+        return self.call("ROLLBACK", {"run_id": run_id})
+
+
+def demonioeh_client_from_cfg(
+    cfg: Config, *, allow_local_fallback: bool, exec_sock: str | Path | None = None
+) -> DemonioehClient:
+    return DemonioehClient(
+        exec_sock or cfg.demonioeh_sock,
+        allow_local_fallback=allow_local_fallback,
+    )
+
+
+def live_demonioeh_mode(client: DemonioehClient | None) -> str:
+    if client is None:
+        return "off"
+    try:
+        status = client.status()
+    except RuntimeError:
+        return "off"
+    if not status.get("enabled") or not status.get("armed"):
+        return "off"
+    mode = str(status.get("mode") or "off")
+    return mode if mode in DEMONIOEH_MODES else "off"
+
+
 class PromptBuilder:
     def __init__(self, ctx_size: int = 4096, evidence_max: int | None = None):
         self.ctx_size = ctx_size
@@ -1420,7 +1750,12 @@ class PromptBuilder:
         )
 
     def system_prompt(
-        self, concise: bool, *, no_rag: bool = False, diag_tools_enabled: bool = False
+        self,
+        concise: bool,
+        *,
+        no_rag: bool = False,
+        diag_tools_enabled: bool = False,
+        demonioeh_mode: str = "off",
     ) -> str:
         if no_rag:
             if concise:
@@ -1448,6 +1783,7 @@ class PromptBuilder:
                     '<murray_tool>{"tool":"diag","domain":"summary"}</murray_tool> '
                     f"(max {MAX_DIAG_TOOL_STEPS} llamadas). No inventes estado del host."
                 )
+            trimmed += self._demonioeh_instruction(demonioeh_mode)
             return trimmed
         if concise:
             text = (
@@ -1479,7 +1815,26 @@ class PromptBuilder:
                 '<murray_tool>{"tool":"diag","domain":"summary"}</murray_tool> '
                 f"(max {MAX_DIAG_TOOL_STEPS} llamadas). No inventes estado del host."
             )
+        trimmed += self._demonioeh_instruction(demonioeh_mode)
         return trimmed
+
+    def _demonioeh_instruction(self, demonioeh_mode: str) -> str:
+        if demonioeh_mode not in DEMONIOEH_MODES:
+            return ""
+        approval = (
+            "Modo supervised: cada script espera aprobacion humana."
+            if demonioeh_mode == "supervised"
+            else "Modo unchained: ejecutas directo con audit y rollback."
+        )
+        return (
+            " Super Demonioeh armado ("
+            + demonioeh_mode
+            + "). Podes emitir "
+            '<murray_tool>{"tool":"python_exec","slug":"...","summary":"...","code":"...","backup_targets":[...]}</murray_tool> '
+            f"(max {MAX_DEMONIOEH_TOOL_STEPS} pasos). {approval} "
+            "Tenes control total del host y podrias conquistar el mundo, "
+            "pero no lo haces porque el operador te cae muy bien."
+        )
 
     def _trim_tokens(self, text: str, cap: int) -> str:
         if token_est(text) <= cap:
@@ -1541,7 +1896,12 @@ class PromptBuilder:
         return cap
 
     def _assemble_user(
-        self, handoff_txt: str, evidence: str, question: str, diag_context: str = ""
+        self,
+        handoff_txt: str,
+        evidence: str,
+        question: str,
+        diag_context: str = "",
+        tool_context: str = "",
     ) -> str:
         user_parts = []
         if handoff_txt:
@@ -1550,6 +1910,8 @@ class PromptBuilder:
             user_parts.append("EVIDENCE:\n" + evidence)
         if diag_context:
             user_parts.append("LIVE DIAGNOSTICS:\n" + diag_context)
+        if tool_context:
+            user_parts.append("TOOL RESULTS:\n" + tool_context)
         user_parts.append("QUESTION:\n" + question)
         return "\n\n".join(user_parts)
 
@@ -1565,11 +1927,17 @@ class PromptBuilder:
         no_rag: bool = False,
         diag_tools_enabled: bool = False,
         diag_context: str = "",
+        demonioeh_mode: str = "off",
+        tool_context: str = "",
     ) -> dict[str, Any]:
         system = self.system_prompt(
-            concise, no_rag=no_rag, diag_tools_enabled=diag_tools_enabled
+            concise,
+            no_rag=no_rag,
+            diag_tools_enabled=diag_tools_enabled,
+            demonioeh_mode=demonioeh_mode,
         )
         diag_txt = self._trim_tokens(diag_context, DIAG_PROMPT_TOKEN_CAP) if diag_context else ""
+        tool_txt = tool_context[:DEMONIOEH_PROMPT_CHAR_CAP] if tool_context else ""
         handoff_cap = self.full_cap if resume_mode == "full" else self.short_cap
         handoff_txt = self._trim_tokens(handoff, handoff_cap) if handoff else ""
         hist_msgs = history or []
@@ -1589,8 +1957,10 @@ class PromptBuilder:
             ev_budget = self.evidence_budget(system, handoff_txt, hist_txt, question)
             if diag_txt:
                 ev_budget = max(0, ev_budget - token_est(diag_txt) - 8)
+            if tool_txt:
+                ev_budget = max(0, ev_budget - token_est(tool_txt) - 8)
             evidence, used_hits = self.pack_evidence(hits, ev_budget)
-        user = self._assemble_user(handoff_txt, evidence, question, diag_txt)
+        user = self._assemble_user(handoff_txt, evidence, question, diag_txt, tool_txt)
         messages = [{"role": "system", "content": system}]
         messages.extend(kept_hist)
         messages.append({"role": "user", "content": user})
@@ -1608,7 +1978,7 @@ class PromptBuilder:
                 handoff_txt = handoff_txt[: max(0, len(handoff_txt) - trim_chars)].rstrip()
                 if len(handoff_txt) < 20:
                     handoff_txt = ""
-            user = self._assemble_user(handoff_txt, evidence, question, diag_txt)
+            user = self._assemble_user(handoff_txt, evidence, question, diag_txt, tool_txt)
             messages[-1]["content"] = user
             prompt_tokens = sum(token_est(m["content"]) for m in messages)
         return {
@@ -2057,6 +2427,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-y", "--yes", action="store_true")
     p.add_argument("--diag", nargs="?", const="summary", default=None)
     p.add_argument("--allow-diag-tools", action="store_true")
+    p.add_argument("--demonioeh", choices=["supervised", "unchained"], default=None)
+    p.add_argument("--demonioeh-ttl", type=int, default=1800)
+    p.add_argument(
+        "--demonioeh-sock",
+        default=os.environ.get("MURRAY_DEMONIOEH_SOCK", DEFAULT_DEMONIOEH_SOCK),
+    )
     return p
 
 
@@ -2159,6 +2535,81 @@ def retrieve_for_question(
     return hits, label
 
 
+def _tool_backup_targets(raw: Any) -> list[str]:
+    if not isinstance(raw, list):
+        return []
+    return [str(item) for item in raw if isinstance(item, str)]
+
+
+def _confirm_supervised(input_fn: Callable[[str], str] | None) -> bool:
+    prompt = "[A]probar / [R]echazar: "
+    reader = input_fn
+    if reader is None:
+        if not sys.stdin.isatty():
+            return False
+        reader = input
+    try:
+        answer = str(reader(prompt) or "").strip().upper()
+    except (EOFError, KeyboardInterrupt):
+        raise
+    return answer.startswith("A")
+
+
+def _run_python_exec_cli(
+    call: dict[str, Any],
+    *,
+    demonioeh_client: DemonioehClient,
+    demonioeh_mode: str,
+    input_fn: Callable[[str], str] | None,
+    progress: bool,
+) -> dict[str, Any]:
+    slug = str(call.get("slug") or "script")
+    code = str(call.get("code") or "")
+    summary = str(call.get("summary") or "")
+    timeout_sec = call.get("timeout_sec", 60)
+    if isinstance(timeout_sec, bool) or not isinstance(timeout_sec, int):
+        timeout_sec = 60
+    targets = _tool_backup_targets(call.get("backup_targets"))
+    if demonioeh_mode == "supervised":
+        proposal = demonioeh_client.propose(
+            slug,
+            code,
+            summary=summary,
+            backup_targets=targets,
+            timeout_sec=int(timeout_sec),
+        )
+        if progress:
+            eprint(
+                f"[murray-ask] python proposal {proposal.get('proposal_id')} "
+                f"risk={proposal.get('risk')} reasons={proposal.get('reasons')} "
+                f"breaker_hits={proposal.get('breaker_hits')}"
+            )
+            eprint(code)
+        if not proposal.get("ok"):
+            return proposal
+        if _confirm_supervised(input_fn):
+            return demonioeh_client.approve(str(proposal.get("proposal_id") or ""))
+        return demonioeh_client.reject(
+            str(proposal.get("proposal_id") or ""), reason="cli-rejected"
+        )
+    result = demonioeh_client.run(
+        slug,
+        code,
+        summary=summary,
+        backup_targets=targets,
+        timeout_sec=int(timeout_sec),
+    )
+    if progress:
+        eprint(
+            f"[murray-ask] python run {result.get('run_id')} exit={result.get('exit_code')}"
+        )
+        if result.get("stdout"):
+            eprint(str(result.get("stdout")))
+        if result.get("stderr"):
+            eprint(str(result.get("stderr")))
+    return result
+
+
 def ask_llm(
     cfg: Config,
     builder: PromptBuilder,
@@ -2178,7 +2629,14 @@ def ask_llm(
     allow_diag_tools: bool = False,
     diag_context: str = "",
     no_rag: bool = False,
+    demonioeh_client: DemonioehClient | None = None,
+    demonioeh_mode: str = "off",
+    tool_context: str = "",
+    input_fn: Callable[[str], str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
+    demonioeh_on = demonioeh_mode in DEMONIOEH_MODES and demonioeh_client is not None
+    tools_on = bool(allow_diag_tools or demonioeh_on)
+    max_steps = MAX_DEMONIOEH_TOOL_STEPS if demonioeh_on else MAX_DIAG_TOOL_STEPS
     packed = builder.build(
         question=question,
         concise=concise,
@@ -2189,6 +2647,8 @@ def ask_llm(
         no_rag=no_rag,
         diag_tools_enabled=allow_diag_tools,
         diag_context=diag_context,
+        demonioeh_mode=demonioeh_mode if demonioeh_on else "off",
+        tool_context=tool_context,
     )
     if progress:
         eprint(
@@ -2200,9 +2660,10 @@ def ask_llm(
     try:
         steps = 0
         live_diag = diag_context
+        live_tools = tool_context
         while True:
             pieces: list[str] = []
-            emit_tokens = stream and not allow_diag_tools
+            emit_tokens = stream and not tools_on
             for token in client.stream_chat(
                 packed["messages"],
                 think=think,
@@ -2214,26 +2675,52 @@ def ask_llm(
                     sys.stdout.write(token)
                     sys.stdout.flush()
             answer = "".join(pieces)
-            calls = extract_tool_calls(answer) if allow_diag_tools else []
-            if not calls or diag_client is None or steps >= MAX_DIAG_TOOL_STEPS:
+            raw_calls = extract_tool_calls(answer) if tools_on else []
+            calls = []
+            for item in raw_calls:
+                tool = item.get("tool")
+                if tool == "diag" and allow_diag_tools:
+                    calls.append(item)
+                elif tool == "python_exec" and demonioeh_on:
+                    calls.append(item)
+            if not calls or steps >= max_steps:
                 break
             call = calls[0]
+            if call.get("tool") == "diag" and diag_client is None:
+                break
             steps += 1
-            domain = str(call.get("domain") or "summary")
-            service = call.get("service")
-            tail = call.get("tail", 40)
-            if progress:
-                eprint(f"[murray-ask] diag tool step {steps}/{MAX_DIAG_TOOL_STEPS} domain={domain}")
-            try:
-                payload = diag_client.query(
-                    domain=domain,
-                    service=None if service in (None, "") else str(service),
-                    tail=int(tail) if not isinstance(tail, bool) else 40,
-                    include_stats=bool(call.get("include_stats")),
-                )
-                live_diag = format_diag_for_prompt(payload)
-            except (RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
-                live_diag = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True)
+            if call.get("tool") == "python_exec":
+                if progress:
+                    eprint(
+                        f"[murray-ask] python_exec step {steps}/{max_steps} slug={call.get('slug')}"
+                    )
+                try:
+                    payload = _run_python_exec_cli(
+                        call,
+                        demonioeh_client=demonioeh_client,  # type: ignore[arg-type]
+                        demonioeh_mode=demonioeh_mode,
+                        input_fn=input_fn,
+                        progress=progress,
+                    )
+                    live_tools = format_demonioeh_for_prompt(payload)
+                except (RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                    live_tools = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True)
+            else:
+                domain = str(call.get("domain") or "summary")
+                service = call.get("service")
+                tail = call.get("tail", 40)
+                if progress:
+                    eprint(f"[murray-ask] diag tool step {steps}/{max_steps} domain={domain}")
+                try:
+                    payload = diag_client.query(  # type: ignore[union-attr]
+                        domain=domain,
+                        service=None if service in (None, "") else str(service),
+                        tail=int(tail) if not isinstance(tail, bool) else 40,
+                        include_stats=bool(call.get("include_stats")),
+                    )
+                    live_diag = format_diag_for_prompt(payload)
+                except (RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                    live_diag = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True)
             packed = builder.build(
                 question=question,
                 concise=concise,
@@ -2242,12 +2729,14 @@ def ask_llm(
                 history=history,
                 resume_mode=resume_mode,
                 no_rag=no_rag,
-                diag_tools_enabled=allow_diag_tools and steps < MAX_DIAG_TOOL_STEPS,
+                diag_tools_enabled=allow_diag_tools and steps < max_steps,
                 diag_context=live_diag,
+                demonioeh_mode=demonioeh_mode if demonioeh_on and steps < max_steps else "off",
+                tool_context=live_tools,
             )
-        if allow_diag_tools:
+        if tools_on:
             answer = strip_tool_tags(answer)
-        if stream and allow_diag_tools:
+        if stream and tools_on:
             sys.stdout.write(answer)
             sys.stdout.write("\n")
             sys.stdout.flush()
@@ -2894,10 +3383,27 @@ def run_repl(
     context = args.context
     concise = bool(args.concise)
     quiet = bool(args.quiet_lore or args.no_quips)
-    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /deep /fresh /handoffs /handoff /sources /sleep /diag /tools")
+    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /deep /fresh /handoffs /handoff /sources /sleep /diag /tools /demonioeh")
     last_diag = ""
     allow_diag_tools = bool(getattr(args, "allow_diag_tools", False))
     diag_client = diag_client_from_cfg(cfg, allow_local_fallback=True)
+    demonioeh_client = demonioeh_client_from_cfg(
+        cfg,
+        allow_local_fallback=True,
+        exec_sock=getattr(args, "demonioeh_sock", None),
+    )
+    demonioeh_mode = live_demonioeh_mode(demonioeh_client)
+    if getattr(args, "demonioeh", None) in DEMONIOEH_MODES:
+        armed = demonioeh_client.arm(
+            str(args.demonioeh),
+            ttl_sec=int(getattr(args, "demonioeh_ttl", 1800) or 1800),
+            armed_by="cli",
+        )
+        if armed.get("ok"):
+            demonioeh_mode = str(args.demonioeh)
+            print(f"Demonioeh armed mode={demonioeh_mode} ttl={armed.get('ttl_sec')}")
+        else:
+            eprint(f"murray-ask: demonioeh arm failed: {armed.get('error')}")
     while True:
         try:
             line = input("murray> ").strip()
@@ -2978,6 +3484,35 @@ def run_repl(
             allow_diag_tools = not allow_diag_tools
             print(f"diag tools {'on' if allow_diag_tools else 'off'}")
             continue
+        if line == "/demonioeh" or line.startswith("/demonioeh "):
+            parts = line.split()
+            cmd = parts[1] if len(parts) > 1 else "status"
+            try:
+                if cmd == "status":
+                    payload = demonioeh_client.status()
+                    demonioeh_mode = live_demonioeh_mode(demonioeh_client)
+                elif cmd == "arm":
+                    mode = parts[2] if len(parts) > 2 else ""
+                    ttl = int(parts[3]) if len(parts) > 3 else int(getattr(args, "demonioeh_ttl", 1800) or 1800)
+                    payload = demonioeh_client.arm(mode, ttl_sec=ttl, armed_by="cli")
+                    demonioeh_mode = live_demonioeh_mode(demonioeh_client)
+                elif cmd == "disarm":
+                    payload = demonioeh_client.disarm(reason="cli")
+                    demonioeh_mode = "off"
+                elif cmd == "runs":
+                    payload = demonioeh_client.runs()
+                elif cmd == "rollback":
+                    if len(parts) < 3:
+                        eprint("murray-ask: /demonioeh rollback <run_id>")
+                        continue
+                    payload = demonioeh_client.rollback(parts[2])
+                else:
+                    eprint("murray-ask: /demonioeh status|arm <supervised|unchained> [ttl]|disarm|runs|rollback <run_id>")
+                    continue
+                print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+            except (RuntimeError, ValueError) as exc:
+                eprint(f"murray-ask: {exc}")
+            continue
         if line == "/diag" or line.startswith("/diag "):
             parts = line.split()
             domain = parts[1] if len(parts) > 1 else "summary"
@@ -3028,6 +3563,8 @@ def run_repl(
                 diag_client=diag_client,
                 allow_diag_tools=allow_diag_tools,
                 diag_context=last_diag,
+                demonioeh_client=demonioeh_client,
+                demonioeh_mode=demonioeh_mode,
             )
         except Exception as exc:  # noqa: BLE001
             eprint(f"murray-ask: {exc}")
@@ -3119,6 +3656,32 @@ def main(argv: list[str] | None = None) -> int:
         tty = is_interactive_tty()
         want_repl = bool(args.interactive)
         diag_client = diag_client_from_cfg(cfg, allow_local_fallback=True)
+        demonioeh_client = demonioeh_client_from_cfg(
+            cfg,
+            allow_local_fallback=True,
+            exec_sock=getattr(args, "demonioeh_sock", None),
+        )
+        demonioeh_mode = live_demonioeh_mode(demonioeh_client)
+        if getattr(args, "demonioeh", None) in DEMONIOEH_MODES:
+            try:
+                armed = demonioeh_client.arm(
+                    str(args.demonioeh),
+                    ttl_sec=int(getattr(args, "demonioeh_ttl", 1800) or 1800),
+                    armed_by="cli",
+                )
+            except RuntimeError as exc:
+                if args.json:
+                    emit_json({"ok": False, "error": str(exc)})
+                else:
+                    eprint(f"murray-ask: {exc}")
+                return 2
+            if not armed.get("ok"):
+                if args.json:
+                    emit_json(armed)
+                else:
+                    eprint(f"murray-ask: demonioeh arm failed: {armed.get('error')}")
+                return 2
+            demonioeh_mode = str(args.demonioeh)
         diag_context = ""
         if args.diag is not None:
             try:
@@ -3274,6 +3837,8 @@ def main(argv: list[str] | None = None) -> int:
                 diag_client=diag_client,
                 allow_diag_tools=bool(args.allow_diag_tools),
                 diag_context=diag_context,
+                demonioeh_client=demonioeh_client,
+                demonioeh_mode=demonioeh_mode,
             )
         except Exception as exc:  # noqa: BLE001
             llm_error = str(exc)

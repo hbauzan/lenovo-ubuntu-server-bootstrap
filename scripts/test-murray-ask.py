@@ -1782,6 +1782,221 @@ raise SystemExit(0)
         self.assertEqual(len(queries), 3)
         self.assertEqual(queries, ["os", "os", "os"])
 
+    def _enable_demonioeh_env(self) -> dict[str, str]:
+        run_dir = self.fx.root / "dem-run"
+        state_dir = self.fx.root / "dem-state"
+        env_file = self.fx.root / "dem.env"
+        run_dir.mkdir(exist_ok=True)
+        state_dir.mkdir(exist_ok=True)
+        env_file.write_text("LLM_DEMONIOEH_ENABLED=1\n", encoding="utf-8")
+        return {
+            "MURRAY_DEMONIOEH_RUN_DIR": str(run_dir),
+            "MURRAY_DEMONIOEH_STATE_DIR": str(state_dir),
+            "ENV_FILE": str(env_file),
+            "MURRAY_DEMONIOEH_SOCK": str(self.fx.root / "missing-exec.sock"),
+            "MURRAY_DEMONIOEH_PYTHON": sys.executable,
+        }
+
+    def test_extract_python_exec_tool_calls_keeps_diag(self) -> None:
+        text = (
+            'x <murray_tool>{"tool":"diag","domain":"os"}</murray_tool> '
+            '<murray_tool>{"tool":"python_exec","slug":"hello","code":"print(1)\\n","summary":"s"}</murray_tool>'
+        )
+        calls = MA.extract_tool_calls(text)
+        self.assertEqual([c["tool"] for c in calls], ["diag", "python_exec"])
+        self.assertEqual(calls[1]["slug"], "hello")
+        prompt = MA.format_demonioeh_for_prompt(
+            {"ok": True, "status": "executed", "run_id": "abc123", "stdout": "ok", "exit_code": 0}
+        )
+        self.assertIn("abc123", prompt)
+        self.assertLessEqual(len(prompt), 2400)
+
+    def test_demonioeh_client_local_fallback_status_arm(self) -> None:
+        env = self._enable_demonioeh_env()
+        with mock.patch.dict(os.environ, env, clear=False):
+            client = MA.DemonioehClient(
+                env["MURRAY_DEMONIOEH_SOCK"], allow_local_fallback=True
+            )
+            status = client.status()
+            self.assertTrue(status["ok"])
+            self.assertTrue(status["enabled"])
+            self.assertFalse(status["armed"])
+            armed = client.arm("supervised", ttl_sec=120, armed_by="cli")
+            self.assertTrue(armed["ok"])
+            self.assertEqual(armed["mode"], "supervised")
+            live = MA.live_demonioeh_mode(client)
+            self.assertEqual(live, "supervised")
+            client.disarm(reason="cli")
+            self.assertEqual(MA.live_demonioeh_mode(client), "off")
+
+        blocked = MA.DemonioehClient(
+            str(self.fx.root / "no-sock"), allow_local_fallback=False
+        )
+        with self.assertRaises(RuntimeError) as ctx:
+            blocked.status()
+        self.assertIn("demonioeh_unavailable", str(ctx.exception))
+
+    def test_supervised_loop_approve_and_reject(self) -> None:
+        env = self._enable_demonioeh_env()
+        cfg = self.fx.cfg()
+        builder = MA.PromptBuilder(4096)
+        code = "print('demonioeh-ok')\n"
+        tool = (
+            '<murray_tool>{"tool":"python_exec","slug":"hello","summary":"safe","code":'
+            + json.dumps(code)
+            + "}</murray_tool>"
+        )
+
+        class FakeLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def stream_chat(self, messages, *, think, profile, max_tokens, cancel_event=None):
+                self.calls += 1
+                if self.calls == 1:
+                    yield tool
+                else:
+                    yield "aprobado"
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            client = MA.DemonioehClient(env["MURRAY_DEMONIOEH_SOCK"], allow_local_fallback=True)
+            client.arm("supervised", ttl_sec=120)
+            answer, packed = MA.ask_llm(
+                cfg,
+                builder,
+                FakeLLM(),  # type: ignore[arg-type]
+                question="corre el script",
+                concise=True,
+                think=False,
+                profile="normal",
+                hits=[],
+                handoff="",
+                history=[],
+                resume_mode="short",
+                stream=False,
+                demonioeh_client=client,
+                demonioeh_mode="supervised",
+                input_fn=lambda _prompt: "A",
+            )
+            self.assertEqual(answer, "aprobado")
+            self.assertIn("TOOL RESULTS:", packed["messages"][-1]["content"])
+            self.assertIn("conquistar el mundo", packed["messages"][0]["content"])
+
+            class FakeLLMReject(FakeLLM):
+                def stream_chat(self, messages, *, think, profile, max_tokens, cancel_event=None):
+                    self.calls += 1
+                    if self.calls == 1:
+                        yield tool
+                    else:
+                        yield "rechazado"
+
+            answer, _packed = MA.ask_llm(
+                cfg,
+                builder,
+                FakeLLMReject(),  # type: ignore[arg-type]
+                question="no lo corras",
+                concise=True,
+                think=False,
+                profile="normal",
+                hits=[],
+                handoff="",
+                history=[],
+                resume_mode="short",
+                stream=False,
+                demonioeh_client=client,
+                demonioeh_mode="supervised",
+                input_fn=lambda _prompt: "R",
+            )
+            self.assertEqual(answer, "rechazado")
+
+    def test_unchained_loop_multistep(self) -> None:
+        env = self._enable_demonioeh_env()
+        cfg = self.fx.cfg()
+        builder = MA.PromptBuilder(4096)
+        tool = '<murray_tool>{"tool":"python_exec","slug":"hello","code":"print(\'u-ok\')\\n"}</murray_tool>'
+
+        class FakeLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def stream_chat(self, messages, *, think, profile, max_tokens, cancel_event=None):
+                self.calls += 1
+                if self.calls <= 2:
+                    yield tool
+                else:
+                    yield "listo-unchained"
+
+        with mock.patch.dict(os.environ, env, clear=False):
+            client = MA.DemonioehClient(env["MURRAY_DEMONIOEH_SOCK"], allow_local_fallback=True)
+            client.arm("unchained", ttl_sec=120)
+            answer, packed = MA.ask_llm(
+                cfg,
+                builder,
+                FakeLLM(),  # type: ignore[arg-type]
+                question="itera",
+                concise=True,
+                think=False,
+                profile="normal",
+                hits=[],
+                handoff="",
+                history=[],
+                resume_mode="short",
+                stream=False,
+                demonioeh_client=client,
+                demonioeh_mode="unchained",
+            )
+            self.assertEqual(answer, "listo-unchained")
+            self.assertIn("u-ok", packed["messages"][-1]["content"])
+
+    def test_repl_demonioeh_status_arm_disarm(self) -> None:
+        env = self._enable_demonioeh_env()
+        with mock.patch.dict(os.environ, {**self.fx.env, **env}, clear=False):
+            cfg = MA.Config.from_env()
+            retriever = MA.Retriever(cfg, json_mode=True, lazy_embedder=True)
+            store = MA.HandoffStore(cfg.handoffs_dir)
+            builder = MA.PromptBuilder(4096)
+            client = MA.LLMClient(cfg)
+            quips = MA.QuipRotator(
+                cfg.quip_state, fallback_state_file=cfg.sessions_dir / ".quip-idx"
+            )
+            sessions = MA.SessionStore(cfg.sessions_dir)
+            state = MA.SessionState(session_id="repl-demonioeh")
+            args = argparse.Namespace(
+                resume="none",
+                context=None,
+                concise=True,
+                quiet_lore=True,
+                no_quips=True,
+                status_date=None,
+                fresh=False,
+                solo=False,
+                think=False,
+                show_sources=False,
+                allow_diag_tools=False,
+                demonioeh=None,
+                demonioeh_ttl=1800,
+                demonioeh_sock=env["MURRAY_DEMONIOEH_SOCK"],
+            )
+            lines = iter(
+                [
+                    "/demonioeh status",
+                    "/demonioeh arm supervised 120",
+                    "/demonioeh runs",
+                    "/demonioeh disarm",
+                    "/quit",
+                ]
+            )
+            buf = io.StringIO()
+            with mock.patch("builtins.input", side_effect=lambda *_a, **_k: next(lines)):
+                with mock.patch("sys.stdout", buf):
+                    rc = MA.run_repl(
+                        cfg, args, retriever, store, builder, client, quips, sessions, state
+                    )
+            self.assertEqual(rc, 0)
+            out = buf.getvalue()
+            self.assertIn('"armed": false', out)
+            self.assertIn('"mode": "supervised"', out)
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(MurrayAskTests)

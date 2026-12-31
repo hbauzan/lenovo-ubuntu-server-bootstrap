@@ -613,6 +613,158 @@ class MockDiag:
                 pass
 
 
+class MockDemonioeh:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.requests: list[dict] = []
+        self.enabled = True
+        self.armed = False
+        self.mode = "off"
+        self.ttl = 0
+        self.pending: dict[str, dict] = {}
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(self.path)
+        sock.listen(8)
+        sock.settimeout(0.2)
+        self._sock = sock
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                line = raw.decode("utf-8", errors="replace").strip()
+                payload = json.loads(line) if line else {}
+                self.requests.append(payload)
+                conn.sendall((json.dumps(self._dispatch(payload)) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _dispatch(self, payload: dict) -> dict:
+        action = str(payload.get("action") or "")
+        if action == "STATUS":
+            return {
+                "ok": True,
+                "enabled": self.enabled,
+                "armed": self.armed,
+                "mode": self.mode if self.armed else "off",
+                "ttl_remaining_sec": self.ttl if self.armed else 0,
+            }
+        if not self.enabled and action not in {"DISARM"}:
+            return {"ok": False, "error": "demonioeh_disabled"}
+        if action == "ARM":
+            self.armed = True
+            self.mode = str(payload.get("mode") or "supervised")
+            self.ttl = int(payload.get("ttl_sec") or 1800)
+            return {
+                "ok": True,
+                "armed": True,
+                "enabled": True,
+                "mode": self.mode,
+                "ttl_sec": self.ttl,
+            }
+        if action == "DISARM":
+            self.armed = False
+            self.mode = "off"
+            self.ttl = 0
+            return {"ok": True, "armed": False, "mode": "off"}
+        if action == "PROPOSE":
+            if not self.armed:
+                return {"ok": False, "error": "demonioeh_disarmed"}
+            proposal_id = "p-abc123def456"
+            proposal = {
+                "ok": True,
+                "status": "pending_approval",
+                "proposal_id": proposal_id,
+                "slug": payload.get("slug") or "script",
+                "summary": payload.get("summary") or "",
+                "risk": "low",
+                "reasons": [],
+                "breaker_hits": [],
+                "backup_targets": payload.get("backup_targets") or [],
+                "code": payload.get("code") or "",
+            }
+            self.pending[proposal_id] = proposal
+            return proposal
+        if action == "APPROVE":
+            proposal_id = str(payload.get("proposal_id") or "")
+            if proposal_id not in self.pending:
+                return {"ok": False, "error": "proposal_not_found"}
+            return {
+                "ok": True,
+                "status": "executed",
+                "proposal_id": proposal_id,
+                "run_id": "runabc123",
+                "exit_code": 0,
+                "stdout": "approved-ok\n",
+                "stderr": "",
+                "backup_targets": self.pending[proposal_id].get("backup_targets") or [],
+            }
+        if action == "REJECT":
+            proposal_id = str(payload.get("proposal_id") or "")
+            if proposal_id not in self.pending:
+                return {"ok": False, "error": "proposal_not_found"}
+            return {"ok": True, "status": "rejected", "proposal_id": proposal_id}
+        if action == "RUN":
+            if not self.armed:
+                return {"ok": False, "error": "demonioeh_disarmed"}
+            return {
+                "ok": True,
+                "status": "executed",
+                "run_id": "runxyz789",
+                "slug": payload.get("slug") or "script",
+                "exit_code": 0,
+                "stdout": "unchained-ok\n",
+                "stderr": "",
+                "timed_out": False,
+            }
+        if action == "ROLLBACK":
+            return {"ok": True, "run_id": payload.get("run_id"), "restored": []}
+        if action == "RUNS":
+            return {"ok": True, "runs": [], "pending": []}
+        return {"ok": False, "error": "forbidden_request"}
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+        if os.path.exists(self.path):
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+
 class APIFixture:
     def __init__(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="murray-api-")
@@ -660,9 +812,11 @@ class APIFixture:
         self.http_sock = str(self.root / "http.sock")
         self.wake_sock = str(self.root / "wake.sock")
         self.diag_sock = str(self.root / "diag.sock")
+        self.demonioeh_sock = str(self.root / "exec.sock")
         self.llm = MockLLM()
         self.wake = MockWake(self.wake_sock, self.llm)
         self.diag = MockDiag(self.diag_sock)
+        self.demonioeh = MockDemonioeh(self.demonioeh_sock)
         self.state: API.AppState | None = None
         self.server = None
         self.thread: threading.Thread | None = None
@@ -689,6 +843,7 @@ class APIFixture:
         self.llm.start()
         self.wake.start()
         self.diag.start()
+        self.demonioeh.start()
         for key, value in self.env().items():
             self._old_env[key] = os.environ.get(key)
             os.environ[key] = value
@@ -697,6 +852,7 @@ class APIFixture:
             idle_exit_sec=idle_exit_sec,
             sleep_exit_delay=sleep_exit_delay,
             diag_sock=self.diag_sock,
+            demonioeh_sock=self.demonioeh_sock,
         )
         handler = API.make_handler(self.state)
         server, _owned = API.create_server(
@@ -727,6 +883,7 @@ class APIFixture:
         self.wake.stop()
         self.llm.stop()
         self.diag.stop()
+        self.demonioeh.stop()
         for key, old in self._old_env.items():
             if old is None:
                 os.environ.pop(key, None)
@@ -1556,6 +1713,207 @@ class MurrayAskAPITests(unittest.TestCase):
             if name == "tool" and payload.get("phase") == "call"
         ]
         self.assertEqual(len(calls), 3)
+
+    def test_demonioeh_status_degraded_active_and_csrf(self) -> None:
+        before = list(self.fx.wake.commands)
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/demonioeh/status")
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertTrue(payload["available"])
+        self.assertTrue(payload["enabled"])
+        self.assertFalse(payload["armed"])
+        self.assertEqual(self.fx.wake.commands, before)
+        self.assertFalse(self.fx.llm.healthy)
+
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "supervised", "ttl_sec": 120},
+            headers={"Origin": "https://evil.example", "Host": "localhost"},
+        )
+        self.assertEqual(status, 403)
+
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "nope"},
+        )
+        self.assertEqual(status, 400)
+
+        self.fx.demonioeh.enabled = False
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "supervised"},
+        )
+        self.assertEqual(status, 403)
+        self.assertEqual(json.loads(body.decode("utf-8"))["error"], "demonioeh_disabled")
+        self.fx.demonioeh.enabled = True
+
+        self.fx.demonioeh.stop()
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/demonioeh/status")
+        self.assertEqual(status, 200)
+        degraded = json.loads(body.decode("utf-8"))
+        self.assertTrue(degraded["ok"])
+        self.assertFalse(degraded["available"])
+        self.assertEqual(degraded["mode"], "off")
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "supervised"},
+        )
+        self.assertEqual(status, 503)
+        self.fx.demonioeh.start()
+
+    def test_demonioeh_arm_disarm_approve_reject_rollback_and_sleep(self) -> None:
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "supervised", "ttl_sec": 1800, "armed_by": "test"},
+        )
+        self.assertEqual(status, 200, body)
+        armed = json.loads(body.decode("utf-8"))
+        self.assertTrue(armed["armed"])
+
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/approve",
+            body={"proposal_id": "p-abc123def456"},
+        )
+        self.assertEqual(status, 404)
+
+        self.fx.demonioeh.pending["p-abc123def456"] = {
+            "proposal_id": "p-abc123def456",
+            "backup_targets": [],
+        }
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/approve",
+            body={"proposal_id": "p-abc123def456"},
+        )
+        self.assertEqual(status, 200, body)
+        approved = json.loads(body.decode("utf-8"))
+        self.assertEqual(approved["exit_code"], 0)
+        self.assertIn("approved-ok", approved["stdout"])
+
+        self.fx.demonioeh.pending["p-abc123def456"] = {"proposal_id": "p-abc123def456"}
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/reject",
+            body={"proposal_id": "p-abc123def456", "reason": "no"},
+        )
+        self.assertEqual(status, 200, body)
+
+        status, _h, body = http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/rollback",
+            body={"run_id": "runabc123"},
+        )
+        self.assertEqual(status, 200, body)
+
+        status, _h, body = http_unix(
+            self.fx.http_sock, "POST", "/api/ask/demonioeh/disarm", body={"reason": "test"}
+        )
+        self.assertEqual(status, 200, body)
+
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "unchained", "ttl_sec": 120},
+        )
+        status, _h, body = http_unix(self.fx.http_sock, "POST", "/api/ask/sleep", body={})
+        self.assertEqual(status, 200, body)
+        self.assertTrue(any(req.get("action") == "DISARM" for req in self.fx.demonioeh.requests))
+        self.fx.thread.join(timeout=3)
+
+    def test_chat_demonioeh_supervised_and_unchained_sse(self) -> None:
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/wake",
+            body={"profile": "normal", "preload_embedder": False, "mute_quips": True},
+        )
+        self.fx.wait_ready()
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "supervised", "ttl_sec": 1800},
+        )
+        tool = (
+            '<murray_tool>{"tool":"python_exec","slug":"hello","summary":"safe",'
+            '"code":"print(1)\\n"}</murray_tool>'
+        )
+        self.fx.llm.response_queue = [[tool]]
+        code, _headers, events, _raw = read_sse_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/chat",
+            body={
+                "message": "propone script",
+                "session_id": "sess-dem-sup",
+                "mute_quips": True,
+                "allow_demonioeh_tools": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        kinds = [payload.get("kind") for name, payload in events if name == "tool"]
+        self.assertIn("python_proposal", kinds)
+        done = [payload for name, payload in events if name == "done"]
+        self.assertTrue(done)
+        self.assertEqual(done[0].get("pending_proposal_id"), "p-abc123def456")
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/health")
+        self.assertFalse(json.loads(body.decode("utf-8")).get("chat_in_progress"))
+
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/demonioeh/arm",
+            body={"mode": "unchained", "ttl_sec": 1800},
+        )
+        self.fx.llm.response_queue = [[tool], ["unchained done"]]
+        code, _headers, events, _raw = read_sse_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/chat",
+            body={
+                "message": "ejecuta",
+                "session_id": "sess-dem-un",
+                "mute_quips": True,
+                "allow_demonioeh_tools": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        kinds = [payload.get("kind") for name, payload in events if name == "tool"]
+        self.assertIn("python_exec", kinds)
+        self.assertIn("python_result", kinds)
+        tokens = "".join(
+            str(payload.get("delta") or "") for name, payload in events if name == "token"
+        )
+        self.assertIn("unchained done", tokens)
+
+    def test_metrics_does_not_touch_demonioeh_sock(self) -> None:
+        before = list(self.fx.demonioeh.requests)
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/metrics")
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.fx.demonioeh.requests, before)
+        src = API_PY.read_text(encoding="utf-8")
+        start = src.index("def _handle_metrics")
+        end = src.index("def _handle_diag")
+        handler = src[start:end]
+        self.assertNotIn("demonioeh", handler)
+        self.assertNotIn("diag", handler)
 
 
 def _write(path: Path, text: str) -> None:

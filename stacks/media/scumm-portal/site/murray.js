@@ -118,6 +118,26 @@
   var metricsTimer = 0;
   var metricsInFlight = false;
   var lastMetricsText = "";
+  var allowDiagTools = false;
+  var diagPanelOpen = false;
+  var diagDomain = "summary";
+  var diagBusy = false;
+  var diagPayload = null;
+  var diagCardOpen = true;
+  var demonioeh = {
+    available: false,
+    enabled: false,
+    armed: false,
+    mode: "off",
+    ttl: 0
+  };
+  var demonioehArmOpen = false;
+  var demonioehArmMode = "supervised";
+  var demonioehArmTtl = 1800;
+  var demonioehTimer = 0;
+  var demonioehFetchedSeq = -1;
+  var abortDemonioeh = null;
+  var abortDiag = null;
   var openSeq = 0;
   var skullMood = "idle";
   var skullFrame = 0;
@@ -151,7 +171,9 @@
       chatProg: null,
       chatProgFill: null,
       metrics: null,
-      statusBar: null
+      statusBar: null,
+      streamTools: null,
+      demonioehBanner: null
     };
   }
 
@@ -475,10 +497,108 @@
     skullFrame = 0;
   }
 
+  function stopDemonioehTimer() {
+    if (demonioehTimer) {
+      clearInterval(demonioehTimer);
+      demonioehTimer = 0;
+    }
+  }
+
+  function resetOpsState() {
+    allowDiagTools = false;
+    diagPanelOpen = false;
+    diagDomain = "summary";
+    diagBusy = false;
+    diagPayload = null;
+    diagCardOpen = true;
+    demonioeh = {
+      available: false,
+      enabled: false,
+      armed: false,
+      mode: "off",
+      ttl: 0
+    };
+    demonioehArmOpen = false;
+    demonioehArmMode = "supervised";
+    demonioehArmTtl = 1800;
+    demonioehFetchedSeq = -1;
+    stopDemonioehTimer();
+    abortOne(abortDemonioeh);
+    abortOne(abortDiag);
+    abortDemonioeh = null;
+    abortDiag = null;
+  }
+
+  function ttlLabel(sec) {
+    var n = Math.max(0, Number(sec) || 0);
+    var m = Math.floor(n / 60);
+    var s = n % 60;
+    return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  function paintDemonioehBanner() {
+    if (!dom.demonioehBanner) return;
+    var mode = String(demonioeh.mode || "off").toUpperCase();
+    dom.demonioehBanner.textContent = "DEMONIOEH: " + mode + " · TTL " + ttlLabel(demonioeh.ttl);
+  }
+
+  function startDemonioehTimer() {
+    stopDemonioehTimer();
+    if (!demonioeh.armed) return;
+    demonioehTimer = setInterval(function () {
+      if (!demonioeh.armed) {
+        stopDemonioehTimer();
+        return;
+      }
+      demonioeh.ttl = Math.max(0, (Number(demonioeh.ttl) || 0) - 1);
+      paintDemonioehBanner();
+      if (demonioeh.ttl <= 0) {
+        demonioeh.armed = false;
+        demonioeh.mode = "off";
+        stopDemonioehTimer();
+        if (uiState === "ready" && !streaming) renderReady();
+      }
+    }, 1000);
+  }
+
+  function applyDemonioehStatus(payload) {
+    payload = payload || {};
+    demonioeh.available = payload.available !== false && payload.ok !== false;
+    if (payload.available === false) demonioeh.available = false;
+    demonioeh.enabled = !!payload.enabled;
+    demonioeh.armed = !!payload.armed;
+    demonioeh.mode = payload.armed ? String(payload.mode || "off") : "off";
+    demonioeh.ttl = Number(payload.ttl_remaining_sec || payload.ttl_sec || 0) || 0;
+    if (demonioeh.armed) startDemonioehTimer();
+    else stopDemonioehTimer();
+  }
+
+  function fetchDemonioehStatus() {
+    if (uiState !== "ready") return;
+    var seq = openSeq;
+    abortOne(abortDemonioeh);
+    abortDemonioeh = newAbort();
+    var ctrl = abortDemonioeh;
+    apiJson("/demonioeh/status", {
+      signal: ctrl ? ctrl.signal : undefined,
+      _ctrl: ctrl
+    }).then(function (payload) {
+      if (stale(seq) || uiState !== "ready") return;
+      applyDemonioehStatus(payload);
+      if (!streaming) renderReady();
+      else paintDemonioehBanner();
+    }, function (err) {
+      if (isAbort(err, ctrl) || stale(seq)) return;
+      applyDemonioehStatus({ available: false, enabled: false, armed: false, mode: "off" });
+      if (!streaming && uiState === "ready") renderReady();
+    });
+  }
+
   function clearTimers() {
     stopPollTimer();
     stopChatTimer();
     stopMetricsPoll();
+    stopDemonioehTimer();
     if (copyTimer) {
       clearTimeout(copyTimer);
       copyTimer = 0;
@@ -493,6 +613,8 @@
     abortOne(abortSleep);
     abortOne(abortSave);
     abortOne(abortMetrics);
+    abortOne(abortDemonioeh);
+    abortOne(abortDiag);
     abortPreflight = null;
     abortWake = null;
     abortPoll = null;
@@ -500,6 +622,8 @@
     abortSleep = null;
     abortSave = null;
     abortMetrics = null;
+    abortDemonioeh = null;
+    abortDiag = null;
     streaming = false;
     sleeping = false;
     savingHandoffInFlight = false;
@@ -639,6 +763,7 @@
       preflight.active_model = "";
     }
     notice = "Murray se durmio por inactividad (0 MB)";
+    resetOpsState();
     fallbackSelectedProfile();
     renderPreflight();
   }
@@ -1213,11 +1338,172 @@
     });
   }
 
+  function toolResultPayload(card) {
+    if (card && card.payload && typeof card.payload === "object") return card.payload;
+    return card || {};
+  }
+
+  function fillTools(host, msg) {
+    if (!host) return;
+    clearNode(host);
+    var tools = (msg && msg.tools) || [];
+    tools.forEach(function (card, idx) {
+      var kind = String((card && card.kind) || "");
+      var box = el("div", "murray-tool");
+      if (kind === "diag") {
+        var domain = String((card && card.domain) || "summary");
+        var head = btn("DIAG [" + domain + "] " + (card.open === false ? "[+]" : "[-]"), "", function () {
+          card.open = card.open === false;
+          fillTools(host, msg);
+        });
+        box.appendChild(head);
+        if (card.open !== false) {
+          var pre = document.createElement("pre");
+          var code = document.createElement("code");
+          var payload = card.payload != null ? card.payload : card;
+          code.textContent = typeof payload === "string" ? payload : JSON.stringify(payload, null, 2);
+          pre.appendChild(code);
+          box.appendChild(pre);
+        }
+      } else if (kind === "python_proposal") {
+        box.appendChild(el(
+          "div",
+          "murray-tool-title",
+          "PYTHON PROPOSAL [" + String(card.slug || "script") + "] · risk=" + String(card.risk || "")
+        ));
+        if (card.summary) box.appendChild(el("div", "murray-status", String(card.summary)));
+        if (card.breaker_hits && card.breaker_hits.length) {
+          box.appendChild(el("div", "murray-error", "breaker_hits: " + card.breaker_hits.join(", ")));
+        }
+        var codeWrap = document.createElement("pre");
+        var codeNode = document.createElement("code");
+        codeNode.textContent = String(card.code || "");
+        codeWrap.appendChild(codeNode);
+        box.appendChild(codeWrap);
+        if (card.status === "pending_approval" && !card.resolved) {
+          box.appendChild(btn("Aprobar y Ejecutar", "accent", function () {
+            approveProposal(msg, idx);
+          }));
+          box.appendChild(btn("Rechazar", "", function () {
+            rejectProposal(msg, idx);
+          }));
+        }
+        if (card.result) appendPythonResult(box, card.result, card.backup_targets);
+      } else if (kind === "python_exec" || kind === "python_result") {
+        var result = toolResultPayload(card);
+        var slug = String(card.slug || result.slug || "script");
+        var exitCode = result.exit_code;
+        box.appendChild(el(
+          "div",
+          "murray-tool-title",
+          "PYTHON RUN [" + slug + "] · exit=" + (exitCode == null ? "?" : String(exitCode))
+        ));
+        appendPythonResult(box, result, card.backup_targets || result.backup_targets);
+      }
+      host.appendChild(box);
+    });
+  }
+
+  function appendPythonResult(box, result, backupTargets) {
+    result = result || {};
+    if (result.error) box.appendChild(el("div", "murray-error", String(result.error)));
+    if (result.detail) box.appendChild(el("div", "murray-hint", String(result.detail)));
+    var stdout = result.stdout == null ? "" : String(result.stdout);
+    var stderr = result.stderr == null ? "" : String(result.stderr);
+    if (stdout) {
+      var outPre = document.createElement("pre");
+      var outCode = document.createElement("code");
+      outCode.textContent = stdout;
+      outPre.appendChild(outCode);
+      box.appendChild(el("div", "murray-status", "stdout"));
+      box.appendChild(outPre);
+    }
+    if (stderr) {
+      var errPre = document.createElement("pre");
+      var errCode = document.createElement("code");
+      errCode.textContent = stderr;
+      errPre.appendChild(errCode);
+      box.appendChild(el("div", "murray-status", "stderr"));
+      box.appendChild(errPre);
+    }
+    var targets = backupTargets || result.backup_targets || [];
+    if (result.run_id && targets && targets.length) {
+      box.appendChild(btn("Rollback", "", function () {
+        rollbackRun(String(result.run_id));
+      }));
+    }
+  }
+
+  function paintTools(asst) {
+    if (!dom.streamTools || !asst) return;
+    fillTools(dom.streamTools, asst);
+  }
+
+  function approveProposal(msg, idx) {
+    var card = msg && msg.tools && msg.tools[idx];
+    if (!card || !card.proposal_id) return;
+    var seq = openSeq;
+    apiJson("/demonioeh/approve", {
+      method: "POST",
+      body: { proposal_id: card.proposal_id }
+    }).then(function (payload) {
+      if (stale(seq)) return;
+      card.resolved = true;
+      card.status = "executed";
+      card.result = payload;
+      if (uiState === "ready") renderReady();
+    }, function (err) {
+      if (stale(seq)) return;
+      notice = (err.fail && err.fail.error) || "Approve failed";
+      if (uiState === "ready") renderReady();
+    });
+  }
+
+  function rejectProposal(msg, idx) {
+    var card = msg && msg.tools && msg.tools[idx];
+    if (!card || !card.proposal_id) return;
+    var seq = openSeq;
+    apiJson("/demonioeh/reject", {
+      method: "POST",
+      body: { proposal_id: card.proposal_id, reason: "ui-rejected" }
+    }).then(function (payload) {
+      if (stale(seq)) return;
+      card.resolved = true;
+      card.status = "rejected";
+      card.result = payload;
+      if (uiState === "ready") renderReady();
+    }, function (err) {
+      if (stale(seq)) return;
+      notice = (err.fail && err.fail.error) || "Reject failed";
+      if (uiState === "ready") renderReady();
+    });
+  }
+
+  function rollbackRun(runId) {
+    var seq = openSeq;
+    apiJson("/demonioeh/rollback", {
+      method: "POST",
+      body: { run_id: runId }
+    }).then(function () {
+      if (stale(seq)) return;
+      notice = "";
+      busyNote = "Rollback OK";
+      if (uiState === "ready") renderReady();
+    }, function (err) {
+      if (stale(seq)) return;
+      notice = (err.fail && err.fail.error) || "Rollback failed";
+      if (uiState === "ready") renderReady();
+    });
+  }
+
   function renderTranscript(host) {
     clearNode(host);
     transcript.forEach(function (msg) {
       var wrap = el("div", "murray-msg " + msg.role);
       wrap.appendChild(el("div", "murray-msg-role", msg.role === "user" ? "Tu" : "Murray"));
+      var toolsHost = el("div", "murray-tools");
+      if (msg.role === "assistant") fillTools(toolsHost, msg);
+      wrap.appendChild(toolsHost);
       var body = el("div", "murray-msg-body");
       if (msg.role === "assistant" && !msg.streaming) renderAnswerBody(body, msg.text);
       else if (msg.role === "assistant" && msg.streaming && !msg.text) body.textContent = "Pensando...";
@@ -1232,6 +1518,7 @@
         dom.streamWrap = wrap;
         dom.streamBody = body;
         dom.streamCites = cites;
+        dom.streamTools = toolsHost;
       }
     });
     host.scrollTop = host.scrollHeight;
@@ -1246,7 +1533,8 @@
 
   function popEmptyTurn() {
     var asst = currentAssistant();
-    if (asst && !asst.text) transcript.pop();
+    var hasTools = !!(asst && asst.tools && asst.tools.length);
+    if (asst && !asst.text && !hasTools) transcript.pop();
     if (transcript.length && transcript[transcript.length - 1].role === "user") transcript.pop();
   }
 
@@ -1348,6 +1636,152 @@
     bar.appendChild(saveBtn);
     root.appendChild(bar);
 
+    var ops = el("div", "murray-opsbar");
+    ops.appendChild(btn("[Diag]", diagPanelOpen ? "accent" : "", function () {
+      diagPanelOpen = !diagPanelOpen;
+      renderReady();
+    }));
+    if (!demonioeh.available || !demonioeh.enabled) {
+      var offBtn = btn("Demonioeh: OFF (disabled)", "", function () {});
+      offBtn.disabled = true;
+      ops.appendChild(offBtn);
+    } else if (!demonioeh.armed) {
+      ops.appendChild(btn("[Demonioeh: OFF]", "", function () {
+        demonioehArmOpen = true;
+        renderReady();
+      }));
+    }
+    ops.appendChild(checkLabel("Auto-diag en chat", allowDiagTools, function (on) {
+      allowDiagTools = !!on;
+    }, streaming));
+    root.appendChild(ops);
+
+    if (diagPanelOpen) {
+      var diagPanel = el("div", "murray-diag-panel");
+      var sel = document.createElement("select");
+      ["summary", "os", "net", "storage", "docker", "arr", "media", "portal"].forEach(function (domain) {
+        var opt = document.createElement("option");
+        opt.value = domain;
+        opt.textContent = domain;
+        if (domain === diagDomain) opt.selected = true;
+        sel.appendChild(opt);
+      });
+      sel.addEventListener("change", function () { diagDomain = sel.value; });
+      diagPanel.appendChild(sel);
+      var runDiag = btn("[Ejecutar Diag]", "accent", function () {
+        if (diagBusy) return;
+        diagBusy = true;
+        var seq = openSeq;
+        abortOne(abortDiag);
+        abortDiag = newAbort();
+        var ctrl = abortDiag;
+        apiJson("/diag?domain=" + encodeURIComponent(diagDomain), {
+          signal: ctrl ? ctrl.signal : undefined,
+          _ctrl: ctrl
+        }).then(function (payload) {
+          diagBusy = false;
+          if (stale(seq)) return;
+          diagPayload = payload;
+          diagCardOpen = true;
+          if (uiState === "ready") renderReady();
+        }, function (err) {
+          diagBusy = false;
+          if (isAbort(err, ctrl) || stale(seq)) return;
+          diagPayload = { ok: false, error: (err.fail && err.fail.error) || "diag_unavailable" };
+          if (uiState === "ready") renderReady();
+        });
+      });
+      runDiag.disabled = !!diagBusy;
+      diagPanel.appendChild(runDiag);
+      if (diagPayload) {
+        diagPanel.appendChild(btn("DIAG [" + diagDomain + "] " + (diagCardOpen ? "[-]" : "[+]"), "", function () {
+          diagCardOpen = !diagCardOpen;
+          renderReady();
+        }));
+        if (diagCardOpen) {
+          var diagPre = document.createElement("pre");
+          var diagCode = document.createElement("code");
+          diagCode.textContent = JSON.stringify(diagPayload, null, 2);
+          diagPre.appendChild(diagCode);
+          diagPanel.appendChild(diagPre);
+        }
+      }
+      root.appendChild(diagPanel);
+    }
+
+    if (demonioeh.armed) {
+      var bannerRow = el("div", "murray-demonioeh-banner");
+      var bannerText = el("span", "", "");
+      bannerRow.appendChild(bannerText);
+      bannerRow.appendChild(btn("[Disarm]", "accent", function () {
+        var seq = openSeq;
+        apiJson("/demonioeh/disarm", { method: "POST", body: { reason: "ui" } }).then(function (payload) {
+          if (stale(seq)) return;
+          applyDemonioehStatus({
+            available: true,
+            enabled: true,
+            armed: false,
+            mode: "off",
+            ttl_remaining_sec: 0
+          });
+          if (uiState === "ready") renderReady();
+        }, function (err) {
+          if (stale(seq)) return;
+          notice = (err.fail && err.fail.error) || "Disarm failed";
+          if (uiState === "ready") renderReady();
+        });
+      }));
+      root.appendChild(bannerRow);
+      dom.demonioehBanner = bannerText;
+      paintDemonioehBanner();
+    }
+
+    if (demonioehArmOpen && demonioeh.enabled && !demonioeh.armed) {
+      var armBox = el("div", "murray-demonioeh-arm");
+      armBox.appendChild(radioLabel("murray-demonioeh-mode", "supervised", "Supervised", demonioehArmMode === "supervised", false, function () {
+        demonioehArmMode = "supervised";
+      }));
+      armBox.appendChild(radioLabel("murray-demonioeh-mode", "unchained", "Unchained", demonioehArmMode === "unchained", false, function () {
+        demonioehArmMode = "unchained";
+      }));
+      armBox.appendChild(radioLabel("murray-demonioeh-ttl", "900", "15m", demonioehArmTtl === 900, false, function () {
+        demonioehArmTtl = 900;
+      }));
+      armBox.appendChild(radioLabel("murray-demonioeh-ttl", "1800", "30m", demonioehArmTtl === 1800, false, function () {
+        demonioehArmTtl = 1800;
+      }));
+      armBox.appendChild(radioLabel("murray-demonioeh-ttl", "3600", "60m", demonioehArmTtl === 3600, false, function () {
+        demonioehArmTtl = 3600;
+      }));
+      armBox.appendChild(btn("[Confirmar Armado]", "accent", function () {
+        var seq = openSeq;
+        apiJson("/demonioeh/arm", {
+          method: "POST",
+          body: { mode: demonioehArmMode, ttl_sec: demonioehArmTtl, armed_by: "ui" }
+        }).then(function (payload) {
+          if (stale(seq)) return;
+          demonioehArmOpen = false;
+          applyDemonioehStatus({
+            available: true,
+            enabled: true,
+            armed: true,
+            mode: payload.mode || demonioehArmMode,
+            ttl_remaining_sec: payload.ttl_sec || demonioehArmTtl
+          });
+          if (uiState === "ready") renderReady();
+        }, function (err) {
+          if (stale(seq)) return;
+          notice = (err.fail && err.fail.error) || "Arm failed";
+          if (uiState === "ready") renderReady();
+        });
+      }));
+      armBox.appendChild(btn("[Cancelar]", "", function () {
+        demonioehArmOpen = false;
+        renderReady();
+      }));
+      root.appendChild(armBox);
+    }
+
     var ctxBar = el("div", "murray-ctxbar");
     var ctxToggle = btn(contextSummary(), "", toggleContextsOpen);
     ctxBar.appendChild(ctxToggle);
@@ -1448,6 +1882,10 @@
     dom.textarea = ta;
     if (!streaming) ta.focus();
     startMetricsPoll();
+    if (demonioehFetchedSeq !== openSeq) {
+      demonioehFetchedSeq = openSeq;
+      fetchDemonioehStatus();
+    }
   }
 
   function render() {
@@ -1723,6 +2161,7 @@
       liveStatus = "";
       liveQuip = "";
       contextsOpen = false;
+      resetOpsState();
       resetChatLive();
       syncPendingFromActive();
       if (preflight) {
@@ -1757,7 +2196,7 @@
     streaming = false;
     liveQuip = "";
     var msg = currentAssistant();
-    if (msg && !msg.text) {
+    if (msg && !msg.text && !(msg.tools && msg.tools.length)) {
       popEmptyTurn();
       draft = lastQuestion;
       liveStatus = "Detenido. El borrador se conservo.";
@@ -1799,6 +2238,13 @@
     if (event === "sources" && asst) {
       asst.citations = (payload && payload.citations) || [];
       paintCites(asst);
+      pinIfSticky(stick);
+      return;
+    }
+    if (event === "tool" && asst) {
+      if (!asst.tools) asst.tools = [];
+      asst.tools.push(payload || {});
+      paintTools(asst);
       pinIfSticky(stick);
       return;
     }
@@ -1853,7 +2299,7 @@
     chatProgPct = 10;
     liveStatus = (noRag ? "Preparando charla libre (sin KB)..." : "Enviando / recuperando KB...") + " · 00:00";
     transcript.push({ role: "user", text: text });
-    transcript.push({ role: "assistant", text: "", citations: [], streaming: true, citesOpen: null });
+    transcript.push({ role: "assistant", text: "", citations: [], streaming: true, citesOpen: null, tools: [] });
     draft = "";
     streaming = true;
     startChatTimer();
@@ -1874,7 +2320,9 @@
         deep: !!deep,
         think: false,
         resume: resume || "none",
-        session_id: sessionId
+        session_id: sessionId,
+        allow_diag_tools: !!allowDiagTools,
+        allow_demonioeh_tools: !!(demonioeh.enabled && demonioeh.armed)
       }
     }).then(function (resp) {
       if (stale(seq)) return;
@@ -2008,6 +2456,7 @@
     sleeping = false;
     savingHandoffInFlight = false;
     contextsOpen = false;
+    resetOpsState();
     resetChatLive();
     clearDom();
   }
@@ -2061,6 +2510,15 @@
           liveQuip: liveQuip,
           notice: notice,
           busyNote: busyNote,
+          allowDiagTools: allowDiagTools,
+          diagPanelOpen: diagPanelOpen,
+          demonioeh: {
+            available: demonioeh.available,
+            enabled: demonioeh.enabled,
+            armed: demonioeh.armed,
+            mode: demonioeh.mode,
+            ttl: demonioeh.ttl
+          },
           configDirty: isConfigDirty(),
           skullMood: skullMood,
           pendingCfg: {
