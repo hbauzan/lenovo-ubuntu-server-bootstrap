@@ -296,6 +296,25 @@ murray-ask --stop
 # Handoffs versionados
 murray-ask --list-handoffs
 murray-ask --resume short "seguí desde el último contexto"
+
+# KB offline de Python 3.14 (opt-in; scopes python-stdlib y python-sysadmin)
+murray-kb-sync --with-python
+murray-ask -c python-stdlib "¿cómo pongo timeout en subprocess.run?"
+
+# Diagnóstico determinista read-only (no despierta el LLM)
+sudo murray-diag --domain arr --pretty
+
+# El mismo diagnóstico como contexto de una pregunta (esta sí usa el LLM)
+murray-ask --diag arr "¿por qué falla Prowlarr?"
 ```
 
 `-c` acepta scopes combinables (`ubuntu,portainer`, `arr,status`, `all`). Si lo omitís, Murray auto-rutea con `/opt/stacks/media/kb/INDEX.md`. `--fresh` refresca el snapshot diario sin sudo. Los handoffs viven en `/srv/ai-kb/sessions/handoffs/` con `last-used.md` apuntando al último `v000N-...md`.
+
+**Diagnóstico (`murray-diag`, `[Diag]` en el portal):** reporta el estado de host, red, disco, Docker, `*arr`, media y portal en JSON, con los secretos redactados. CLI y portal lo consultan por `murray-diag.socket` (0 MB idle).
+
+**Murray Super Demonioeh (`murray-demonioeh`, opt-in):** le permite a Murray proponer o ejecutar scripts Python **como root**. Viene apagado (`LLM_DEMONIOEH_ENABLED=0` en `/opt/stacks/media/.env`); con `1` se puede armar desde `murray-ask -i` (`/demonioeh arm supervised`) o desde el portal.
+
+- `supervised` pide tu aprobación para cada script; `unchained` ejecuta sin preguntar.
+- El armado vence solo: 30 minutos por defecto, 2 horas como máximo. `/demonioeh disarm` lo corta antes.
+- Los circuit breakers frenan patrones de lockout SSH/red, formateo de discos y borrado masivo. Son chequeos de patrones, no un sandbox: leé el script antes de aprobarlo.
+- Cada ejecución queda en `/var/lib/murray-ai/demonioeh/audit.jsonl`. `/demonioeh rollback <run_id>` restaura solo los archivos que el script declaró como `backup_targets`.

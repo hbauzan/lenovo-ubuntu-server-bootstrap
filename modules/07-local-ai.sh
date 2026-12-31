@@ -6,6 +6,7 @@
 # - Instala murray-daily-snapshot (timer 04:50, redaccion, latest.md)
 # - Instala murray-ask.py + wrapper y symlink /usr/local/bin/murray-ask
 # - Instala murray-ask-api.py + murray-ask-api.socket (0 MB idle; nunca arranca el service)
+# - Instala murray-diag y murray-demonioeh (opt-in, LLM_DEMONIOEH_ENABLED=0) + sockets brokers (0 MB idle)
 # - No arranca el contenedor LLM ni descarga modelos (eso es murray-llm-ctl)
 # "El kraken duerme en /srv/ai-kb; solo despierta cuando lo llamas por su nombre."
 # ==============================================================================
@@ -56,6 +57,11 @@ readonly ASK_API_PY_SRC="${REPO_ROOT}/scripts/murray-ask-api.py"
 readonly ASK_API_PY_DST="${STACK_DIR}/murray-ask-api.py"
 readonly ASK_API_SOCKET="/etc/systemd/system/murray-ask-api.socket"
 readonly ASK_API_SERVICE="/etc/systemd/system/murray-ask-api.service"
+readonly DEMONIOEH_STATE_DIR="/var/lib/murray-ai/demonioeh"
+readonly DIAG_SOCKET="/etc/systemd/system/murray-diag.socket"
+readonly DIAG_SERVICE="/etc/systemd/system/murray-diag@.service"
+readonly DEMONIOEH_SOCKET="/etc/systemd/system/murray-demonioeh.socket"
+readonly DEMONIOEH_SERVICE="/etc/systemd/system/murray-demonioeh@.service"
 
 resolve_owner() {
   local target_user uid gid
@@ -93,6 +99,7 @@ create_ai_directories() {
 
   if is_dry_run; then
     log_dry "Crearia ${dirs[*]} (0755) owner ${uid}:${gid}."
+    log_dry "Crearia ${DEMONIOEH_STATE_DIR}/{scripts,pending,backups} owner root:${gid} (solo root escribe)."
     return 0
   fi
 
@@ -100,12 +107,18 @@ create_ai_directories() {
   for dir in "${dirs[@]}"; do
     install -d -m 0755 -o "${uid}" -g "${gid}" "${dir}"
   done
+
+  # Solo root escribe. El setgid en scripts/ y pending/ hace que los archivos 0640
+  # del engine hereden el grupo del operador. backups/ no lo lleva: puede guardar
+  # copias de archivos root:root 0640 que el operador no debe poder leer.
+  install -d -m 0750 -o root -g "${gid}" "${DEMONIOEH_STATE_DIR}" "${DEMONIOEH_STATE_DIR}/backups"
+  install -d -m 2750 -o root -g "${gid}" "${DEMONIOEH_STATE_DIR}/scripts" "${DEMONIOEH_STATE_DIR}/pending"
   log_ok "Directorios AI listos bajo ${ai_root} y /var/lib/murray-ai."
 }
 
 install_tmpfiles() {
   if is_dry_run; then
-    log_dry "Instalaria ${TMPFILES_CONF} y crearia /run/murray-llm, /run/murray-llm/wake y /run/murray-llm/api."
+    log_dry "Instalaria ${TMPFILES_CONF} y crearia /run/murray-llm y sus subdirectorios wake, api, diag y demonioeh."
     return 0
   fi
 
@@ -124,12 +137,14 @@ install_tmpfiles() {
     printf 'd /run/murray-llm 0775 %s %s -\n' "${user}" "${group}"
     printf 'd /run/murray-llm/wake 0770 %s %s -\n' "${user}" "${group}"
     printf 'd /run/murray-llm/api 0755 %s %s -\n' "${user}" "${group}"
+    printf 'd /run/murray-llm/diag 0770 %s %s -\n' "${user}" "${group}"
+    printf 'd /run/murray-llm/demonioeh 0770 %s %s -\n' "${user}" "${group}"
   } > "${tmp}"
 
   install -m 0644 "${tmp}" "${TMPFILES_CONF}"
   rm -f "${tmp}"
   systemd-tmpfiles --create "${TMPFILES_CONF}" >/dev/null
-  log_ok "tmpfiles ${TMPFILES_CONF} aplicado (/run/murray-llm, wake, api)."
+  log_ok "tmpfiles ${TMPFILES_CONF} aplicado (/run/murray-llm, wake, api, diag, demonioeh)."
 }
 
 deploy_stack_ai_files() {
@@ -261,7 +276,7 @@ deploy_curated_kb() {
   if [[ -d "${src_builder}" ]]; then
     install -d -m 0755 -o "${uid}" -g "${gid}" "${dst_builder}"
     local f
-    for f in build_index.py kb_common.py verify_bundle.py write_lock.py requirements.txt manuals-manifest.yml manuals-lock.json; do
+    for f in build_index.py kb_common.py verify_bundle.py write_lock.py requirements.txt manuals-manifest.yml manuals-lock.json python-manifest.yml python-lock.json; do
       if [[ -f "${src_builder}/${f}" ]]; then
         install -m 0644 -o "${uid}" -g "${gid}" "${src_builder}/${f}" "${dst_builder}/${f}"
       fi
@@ -365,6 +380,7 @@ LLM_LOAD_MODE
 LLM_BATCH_SIZE
 LLM_UBATCH_SIZE
 LLM_EVIDENCE_MAX
+LLM_DEMONIOEH_ENABLED
 EOF
 
   migrate_exact_env_default "${env_file}" "LLM_MODEL_NORMAL" "Qwen3-14B-Q4_K_M.gguf" "Qwen3-4B-Instruct-2507-Q4_K_M.gguf"
@@ -549,6 +565,155 @@ EOF
   log_ok "Watchdog idle (2 min), boot-restore y murray-llm-wake.socket habilitados. murray-llm permanece en 0 MB hasta ensure-up."
 }
 
+# Diagnostico read-only y Super Demonioeh. Ambos brokers corren como root detras de
+# un socket Accept=yes: se habilitan solo los sockets, nunca los services.
+install_murray_diag_and_demonioeh() {
+  local owner user uid gid group
+  owner="$(resolve_owner)"
+  user="${owner%%:*}"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  group=""
+  if command -v getent >/dev/null 2>&1; then
+    group="$(getent group "${gid}" 2>/dev/null | cut -d: -f1 || true)"
+  fi
+  group="${group:-${user}}"
+
+  local -a files=(murray-diag.py murray-diag-broker.sh murray-demonioeh.py murray-demonioeh-exec.sh)
+  local file bin
+  for file in "${files[@]}"; do
+    if [[ ! -f "${REPO_ROOT}/scripts/${file}" ]]; then
+      die "Falta ${REPO_ROOT}/scripts/${file}."
+    fi
+  done
+
+  local tmp_diag_sock tmp_diag_svc tmp_dem_sock tmp_dem_svc
+  tmp_diag_sock="$(mktemp)"
+  tmp_diag_svc="$(mktemp)"
+  tmp_dem_sock="$(mktemp)"
+  tmp_dem_svc="$(mktemp)"
+
+  cat <<EOF > "${tmp_diag_sock}"
+[Unit]
+Description=Murray read-only diagnostic Unix socket (0 MB idle)
+
+[Socket]
+ListenStream=/run/murray-llm/diag/diag.sock
+SocketUser=${user}
+SocketGroup=${group}
+SocketMode=0660
+DirectoryMode=0770
+Accept=yes
+MaxConnections=8
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target
+EOF
+
+  cat <<'EOF' > "${tmp_diag_svc}"
+[Unit]
+Description=Murray read-only diagnostic broker
+CollectMode=inactive-or-failed
+After=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=MURRAY_DIAG_BIN=/usr/local/bin/murray-diag
+ExecStart=/usr/local/bin/murray-diag-broker
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=30
+NoNewPrivileges=true
+EOF
+
+  cat <<EOF > "${tmp_dem_sock}"
+[Unit]
+Description=Murray Super Demonioeh Unix socket (opt-in, 0 MB idle)
+
+[Socket]
+ListenStream=/run/murray-llm/demonioeh/exec.sock
+SocketUser=${user}
+SocketGroup=${group}
+SocketMode=0660
+DirectoryMode=0770
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=2
+
+[Install]
+WantedBy=sockets.target
+EOF
+
+  cat <<'EOF' > "${tmp_dem_svc}"
+[Unit]
+Description=Murray Super Demonioeh execution broker
+CollectMode=inactive-or-failed
+After=docker.service
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=MURRAY_DEMONIOEH_BIN=/usr/local/bin/murray-demonioeh
+Environment=MURRAY_DIAG_BIN=/usr/local/bin/murray-diag
+Environment=ENV_FILE=/opt/stacks/media/.env
+ExecStart=/usr/local/bin/murray-demonioeh-exec
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+TimeoutStartSec=330
+EOF
+
+  if is_dry_run; then
+    rm -f "${tmp_diag_sock}" "${tmp_diag_svc}" "${tmp_dem_sock}" "${tmp_dem_svc}"
+    for file in "${files[@]}"; do
+      log_dry "Instalaria ${STACK_DIR}/${file} (0755 root:root) y symlink /usr/local/bin/${file%.*}."
+    done
+    log_dry "Instalaria murray-diag.socket, murray-diag@.service, murray-demonioeh.socket y murray-demonioeh@.service; habilitaria solo los sockets (0 MB idle)."
+    return 0
+  fi
+
+  # root:root porque systemd los ejecuta como root.
+  install -d -m 0755 "${STACK_DIR}" /usr/local/bin
+  for file in "${files[@]}"; do
+    bin="/usr/local/bin/${file%.*}"
+    install -m 0755 -o root -g root "${REPO_ROOT}/scripts/${file}" "${STACK_DIR}/${file}"
+    ln -sfn "${STACK_DIR}/${file}" "${bin}"
+  done
+
+  local reload_needed=0
+  if [[ ! -f "${DIAG_SOCKET}" ]] || ! cmp -s "${tmp_diag_sock}" "${DIAG_SOCKET}"; then
+    install -m 0644 "${tmp_diag_sock}" "${DIAG_SOCKET}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${DIAG_SERVICE}" ]] || ! cmp -s "${tmp_diag_svc}" "${DIAG_SERVICE}"; then
+    install -m 0644 "${tmp_diag_svc}" "${DIAG_SERVICE}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${DEMONIOEH_SOCKET}" ]] || ! cmp -s "${tmp_dem_sock}" "${DEMONIOEH_SOCKET}"; then
+    install -m 0644 "${tmp_dem_sock}" "${DEMONIOEH_SOCKET}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${DEMONIOEH_SERVICE}" ]] || ! cmp -s "${tmp_dem_svc}" "${DEMONIOEH_SERVICE}"; then
+    install -m 0644 "${tmp_dem_svc}" "${DEMONIOEH_SERVICE}"
+    reload_needed=1
+  fi
+  rm -f "${tmp_diag_sock}" "${tmp_diag_svc}" "${tmp_dem_sock}" "${tmp_dem_svc}"
+
+  if [[ "${reload_needed}" -eq 1 ]]; then
+    systemctl daemon-reload
+  fi
+
+  systemctl enable --now murray-diag.socket
+  systemctl enable --now murray-demonioeh.socket
+  systemctl reset-failed 'murray-diag@*.service' 'murray-demonioeh@*.service' 2>/dev/null || true
+  log_ok "murray-diag.socket y murray-demonioeh.socket habilitados (0 MB idle). Super Demonioeh es opt-in: LLM_DEMONIOEH_ENABLED en ${STACK_DIR}/.env."
+}
+
 install_daily_snapshot() {
   local owner user
   owner="$(resolve_owner)"
@@ -722,7 +887,8 @@ EOF
 [Unit]
 Description=Murray Ask zero-idle HTTP/SSE API (socket-activated)
 Requires=murray-ask-api.socket murray-llm-wake.socket
-After=murray-ask-api.socket murray-llm-wake.socket
+Wants=murray-diag.socket murray-demonioeh.socket
+After=murray-ask-api.socket murray-llm-wake.socket murray-diag.socket murray-demonioeh.socket
 
 [Service]
 Type=simple
@@ -733,6 +899,8 @@ Environment=AI_BIND_ADDR=127.0.0.1
 Environment=AI_PORT=11435
 Environment=MURRAY_KB_DIR=/opt/stacks/media/kb
 Environment=MURRAY_WAKE_SOCK=/run/murray-llm/wake/wake.sock
+Environment=MURRAY_DIAG_SOCK=/run/murray-llm/diag/diag.sock
+Environment=MURRAY_DEMONIOEH_SOCK=/run/murray-llm/demonioeh/exec.sock
 Environment=QUIP_STATE_FILE=${ai_root}/sessions/.quip-idx
 Environment=API_IDLE_EXIT_SEC=120
 ExecStart=/opt/murray-kb-venv/bin/python -B /opt/stacks/media/murray-ask-api.py
@@ -744,7 +912,7 @@ PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadOnlyPaths=-${ai_root}/db -${ai_root}/models -${ai_root}/status -/opt/stacks/media/kb -/opt/murray-kb-venv -/opt/stacks/media/murray-ask.py -/opt/stacks/media/murray-ask-api.py
-ReadWritePaths=-${ai_root}/sessions -/run/murray-llm/wake
+ReadWritePaths=-${ai_root}/sessions -/run/murray-llm/wake -/run/murray-llm/diag -/run/murray-llm/demonioeh
 InaccessiblePaths=-/var/run/docker.sock -/run/docker.sock -/opt/stacks/media/.env -/opt/stacks/media/config -/etc/media-backup.env -/srv/media
 EOF
 
@@ -791,6 +959,7 @@ main() {
   install_kb_runtime
   merge_env_ai_defaults
   install_systemd_units
+  install_murray_diag_and_demonioeh
   install_daily_snapshot
   install_murray_ask
   install_murray_ask_api

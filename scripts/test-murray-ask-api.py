@@ -2532,6 +2532,52 @@ class Module07StaticTests(unittest.TestCase):
         self.assertIn("InaccessiblePaths=-/var/run/docker.sock", src)
         self.assertIn("Restart=no", src)
 
+    def test_module_07_installs_diag_and_demonioeh_sockets_only(self) -> None:
+        src = MODULE_07.read_text(encoding="utf-8")
+        for name in (
+            "murray-diag.py",
+            "murray-diag-broker.sh",
+            "murray-demonioeh.py",
+            "murray-demonioeh-exec.sh",
+        ):
+            self.assertIn(name, src)
+        for line in (
+            "ListenStream=/run/murray-llm/diag/diag.sock",
+            "ListenStream=/run/murray-llm/demonioeh/exec.sock",
+            "ExecStart=/usr/local/bin/murray-diag-broker",
+            "ExecStart=/usr/local/bin/murray-demonioeh-exec",
+            "Environment=ENV_FILE=/opt/stacks/media/.env",
+            "LLM_DEMONIOEH_ENABLED",
+        ):
+            self.assertIn(line, src.splitlines())
+        self.assertIn("d /run/murray-llm/diag 0770", src)
+        self.assertIn("d /run/murray-llm/demonioeh 0770", src)
+        self.assertIn("systemctl enable --now murray-diag.socket", src)
+        self.assertIn("systemctl enable --now murray-demonioeh.socket", src)
+        self.assertNotRegex(
+            src,
+            r"systemctl\s+(?:start|restart|enable)\b[^\n]*murray-(?:diag|demonioeh)@?[^\s]*\.service",
+        )
+
+    def test_module_07_api_unit_adds_broker_paths_and_keeps_sandbox(self) -> None:
+        lines = MODULE_07.read_text(encoding="utf-8").splitlines()
+        for line in (
+            "Wants=murray-diag.socket murray-demonioeh.socket",
+            "Environment=MURRAY_DIAG_SOCK=/run/murray-llm/diag/diag.sock",
+            "Environment=MURRAY_DEMONIOEH_SOCK=/run/murray-llm/demonioeh/exec.sock",
+            "ReadWritePaths=-${ai_root}/sessions -/run/murray-llm/wake"
+            " -/run/murray-llm/diag -/run/murray-llm/demonioeh",
+        ):
+            self.assertIn(line, lines)
+        self.assertEqual(
+            [line for line in lines if line.startswith("InaccessiblePaths=")],
+            [
+                "InaccessiblePaths=-/var/run/docker.sock -/run/docker.sock"
+                " -/opt/stacks/media/.env -/opt/stacks/media/config"
+                " -/etc/media-backup.env -/srv/media"
+            ],
+        )
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])

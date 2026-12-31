@@ -274,6 +274,20 @@ class DemonioehTests(unittest.TestCase):
         self.assertFalse(payload["enabled"])
         self.assertFalse(payload["armed"])
 
+    def test_cli_status_json_is_single_line_in_both_positions(self) -> None:
+        env = self.fx.env()
+        for argv in (["--json", "status"], ["status", "--json"]):
+            proc = subprocess.run(
+                [sys.executable, "-B", str(ENGINE), *argv],
+                check=False,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertEqual(len(proc.stdout.strip().splitlines()), 1, argv)
+            self.assertTrue(json.loads(proc.stdout)["ok"], argv)
+
     def _broker_call(self, payload: dict | str, env: dict[str, str]) -> tuple[int, str, bool]:
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
         proc = subprocess.Popen(

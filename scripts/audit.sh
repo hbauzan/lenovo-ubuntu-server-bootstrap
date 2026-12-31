@@ -413,6 +413,63 @@ check_local_ai() {
   fi
 }
 
+# Zero-wake: lee arm.json directo. Hablarle a exec.sock levantaria el broker.
+# Mismo criterio que murray-demonioeh.py: mode valido y expires_at_utc en el futuro.
+check_demonioeh_state() {
+  local run_dir="${MURRAY_DEMONIOEH_RUN_DIR:-/run/murray-llm/demonioeh}"
+  local arm_file="${run_dir}/arm.json"
+  local enabled arm_state
+  enabled="$(read_env_var "${ENV_FILE}" "LLM_DEMONIOEH_ENABLED" "0" || true)"
+  enabled="${enabled:-0}"
+
+  if [[ -d "${run_dir}" && ! -x "${run_dir}" ]]; then
+    emit_check "WARN" "murray-demonioeh state" "${run_dir} no accesible; ejecutá audit.sh con sudo"
+    return 0
+  fi
+  if [[ ! -e "${arm_file}" ]]; then
+    emit_check "PASS" "murray-demonioeh state" "desarmado (enabled=${enabled}, 0 MB idle)"
+    return 0
+  fi
+
+  arm_state="$(python3 -c '
+import json
+import sys
+from datetime import datetime, timezone
+
+try:
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        arm = json.load(fh)
+except OSError:
+    print("unreadable")
+    raise SystemExit(0)
+except ValueError:
+    arm = None
+
+mode = arm.get("mode") if isinstance(arm, dict) else None
+state = "disarmed"
+if mode in ("supervised", "unchained"):
+    try:
+        expires = datetime.strptime(str(arm.get("expires_at_utc")), "%Y-%m-%dT%H:%M:%SZ")
+        if expires.replace(tzinfo=timezone.utc) > datetime.now(timezone.utc):
+            state = mode
+    except ValueError:
+        pass
+print(state)
+' "${arm_file}" 2>/dev/null || true)"
+
+  case "${arm_state}" in
+    disarmed)
+      emit_check "PASS" "murray-demonioeh state" "desarmado (enabled=${enabled})"
+      ;;
+    supervised|unchained)
+      emit_check "WARN" "murray-demonioeh state" "armado temporalmente mode=${arm_state}; usar murray-demonioeh disarm al terminar"
+      ;;
+    *)
+      emit_check "WARN" "murray-demonioeh state" "no se pudo leer ${arm_file}; ejecutá audit.sh con sudo"
+      ;;
+  esac
+}
+
 # Zero-wake: systemctl + lectura de unit/compose. Nunca curl /api/ask/*
 # (eso activaria murray-ask-api.service y romperia el idle 0 MB).
 check_murray_ask_edge() {
@@ -427,6 +484,20 @@ check_murray_ask_edge() {
   else
     emit_check "WARN" "murray-ask-api.socket" "ausente o inactivo (host fresco o modulo 07 pendiente)"
   fi
+
+  if systemctl is-active --quiet murray-diag.socket 2>/dev/null; then
+    emit_check "PASS" "murray-diag.socket" "active"
+  else
+    emit_check "WARN" "murray-diag.socket" "ausente o inactivo (host fresco o modulo 07 pendiente)"
+  fi
+
+  if systemctl is-active --quiet murray-demonioeh.socket 2>/dev/null; then
+    emit_check "PASS" "murray-demonioeh.socket" "active"
+  else
+    emit_check "WARN" "murray-demonioeh.socket" "ausente o inactivo (host fresco o modulo 07 pendiente)"
+  fi
+
+  check_demonioeh_state
 
   local api_unit="/etc/systemd/system/murray-ask-api.service"
   local api_load="" api_active=""
@@ -470,10 +541,10 @@ check_murray_ask_edge() {
   ' "${compose_file}")"
   if [[ -z "${portal_block//[[:space:]]/}" ]]; then
     emit_check "FAIL" "scumm-portal isolation" "bloque scumm-portal ausente en ${compose_file}"
-  elif grep -Eq 'docker\.sock|/run/murray-llm/wake|/run/murray-llm([}:[:space:]"'\'']|$)' <<<"${portal_block}"; then
-    emit_check "FAIL" "scumm-portal isolation" "scumm-portal referencia docker.sock, /run/murray-llm/wake o el directorio padre /run/murray-llm"
+  elif grep -Eq 'docker\.sock|/run/murray-llm/(wake|diag|demonioeh)|/run/murray-llm/?([}:[:space:]"'\'']|$)' <<<"${portal_block}"; then
+    emit_check "FAIL" "scumm-portal isolation" "scumm-portal referencia docker.sock, /run/murray-llm/{wake,diag,demonioeh} o el directorio padre /run/murray-llm"
   else
-    emit_check "PASS" "scumm-portal isolation" "sin docker.sock ni /run/murray-llm/wake"
+    emit_check "PASS" "scumm-portal isolation" "sin docker.sock ni sockets wake/diag/demonioeh"
   fi
 }
 

@@ -20,6 +20,8 @@ To make Murray's life easier (and much faster on the 2-core i7-7500U), tell him 
 | `byparr` | Byparr Cloudflare solver |
 | `samba` | Samba / `vfs_fruit` |
 | `cockpit` | Cockpit host UI |
+| `python-stdlib` | Python 3.14 standard library docs (needs `murray-kb-sync --with-python`) |
+| `python-sysadmin` | Python venv, packaging, and interpreter usage (same bundle) |
 | `all` | Every available scope |
 
 ## Dual-Profile
@@ -30,6 +32,25 @@ To make Murray's life easier (and much faster on the 2-core i7-7500U), tell him 
 - Default RAG evidence budget is `1000` tokens (`LLM_EVIDENCE_MAX`). Pass `--deep` (or `/deep` in `-i`) to raise it to `2000` tokens.
 
 murray-llm listens only on `127.0.0.1:11435`. Idle timeout default is 10 minutes (`LLM_IDLE_TIMEOUT_MIN`).
+
+## Live diagnostics (`murray-diag`)
+
+Read-only host state with secrets redacted. It does not wake `murray-llm`.
+
+- Domains: `summary` (default), `os`, `net`, `storage`, `docker`, `arr`, `media`, `portal`, `all`.
+- Direct: `sudo murray-diag --domain arr --pretty`. Add `--service sonarr --tail 80` to narrow it.
+- With a question: `murray-ask --diag arr "why is Prowlarr failing?"`. Without a question, `--diag` only prints the report.
+- `--allow-diag-tools` lets Murray request diagnostics while answering. In `-i`: `/diag [domain] [service]` and `/tools`.
+
+## Super Demonioeh (`murray-demonioeh`, opt-in)
+
+Lets Murray propose or run Python scripts as root. Off by default: `LLM_DEMONIOEH_ENABLED=0` in `/opt/stacks/media/.env`. Set it to `1` to allow arming.
+
+- `supervised`: every script waits for your approval. `unchained`: scripts run without asking.
+- Arming expires on its own: 30 minutes by default, 2 hours at most.
+- In `-i`: `/demonioeh status`, `/demonioeh arm supervised [ttl_sec]`, `/demonioeh disarm`, `/demonioeh runs`, `/demonioeh rollback <run_id>`.
+- Circuit breakers block scripts that match SSH or network lockout, disk formatting, or mass deletion patterns. They are pattern checks, not a sandbox: read a script before approving it.
+- Every run is logged to `/var/lib/murray-ai/demonioeh/audit.jsonl`. Rollback restores only the files a script declared as backup targets.
 
 ## Persona and quiet modes
 

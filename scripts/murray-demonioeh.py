@@ -843,7 +843,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--json", action="store_true")
     sub = parser.add_subparsers(dest="cmd", required=True)
     status = sub.add_parser("status")
-    status.add_argument("--json", action="store_true")
+    status.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
     arm = sub.add_parser("arm")
     arm.add_argument("--mode", required=True, choices=sorted(ARM_MODES))
     arm.add_argument("--ttl", type=int, default=TTL_DEFAULT)
