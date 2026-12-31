@@ -1693,6 +1693,95 @@ raise SystemExit(0)
             httpd.shutdown()
             httpd.server_close()
 
+    def test_extract_and_strip_diag_tool_calls(self) -> None:
+        text = (
+            'antes <murray_tool>{"tool":"diag","domain":"arr","service":"prowlarr","tail":40}'
+            "</murray_tool> despues"
+        )
+        calls = MA.extract_tool_calls(text)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["domain"], "arr")
+        self.assertEqual(calls[0]["service"], "prowlarr")
+        stripped = MA.strip_tool_tags(text)
+        self.assertNotIn("murray_tool", stripped)
+        self.assertIn("antes", stripped)
+        self.assertIn("despues", stripped)
+        self.assertEqual(MA.extract_tool_calls("sin tools"), [])
+
+    def test_format_diag_for_prompt_respects_token_cap(self) -> None:
+        payload = {
+            "ok": True,
+            "domain": "summary",
+            "issues": [{"code": f"issue-{i}", "detail": "x" * 80} for i in range(40)],
+            "warnings": ["w" * 40] * 20,
+            "summary": {"blob": "y" * 4000},
+        }
+        compact = MA.format_diag_for_prompt(payload, token_cap=80)
+        self.assertLessEqual(MA.token_est(compact), 80)
+        self.assertTrue(compact)
+
+    def test_cli_diag_summary_does_not_wake_llm(self) -> None:
+        mock = self.fx.root / "mock-murray-diag"
+        mock.write_text(
+            "#!/bin/sh\n"
+            "printf '%s\\n' '{\"ok\":true,\"domain\":\"summary\",\"issues\":[],\"warnings\":[]}'\n",
+            encoding="utf-8",
+        )
+        mock.chmod(0o755)
+        result = self.fx.run_cli(
+            ["--diag", "summary", "--json"],
+            extra_env={
+                "MURRAY_DIAG_SOCK": str(self.fx.root / "missing-diag.sock"),
+                "MURRAY_DIAG_BIN": str(mock),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        payload = json.loads(result.stdout)
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["domain"], "summary")
+        self.assertEqual(result.stderr.strip(), "")
+
+    def test_diag_tool_loop_caps_at_three_steps(self) -> None:
+        cfg = self.fx.cfg()
+        builder = MA.PromptBuilder(4096)
+        queries: list[str] = []
+
+        class FakeDiag:
+            def query(self, domain="summary", service=None, tail=40, include_stats=False):
+                queries.append(domain)
+                return {"ok": True, "domain": domain, "issues": [], "warnings": []}
+
+        class FakeLLM:
+            def __init__(self) -> None:
+                self.calls = 0
+
+            def stream_chat(self, messages, *, think, profile, max_tokens, cancel_event=None):
+                self.calls += 1
+                if self.calls <= 3:
+                    yield '<murray_tool>{"tool":"diag","domain":"os"}</murray_tool>'
+                else:
+                    yield "listo"
+
+        answer, _packed = MA.ask_llm(
+            cfg,
+            builder,
+            FakeLLM(),  # type: ignore[arg-type]
+            question="estado del host",
+            concise=True,
+            think=False,
+            profile="normal",
+            hits=[],
+            handoff="",
+            history=[],
+            resume_mode="short",
+            stream=False,
+            diag_client=FakeDiag(),  # type: ignore[arg-type]
+            allow_diag_tools=True,
+        )
+        self.assertEqual(answer, "listo")
+        self.assertEqual(len(queries), 3)
+        self.assertEqual(queries, ["os", "os", "os"])
+
 
 if __name__ == "__main__":
     suite = unittest.defaultTestLoader.loadTestsFromTestCase(MurrayAskTests)

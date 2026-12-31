@@ -299,6 +299,7 @@ class MockLLM:
         self.hang_entered = threading.Event()
         self.upstream_disconnect = threading.Event()
         self.tokens = ["Hola", " Murray"]
+        self.response_queue: list[list[str]] = []
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port = 0
@@ -340,6 +341,7 @@ class MockLLM:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
+                tokens = outer.response_queue.pop(0) if outer.response_queue else outer.tokens
                 if outer.hang_until_disconnect:
                     outer.hang_entered.set()
                     try:
@@ -366,7 +368,7 @@ class MockLLM:
                                 outer.upstream_disconnect.set()
                                 return
                     return
-                for tok in outer.tokens:
+                for tok in tokens:
                     payload = json.dumps({"choices": [{"delta": {"content": tok}}]})
                     self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
                     self.wfile.flush()
@@ -540,6 +542,77 @@ class MockWake:
                 pass
 
 
+class MockDiag:
+    def __init__(self, path: str) -> None:
+        self.path = path
+        self.requests: list[dict] = []
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(self.path)
+        sock.listen(8)
+        sock.settimeout(0.2)
+        self._sock = sock
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(1024)
+                    if not chunk:
+                        break
+                    raw += chunk
+                line = raw.decode("utf-8", errors="replace").strip()
+                payload = json.loads(line) if line else {}
+                self.requests.append(payload)
+                body = {
+                    "ok": True,
+                    "domain": payload.get("domain") or "summary",
+                    "service": payload.get("service"),
+                    "issues": [],
+                    "warnings": [],
+                    "summary": {"source": "mock-diag"},
+                }
+                conn.sendall((json.dumps(body) + "\n").encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+        if os.path.exists(self.path):
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+
 class APIFixture:
     def __init__(self) -> None:
         self.tmp = tempfile.TemporaryDirectory(prefix="murray-api-")
@@ -586,8 +659,10 @@ class APIFixture:
         )
         self.http_sock = str(self.root / "http.sock")
         self.wake_sock = str(self.root / "wake.sock")
+        self.diag_sock = str(self.root / "diag.sock")
         self.llm = MockLLM()
         self.wake = MockWake(self.wake_sock, self.llm)
+        self.diag = MockDiag(self.diag_sock)
         self.state: API.AppState | None = None
         self.server = None
         self.thread: threading.Thread | None = None
@@ -613,6 +688,7 @@ class APIFixture:
     def start_inprocess(self, idle_exit_sec: int = 120, sleep_exit_delay: float = 0.2) -> None:
         self.llm.start()
         self.wake.start()
+        self.diag.start()
         for key, value in self.env().items():
             self._old_env[key] = os.environ.get(key)
             os.environ[key] = value
@@ -620,6 +696,7 @@ class APIFixture:
             wake_sock=self.wake_sock,
             idle_exit_sec=idle_exit_sec,
             sleep_exit_delay=sleep_exit_delay,
+            diag_sock=self.diag_sock,
         )
         handler = API.make_handler(self.state)
         server, _owned = API.create_server(
@@ -649,6 +726,7 @@ class APIFixture:
             self.thread.join(timeout=3)
         self.wake.stop()
         self.llm.stop()
+        self.diag.stop()
         for key, old in self._old_env.items():
             if old is None:
                 os.environ.pop(key, None)
@@ -1377,6 +1455,108 @@ class MurrayAskAPITests(unittest.TestCase):
         finally:
             API.MA.retrieve_for_question = orig  # type: ignore[method-assign]
 
+    def test_get_diag_ok_invalid_and_unavailable_without_wake(self) -> None:
+        before = list(self.fx.wake.commands)
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/diag?domain=summary")
+        self.assertEqual(status, 200, body)
+        payload = json.loads(body.decode("utf-8"))
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["domain"], "summary")
+        self.assertEqual(self.fx.wake.commands, before)
+        self.assertFalse(self.fx.llm.healthy)
+
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/diag?domain=nope")
+        self.assertEqual(status, 400)
+        status, _h, body = http_unix(
+            self.fx.http_sock, "GET", "/api/ask/diag?domain=arr&service=../bad"
+        )
+        self.assertEqual(status, 400)
+
+        self.fx.diag.stop()
+        status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/diag?domain=summary")
+        self.assertEqual(status, 503)
+        err = json.loads(body.decode("utf-8"))
+        self.assertEqual(err.get("error"), "diag_unavailable")
+        self.assertEqual(self.fx.wake.commands, before)
+        self.fx.diag.start()
+
+    def test_chat_diag_domain_and_tool_loop_emit_sse_tool_events(self) -> None:
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/wake",
+            body={"profile": "normal", "preload_embedder": False, "mute_quips": True},
+        )
+        self.fx.wait_ready()
+        code, _headers, events, _raw = read_sse_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/chat",
+            body={
+                "message": "estado del portal",
+                "session_id": "sess-diag-domain",
+                "mute_quips": True,
+                "diag_domain": "portal",
+            },
+        )
+        self.assertEqual(code, 200)
+        tool_events = [payload for name, payload in events if name == "tool"]
+        self.assertGreaterEqual(len(tool_events), 2)
+        self.assertEqual(tool_events[0].get("phase"), "call")
+        self.assertEqual(tool_events[1].get("phase"), "result")
+        self.assertTrue(any(req.get("domain") == "portal" for req in self.fx.diag.requests))
+
+        self.fx.llm.response_queue = [
+            ['<murray_tool>{"tool":"diag","domain":"os"}</murray_tool>'],
+            ["host ok"],
+        ]
+        code, _headers, events, _raw = read_sse_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/chat",
+            body={
+                "message": "revisa cpu",
+                "session_id": "sess-diag-tools",
+                "mute_quips": True,
+                "allow_diag_tools": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        phases = [payload.get("phase") for name, payload in events if name == "tool"]
+        self.assertIn("call", phases)
+        self.assertIn("result", phases)
+        tokens = "".join(
+            str(payload.get("delta") or "") for name, payload in events if name == "token"
+        )
+        self.assertIn("host ok", tokens)
+        self.assertNotIn("murray_tool", tokens)
+
+        self.fx.llm.response_queue = [
+            ['<murray_tool>{"tool":"diag","domain":"net"}</murray_tool>'],
+            ['<murray_tool>{"tool":"diag","domain":"net"}</murray_tool>'],
+            ['<murray_tool>{"tool":"diag","domain":"net"}</murray_tool>'],
+            ['<murray_tool>{"tool":"diag","domain":"net"}</murray_tool>'],
+            ["fin"],
+        ]
+        code, _headers, events, _raw = read_sse_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/chat",
+            body={
+                "message": "loop",
+                "session_id": "sess-diag-cap",
+                "mute_quips": True,
+                "allow_diag_tools": True,
+            },
+        )
+        self.assertEqual(code, 200)
+        calls = [
+            payload
+            for name, payload in events
+            if name == "tool" and payload.get("phase") == "call"
+        ]
+        self.assertEqual(len(calls), 3)
+
 
 def _write(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -1712,6 +1892,7 @@ class MurrayAskAPIProcessTests(unittest.TestCase):
                 proc.wait(timeout=2)
             fx.wake.stop()
             fx.llm.stop()
+            fx.diag.stop()
             fx.tmp.cleanup()
 
     def test_sleep_auto_exit_subprocess(self) -> None:
@@ -1772,6 +1953,7 @@ class MurrayAskAPIProcessTests(unittest.TestCase):
                 proc.wait(timeout=2)
             fx.wake.stop()
             fx.llm.stop()
+            fx.diag.stop()
             fx.tmp.cleanup()
 
 
@@ -1825,6 +2007,7 @@ os.execv(sys.executable, [sys.executable, "-B", api_py, "--wake-sock", wake_sock
             proc.wait(timeout=2)
             fx.wake.stop()
             fx.llm.stop()
+            fx.diag.stop()
             fx.tmp.cleanup()
 
 

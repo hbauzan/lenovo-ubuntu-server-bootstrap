@@ -31,6 +31,15 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 from urllib.parse import quote, urlparse
 
+DEFAULT_DIAG_SOCK = "/run/murray-llm/diag/diag.sock"
+DEFAULT_DIAG_BIN = "/usr/local/bin/murray-diag"
+MAX_DIAG_TOOL_STEPS = 3
+DIAG_READ_MAX_BYTES = 256 * 1024
+DIAG_QUERY_TIMEOUT_SEC = 15.0
+DIAG_PROMPT_TOKEN_CAP = 700
+DIAG_DOMAINS = ("summary", "os", "net", "storage", "docker", "arr", "media", "portal", "all")
+DIAG_SERVICE_RE = re.compile(r"^[a-z0-9._-]{1,40}$")
+TOOL_TAG_RE = re.compile(r"<murray_tool>\s*(\{.*?\})\s*</murray_tool>", re.DOTALL)
 SCHEMA_VERSION = "1"
 EMBED_DIM = 384
 ONNX_FILENAME = "multilingual-e5-small-model_O4.onnx"
@@ -325,6 +334,8 @@ class Config:
     ctl_bin: Path
     snapshot_bin: Path
     quip_state: Path
+    diag_sock: Path
+    diag_bin: Path
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -340,6 +351,8 @@ class Config:
                 os.environ.get("MURRAY_SNAPSHOT_BIN", "/usr/local/bin/murray-daily-snapshot")
             ),
             quip_state=Path(os.environ.get("QUIP_STATE_FILE", "/run/murray-llm/quip-idx")),
+            diag_sock=Path(os.environ.get("MURRAY_DIAG_SOCK", DEFAULT_DIAG_SOCK)),
+            diag_bin=Path(os.environ.get("MURRAY_DIAG_BIN", DEFAULT_DIAG_BIN)),
         )
 
     @property
@@ -1210,6 +1223,190 @@ class HandoffStore:
         return "\n".join(lines) + "\n"
 
 
+def clamp_diag_tail(value: int) -> int:
+    return max(0, min(200, int(value)))
+
+
+def validate_diag_domain(domain: str | None) -> str:
+    value = (domain or "summary").strip() or "summary"
+    if value not in DIAG_DOMAINS:
+        raise ValueError(f"invalid diag domain {value!r}")
+    return value
+
+
+def validate_diag_service(service: str | None) -> str | None:
+    if service is None or service == "":
+        return None
+    if not DIAG_SERVICE_RE.fullmatch(service):
+        raise ValueError(f"invalid diag service {service!r}")
+    return service
+
+
+def extract_tool_calls(text: str) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for match in TOOL_TAG_RE.finditer(text or ""):
+        try:
+            payload = json.loads(match.group(1))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(payload, dict) and payload.get("tool") == "diag":
+            calls.append(payload)
+    return calls
+
+
+def strip_tool_tags(text: str) -> str:
+    cleaned = TOOL_TAG_RE.sub("", text or "")
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def format_diag_for_prompt(payload: dict[str, Any], token_cap: int = DIAG_PROMPT_TOKEN_CAP) -> str:
+    issues = payload.get("issues") if isinstance(payload.get("issues"), list) else []
+    compact = {
+        "ok": payload.get("ok"),
+        "domain": payload.get("domain"),
+        "service": payload.get("service"),
+        "issues": issues[:12],
+        "warnings": (payload.get("warnings") or [])[:12],
+        "summary": payload.get("summary") or payload.get(str(payload.get("domain") or ""), {}),
+    }
+    text = json.dumps(compact, ensure_ascii=True, sort_keys=True)
+    if token_est(text) <= token_cap:
+        return text
+    max_chars = max(1, token_cap * 4)
+    return text[:max_chars]
+
+
+class DiagClient:
+    def __init__(
+        self,
+        diag_sock: str | Path,
+        diag_bin: str | Path | None = None,
+        *,
+        allow_local_fallback: bool = False,
+        timeout: float = DIAG_QUERY_TIMEOUT_SEC,
+    ) -> None:
+        self.diag_sock = str(diag_sock)
+        self.diag_bin = Path(diag_bin) if diag_bin else Path(DEFAULT_DIAG_BIN)
+        self.allow_local_fallback = bool(allow_local_fallback)
+        self.timeout = float(timeout)
+
+    def available(self) -> bool:
+        if self.diag_sock and os.path.exists(self.diag_sock):
+            return True
+        return bool(self.allow_local_fallback and self._local_diag_path() is not None)
+
+    def _local_diag_path(self) -> Path | None:
+        candidates = [
+            self.diag_bin,
+            Path(__file__).resolve().parent / "murray-diag.py",
+        ]
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    def query(
+        self,
+        domain: str = "summary",
+        service: str | None = None,
+        tail: int = 40,
+        include_stats: bool = False,
+    ) -> dict[str, Any]:
+        domain = validate_diag_domain(domain)
+        service = validate_diag_service(service)
+        tail = clamp_diag_tail(tail)
+        request = {
+            "domain": domain,
+            "tail": tail,
+            "include_stats": bool(include_stats),
+        }
+        if service:
+            request["service"] = service
+        if self.diag_sock and os.path.exists(self.diag_sock):
+            return self._query_sock(request)
+        if self.allow_local_fallback:
+            local = self._local_diag_path()
+            if local is not None:
+                return self._query_local(local, domain, service, tail, include_stats)
+        raise RuntimeError("diag_unavailable")
+
+    def _query_sock(self, request: dict[str, Any]) -> dict[str, Any]:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.diag_sock)
+            sock.sendall((json.dumps(request, ensure_ascii=True) + "\n").encode("utf-8"))
+            chunks: list[bytes] = []
+            total = 0
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                total += len(data)
+                if total > DIAG_READ_MAX_BYTES:
+                    raise RuntimeError("diag response too large")
+                chunks.append(data)
+        except OSError as exc:
+            raise RuntimeError(f"diag socket failed: {exc}") from exc
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
+        if not raw:
+            raise RuntimeError("empty diag stdout")
+        try:
+            parsed = json.loads(raw.splitlines()[-1] if raw.startswith("{") is False else raw)
+        except json.JSONDecodeError:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise RuntimeError(f"diag JSON invalid: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError("diag JSON is not an object")
+        return parsed
+
+    def _query_local(
+        self,
+        path: Path,
+        domain: str,
+        service: str | None,
+        tail: int,
+        include_stats: bool,
+    ) -> dict[str, Any]:
+        argv = [sys.executable, "-B", str(path), "--domain", domain, "--tail", str(tail), "--json"]
+        if path.suffix != ".py" and os.access(path, os.X_OK):
+            argv = [str(path), "--domain", domain, "--tail", str(tail), "--json"]
+        if service:
+            argv.extend(["--service", service])
+        if include_stats:
+            argv.append("--include-stats")
+        proc = subprocess.run(
+            argv,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=self.timeout,
+            shell=False,
+        )
+        raw = (proc.stdout or "").strip()
+        if not raw:
+            raise RuntimeError((proc.stderr or "empty local diag stdout").strip())
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise RuntimeError("local diag JSON is not an object")
+        return parsed
+
+
+def diag_client_from_cfg(cfg: Config, *, allow_local_fallback: bool) -> DiagClient:
+    return DiagClient(
+        cfg.diag_sock,
+        cfg.diag_bin,
+        allow_local_fallback=allow_local_fallback,
+    )
+
+
 class PromptBuilder:
     def __init__(self, ctx_size: int = 4096, evidence_max: int | None = None):
         self.ctx_size = ctx_size
@@ -1222,7 +1419,9 @@ class PromptBuilder:
             evidence_max_from_env() if evidence_max is None else clamp_evidence_max(evidence_max)
         )
 
-    def system_prompt(self, concise: bool, *, no_rag: bool = False) -> str:
+    def system_prompt(
+        self, concise: bool, *, no_rag: bool = False, diag_tools_enabled: bool = False
+    ) -> str:
         if no_rag:
             if concise:
                 text = (
@@ -1242,7 +1441,14 @@ class PromptBuilder:
                     "paths, config ni secretos; si preguntan por el host, deci que la "
                     "KB esta off y sugeri elegir un contexto."
                 )
-            return self._trim_tokens(text, self.system_cap)
+            trimmed = self._trim_tokens(text, self.system_cap)
+            if diag_tools_enabled:
+                trimmed += (
+                    " Para diagnostico vivo emiti exactamente "
+                    '<murray_tool>{"tool":"diag","domain":"summary"}</murray_tool> '
+                    f"(max {MAX_DIAG_TOOL_STEPS} llamadas). No inventes estado del host."
+                )
+            return trimmed
         if concise:
             text = (
                 "Sos un sysadmin senior en espanol rioplatense (voseo). "
@@ -1266,7 +1472,14 @@ class PromptBuilder:
                 "Si falta evidencia, decilo y sugeri volver a correr murray-ask con otro -c <scope> "
                 "(ej. -c fandango3,arr); nunca inventes un comando llamado 'scope'."
             )
-        return self._trim_tokens(text, self.system_cap)
+        trimmed = self._trim_tokens(text, self.system_cap)
+        if diag_tools_enabled:
+            trimmed += (
+                " Para diagnostico vivo emiti exactamente "
+                '<murray_tool>{"tool":"diag","domain":"summary"}</murray_tool> '
+                f"(max {MAX_DIAG_TOOL_STEPS} llamadas). No inventes estado del host."
+            )
+        return trimmed
 
     def _trim_tokens(self, text: str, cap: int) -> str:
         if token_est(text) <= cap:
@@ -1327,12 +1540,16 @@ class PromptBuilder:
         cap = min(self.evidence_max, max(0, available))
         return cap
 
-    def _assemble_user(self, handoff_txt: str, evidence: str, question: str) -> str:
+    def _assemble_user(
+        self, handoff_txt: str, evidence: str, question: str, diag_context: str = ""
+    ) -> str:
         user_parts = []
         if handoff_txt:
             user_parts.append("HANDOFF CONTEXT:\n" + handoff_txt)
         if evidence:
             user_parts.append("EVIDENCE:\n" + evidence)
+        if diag_context:
+            user_parts.append("LIVE DIAGNOSTICS:\n" + diag_context)
         user_parts.append("QUESTION:\n" + question)
         return "\n\n".join(user_parts)
 
@@ -1346,8 +1563,13 @@ class PromptBuilder:
         history: list[dict[str, str]] | None = None,
         resume_mode: str = "short",
         no_rag: bool = False,
+        diag_tools_enabled: bool = False,
+        diag_context: str = "",
     ) -> dict[str, Any]:
-        system = self.system_prompt(concise, no_rag=no_rag)
+        system = self.system_prompt(
+            concise, no_rag=no_rag, diag_tools_enabled=diag_tools_enabled
+        )
+        diag_txt = self._trim_tokens(diag_context, DIAG_PROMPT_TOKEN_CAP) if diag_context else ""
         handoff_cap = self.full_cap if resume_mode == "full" else self.short_cap
         handoff_txt = self._trim_tokens(handoff, handoff_cap) if handoff else ""
         hist_msgs = history or []
@@ -1365,8 +1587,10 @@ class PromptBuilder:
             evidence, used_hits = "", []
         else:
             ev_budget = self.evidence_budget(system, handoff_txt, hist_txt, question)
+            if diag_txt:
+                ev_budget = max(0, ev_budget - token_est(diag_txt) - 8)
             evidence, used_hits = self.pack_evidence(hits, ev_budget)
-        user = self._assemble_user(handoff_txt, evidence, question)
+        user = self._assemble_user(handoff_txt, evidence, question, diag_txt)
         messages = [{"role": "system", "content": system}]
         messages.extend(kept_hist)
         messages.append({"role": "user", "content": user})
@@ -1384,7 +1608,7 @@ class PromptBuilder:
                 handoff_txt = handoff_txt[: max(0, len(handoff_txt) - trim_chars)].rstrip()
                 if len(handoff_txt) < 20:
                     handoff_txt = ""
-            user = self._assemble_user(handoff_txt, evidence, question)
+            user = self._assemble_user(handoff_txt, evidence, question, diag_txt)
             messages[-1]["content"] = user
             prompt_tokens = sum(token_est(m["content"]) for m in messages)
         return {
@@ -1831,6 +2055,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--json", action="store_true")
     p.add_argument("--deep", action="store_true")
     p.add_argument("-y", "--yes", action="store_true")
+    p.add_argument("--diag", nargs="?", const="summary", default=None)
+    p.add_argument("--allow-diag-tools", action="store_true")
     return p
 
 
@@ -1948,6 +2174,10 @@ def ask_llm(
     resume_mode: str,
     stream: bool,
     progress: bool = False,
+    diag_client: DiagClient | None = None,
+    allow_diag_tools: bool = False,
+    diag_context: str = "",
+    no_rag: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     packed = builder.build(
         question=question,
@@ -1956,31 +2186,77 @@ def ask_llm(
         handoff=handoff,
         history=history,
         resume_mode=resume_mode,
+        no_rag=no_rag,
+        diag_tools_enabled=allow_diag_tools,
+        diag_context=diag_context,
     )
     if progress:
         eprint(
             f"[murray-ask] evaluando prompt (~{packed['prompt_tokens']} tok, {len(packed['hits'])} chunks)..."
         )
     heartbeat = Heartbeat(cfg.ctl_bin, interval=60.0)
-    pieces: list[str] = []
     heartbeat.start()
+    answer = ""
     try:
-        for token in client.stream_chat(
-            packed["messages"],
-            think=think,
-            profile=profile,
-            max_tokens=max(128, packed["generation_headroom"]),
-        ):
-            pieces.append(token)
-            if stream:
-                sys.stdout.write(token)
-                sys.stdout.flush()
-        if stream:
+        steps = 0
+        live_diag = diag_context
+        while True:
+            pieces: list[str] = []
+            emit_tokens = stream and not allow_diag_tools
+            for token in client.stream_chat(
+                packed["messages"],
+                think=think,
+                profile=profile,
+                max_tokens=max(128, packed["generation_headroom"]),
+            ):
+                pieces.append(token)
+                if emit_tokens:
+                    sys.stdout.write(token)
+                    sys.stdout.flush()
+            answer = "".join(pieces)
+            calls = extract_tool_calls(answer) if allow_diag_tools else []
+            if not calls or diag_client is None or steps >= MAX_DIAG_TOOL_STEPS:
+                break
+            call = calls[0]
+            steps += 1
+            domain = str(call.get("domain") or "summary")
+            service = call.get("service")
+            tail = call.get("tail", 40)
+            if progress:
+                eprint(f"[murray-ask] diag tool step {steps}/{MAX_DIAG_TOOL_STEPS} domain={domain}")
+            try:
+                payload = diag_client.query(
+                    domain=domain,
+                    service=None if service in (None, "") else str(service),
+                    tail=int(tail) if not isinstance(tail, bool) else 40,
+                    include_stats=bool(call.get("include_stats")),
+                )
+                live_diag = format_diag_for_prompt(payload)
+            except (RuntimeError, ValueError, TypeError, json.JSONDecodeError) as exc:
+                live_diag = json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=True)
+            packed = builder.build(
+                question=question,
+                concise=concise,
+                hits=hits,
+                handoff=handoff,
+                history=history,
+                resume_mode=resume_mode,
+                no_rag=no_rag,
+                diag_tools_enabled=allow_diag_tools and steps < MAX_DIAG_TOOL_STEPS,
+                diag_context=live_diag,
+            )
+        if allow_diag_tools:
+            answer = strip_tool_tags(answer)
+        if stream and allow_diag_tools:
+            sys.stdout.write(answer)
+            sys.stdout.write("\n")
+            sys.stdout.flush()
+        elif stream:
             sys.stdout.write("\n")
             sys.stdout.flush()
     finally:
         heartbeat.stop()
-    return "".join(pieces), packed
+    return answer, packed
 
 
 def ensure_profile(cfg: Config, profile: str, json_mode: bool = False) -> None:
@@ -2618,7 +2894,10 @@ def run_repl(
     context = args.context
     concise = bool(args.concise)
     quiet = bool(args.quiet_lore or args.no_quips)
-    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /deep /fresh /handoffs /handoff /sources /sleep")
+    print("Murray REPL. /quit para salir. /help no hace falta: /context /contexts /concise /murray /quiet-lore /deep /fresh /handoffs /handoff /sources /sleep /diag /tools")
+    last_diag = ""
+    allow_diag_tools = bool(getattr(args, "allow_diag_tools", False))
+    diag_client = diag_client_from_cfg(cfg, allow_local_fallback=True)
     while True:
         try:
             line = input("murray> ").strip()
@@ -2695,6 +2974,21 @@ def run_repl(
             for hit in state.last_hits:
                 print(f"{hit.score:.4f} {hit.citation}")
             continue
+        if line == "/tools":
+            allow_diag_tools = not allow_diag_tools
+            print(f"diag tools {'on' if allow_diag_tools else 'off'}")
+            continue
+        if line == "/diag" or line.startswith("/diag "):
+            parts = line.split()
+            domain = parts[1] if len(parts) > 1 else "summary"
+            service = parts[2] if len(parts) > 2 else None
+            try:
+                payload = diag_client.query(domain=domain, service=service)
+                last_diag = format_diag_for_prompt(payload)
+                print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
+            except (RuntimeError, ValueError) as exc:
+                eprint(f"murray-ask: {exc}")
+            continue
         question = line
         if args.fresh:
             refresh_snapshot(cfg)
@@ -2731,6 +3025,9 @@ def run_repl(
                 resume_mode=resume_mode,
                 stream=True,
                 progress=True,
+                diag_client=diag_client,
+                allow_diag_tools=allow_diag_tools,
+                diag_context=last_diag,
             )
         except Exception as exc:  # noqa: BLE001
             eprint(f"murray-ask: {exc}")
@@ -2821,6 +3118,24 @@ def main(argv: list[str] | None = None) -> int:
         question = " ".join(args.question).strip()
         tty = is_interactive_tty()
         want_repl = bool(args.interactive)
+        diag_client = diag_client_from_cfg(cfg, allow_local_fallback=True)
+        diag_context = ""
+        if args.diag is not None:
+            try:
+                payload = diag_client.query(domain=str(args.diag))
+            except (RuntimeError, ValueError) as exc:
+                if args.json:
+                    emit_json({"ok": False, "error": str(exc)})
+                else:
+                    eprint(f"murray-ask: {exc}")
+                return 2
+            diag_context = format_diag_for_prompt(payload)
+            if not question and not want_repl:
+                if args.json:
+                    emit_json(payload)
+                else:
+                    sys.stdout.write(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+                return 0
 
         if args.resume and not question and not args.save_handoff and not want_repl:
             text = store.load(args.resume)
@@ -2956,6 +3271,9 @@ def main(argv: list[str] | None = None) -> int:
                 resume_mode=resume_mode,
                 stream=not args.json,
                 progress=not args.json,
+                diag_client=diag_client,
+                allow_diag_tools=bool(args.allow_diag_tools),
+                diag_context=diag_context,
             )
         except Exception as exc:  # noqa: BLE001
             llm_error = str(exc)

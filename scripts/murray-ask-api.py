@@ -21,7 +21,7 @@ import traceback
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Iterator
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 MAX_BODY_BYTES = 16384
 STATUS_FAST_TTL_SEC = 3.0
@@ -31,6 +31,7 @@ WAKE_EVENTS_TICK_SEC = 1.0
 DEFAULT_IDLE_EXIT_SEC = 120
 DEFAULT_SLEEP_EXIT_DELAY = 2.0
 DEFAULT_WAKE_SOCK = "/run/murray-llm/wake/wake.sock"
+DEFAULT_DIAG_SOCK = "/run/murray-llm/diag/diag.sock"
 SD_LISTEN_FD = 3
 METRICS_CACHE_SEC = 2.0
 HWMON_CPU_NAMES = {"coretemp", "k10temp", "zenpower", "acpitz"}
@@ -540,6 +541,7 @@ class AppState:
         proc_root: str = "/proc",
         sys_root: str = "/sys",
         metrics_cache_sec: float = METRICS_CACHE_SEC,
+        diag_sock: str = DEFAULT_DIAG_SOCK,
     ):
         self.cfg = MA.Config.from_env()
         self.retriever = MA.Retriever(self.cfg, json_mode=True, lazy_embedder=True)
@@ -553,6 +555,7 @@ class AppState:
         self.builder = MA.PromptBuilder(ctx_size=self.cfg.ctx_size)
         self.llm = MA.LLMClient(self.cfg)
         self.wake = WakeSocketClient(wake_sock)
+        self.diag = MA.DiagClient(diag_sock, allow_local_fallback=False)
         self.idle_exit_sec = int(idle_exit_sec)
         self.sleep_exit_delay = float(sleep_exit_delay)
         self.lock = threading.RLock()
@@ -1003,6 +1006,8 @@ def make_handler(state: AppState):
                     self._handle_wake_status()
                 elif path == "/api/ask/wake/events":
                     self._handle_wake_events()
+                elif path == "/api/ask/diag":
+                    self._handle_diag()
                 else:
                     self._send_json(404, {"ok": False, "error": "not_found"})
             except (BrokenPipeError, ConnectionResetError):
@@ -1123,6 +1128,28 @@ def make_handler(state: AppState):
                 "thermal": host.get("thermal") or {"cpu_temp_c": None, "sensors": []},
                 "load": host.get("load") or {},
             }
+            self._send_json(200, payload)
+
+        def _handle_diag(self) -> None:
+            query = parse_qs(urlparse(self.path).query)
+            domain_raw = (query.get("domain") or ["summary"])[0]
+            service_raw = (query.get("service") or [""])[0]
+            tail_raw = (query.get("tail") or ["40"])[0]
+            try:
+                domain = MA.validate_diag_domain(domain_raw)
+                service = MA.validate_diag_service(service_raw or None)
+                tail = MA.clamp_diag_tail(int(tail_raw))
+            except (TypeError, ValueError):
+                self._send_json(400, {"ok": False, "error": "invalid_diag_request"})
+                return
+            if not state.diag.diag_sock or not os.path.exists(state.diag.diag_sock):
+                self._send_json(503, {"ok": False, "error": "diag_unavailable"})
+                return
+            try:
+                payload = state.diag.query(domain=domain, service=service, tail=tail)
+            except RuntimeError:
+                self._send_json(503, {"ok": False, "error": "diag_unavailable"})
+                return
             self._send_json(200, payload)
 
         def _handle_health(self) -> None:
@@ -1394,6 +1421,9 @@ def make_handler(state: AppState):
             resume = str(body.get("resume") or "none").strip() or "none"
             session_id = str(body.get("session_id") or "").strip() or f"api-{int(time.time())}"
             no_rag = self._wants_no_rag(body)
+            diag_domain = str(body.get("diag_domain") or "").strip()
+            allow_diag_tools = bool(body.get("allow_diag_tools"))
+            diag_context = ""
             contexts = body.get("contexts")
             context = None
             if isinstance(contexts, list) and contexts:
@@ -1505,6 +1535,33 @@ def make_handler(state: AppState):
                     quip_label = "charla libre" if no_rag else (context or "all")
                     quip = state.quips.next_quip(quip_label)
                     self._sse_event("quip", {"text": quip})
+                if diag_domain:
+                    try:
+                        domain = MA.validate_diag_domain(diag_domain)
+                    except ValueError as exc:
+                        self._sse_event("error", {"error": str(exc)})
+                        return
+                    self._sse_event(
+                        "tool",
+                        {"kind": "diag", "phase": "call", "domain": domain},
+                    )
+                    if cancel_event.is_set():
+                        return
+                    try:
+                        diag_payload = state.diag.query(domain=domain)
+                        diag_context = MA.format_diag_for_prompt(diag_payload)
+                    except (RuntimeError, ValueError) as exc:
+                        diag_payload = {"ok": False, "error": str(exc)}
+                        diag_context = MA.format_diag_for_prompt(diag_payload)
+                    self._sse_event(
+                        "tool",
+                        {
+                            "kind": "diag",
+                            "phase": "result",
+                            "domain": domain,
+                            "payload": diag_payload,
+                        },
+                    )
                 if no_rag:
                     hits, label = [], "none"
                     session.scopes_label = "none"
@@ -1516,6 +1573,8 @@ def make_handler(state: AppState):
                         history=session.history,
                         resume_mode=resume_mode,
                         no_rag=True,
+                        diag_tools_enabled=allow_diag_tools,
+                        diag_context=diag_context,
                     )
                     citations: list[dict[str, Any]] = []
                     self._sse_event("sources", {"citations": citations})
@@ -1541,6 +1600,8 @@ def make_handler(state: AppState):
                         handoff=handoff,
                         history=session.history,
                         resume_mode=resume_mode,
+                        diag_tools_enabled=allow_diag_tools,
+                        diag_context=diag_context,
                     )
                     citations = [
                         {
@@ -1564,26 +1625,85 @@ def make_handler(state: AppState):
                 heartbeat.start()
                 keepalive_active.set()
                 pieces: list[str] = []
-                token_iter = self._llm_stream_chat(
-                    packed["messages"],
-                    think=think,
-                    profile=profile,
-                    max_tokens=max(128, int(packed.get("generation_headroom") or 128)),
-                    cancel_event=cancel_event,
-                )
-                for delta in token_iter:
+                steps = 0
+                answer = ""
+                while True:
+                    pieces = []
+                    token_iter = self._llm_stream_chat(
+                        packed["messages"],
+                        think=think,
+                        profile=profile,
+                        max_tokens=max(128, int(packed.get("generation_headroom") or 128)),
+                        cancel_event=cancel_event,
+                    )
+                    for delta in token_iter:
+                        if cancel_event.is_set():
+                            return
+                        first_token_seen.set()
+                        pieces.append(delta)
+                        if not allow_diag_tools:
+                            try:
+                                self._sse_event("token", {"delta": delta})
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                cancel_event.set()
+                                return
                     if cancel_event.is_set():
                         return
-                    first_token_seen.set()
-                    pieces.append(delta)
-                    try:
-                        self._sse_event("token", {"delta": delta})
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        cancel_event.set()
+                    answer = "".join(pieces)
+                    calls = MA.extract_tool_calls(answer) if allow_diag_tools else []
+                    if not calls or steps >= MA.MAX_DIAG_TOOL_STEPS:
+                        break
+                    call = calls[0]
+                    steps += 1
+                    domain = str(call.get("domain") or "summary")
+                    service = call.get("service")
+                    self._sse_event(
+                        "tool",
+                        {
+                            "kind": "diag",
+                            "phase": "call",
+                            "domain": domain,
+                            "service": service,
+                            "step": steps,
+                        },
+                    )
+                    if cancel_event.is_set():
                         return
-                if cancel_event.is_set():
-                    return
-                answer = "".join(pieces)
+                    try:
+                        diag_payload = state.diag.query(
+                            domain=domain,
+                            service=None if service in (None, "") else str(service),
+                            tail=int(call.get("tail") or 40),
+                        )
+                        diag_context = MA.format_diag_for_prompt(diag_payload)
+                    except (RuntimeError, ValueError, TypeError) as exc:
+                        diag_payload = {"ok": False, "error": str(exc)}
+                        diag_context = MA.format_diag_for_prompt(diag_payload)
+                    self._sse_event(
+                        "tool",
+                        {
+                            "kind": "diag",
+                            "phase": "result",
+                            "domain": domain,
+                            "step": steps,
+                            "payload": diag_payload,
+                        },
+                    )
+                    packed = builder.build(
+                        question=message,
+                        concise=concise,
+                        hits=hits if not no_rag else [],
+                        handoff=handoff,
+                        history=session.history,
+                        resume_mode=resume_mode,
+                        no_rag=no_rag,
+                        diag_tools_enabled=allow_diag_tools and steps < MA.MAX_DIAG_TOOL_STEPS,
+                        diag_context=diag_context,
+                    )
+                if allow_diag_tools:
+                    answer = MA.strip_tool_tags(answer)
+                    if answer:
+                        self._sse_event("token", {"delta": answer})
                 session.last_hits = list(packed.get("hits") or hits)
                 session.last_answer = answer
                 session.last_question = message
@@ -1715,6 +1835,10 @@ def build_parser() -> argparse.ArgumentParser:
         default=os.environ.get("MURRAY_WAKE_SOCK", DEFAULT_WAKE_SOCK),
     )
     parser.add_argument(
+        "--diag-sock",
+        default=os.environ.get("MURRAY_DIAG_SOCK", DEFAULT_DIAG_SOCK),
+    )
+    parser.add_argument(
         "--idle-exit-sec",
         type=int,
         default=int(os.environ.get("API_IDLE_EXIT_SEC", str(DEFAULT_IDLE_EXIT_SEC))),
@@ -1792,6 +1916,7 @@ def main(argv: list[str] | None = None) -> int:
         wake_sock=args.wake_sock,
         idle_exit_sec=args.idle_exit_sec,
         sleep_exit_delay=args.sleep_exit_delay,
+        diag_sock=args.diag_sock,
     )
     handler = make_handler(state)
     owned_unix = None
