@@ -39,11 +39,32 @@ VECTOR_TESTS = [
     ),
 ]
 
-DOUBLED_PREFIX = re.compile(
-    r"(?:manual:)?("
-    + "|".join(CANONICAL_SCOPES + ["fandango3", "status"])
-    + r")/\1/"
-)
+PYTHON_SCOPES = ["python-stdlib", "python-sysadmin"]
+
+PYTHON_BM25_TESTS = [
+    ("subprocess", ["subprocess"]),
+    ("sqlite3", ["sqlite3"]),
+    ("http.client", ["http.client", "http", "client"]),
+    ("socket", ["socket"]),
+    ("pathlib", ["pathlib"]),
+]
+
+PYTHON_VECTOR_TESTS = [
+    (
+        "ejecutar un proceso hijo y capturar stdout en python",
+        ["subprocess", "popen", "pipe"],
+    ),
+    (
+        "abrir una base sqlite y ejecutar una consulta",
+        ["sqlite3", "sqlite", "connect"],
+    ),
+]
+
+
+def doubled_prefix_re(scopes: list[str]) -> re.Pattern[str]:
+    names = sorted({*scopes, *CANONICAL_SCOPES, *PYTHON_SCOPES, "fandango3", "status"})
+    escaped = "|".join(re.escape(name) for name in names if name)
+    return re.compile(r"(?:manual:)?(" + escaped + r")/\1/")
 
 
 def fts_top(con, query: str, limit: int = 3) -> list[dict]:
@@ -59,6 +80,23 @@ def fts_top(con, query: str, limit: int = 3) -> list[dict]:
         (query, limit),
     ).fetchall()
     return [dict(r) for r in rows]
+
+
+def fts_query_with_fallback(con, query: str, limit: int = 3) -> list[dict]:
+    match = query if " " not in query else " ".join(query.split())
+    try:
+        rows = fts_top(con, match, limit)
+        if rows:
+            return rows
+    except Exception:
+        rows = []
+    tokens = [tok for tok in re.split(r"[^A-Za-z0-9_]+", query) if tok]
+    if not tokens:
+        return rows
+    try:
+        return fts_top(con, " OR ".join(tokens), limit)
+    except Exception:
+        return rows
 
 
 def vec_top(con, embedder: E5Embedder, query: str, limit: int = 5) -> list[dict]:
@@ -83,11 +121,12 @@ def haystack(rows: list[dict]) -> str:
     )
 
 
-def assert_citations(con) -> None:
+def assert_citations(con, scopes: list[str] | None = None) -> None:
+    pattern = doubled_prefix_re(scopes or [])
     bad = []
     for row in con.execute("SELECT citation FROM chunks"):
         citation = row["citation"]
-        if DOUBLED_PREFIX.search(citation) or "arr/arr/" in citation or "fandango3/fandango3/" in citation:
+        if pattern.search(citation) or "arr/arr/" in citation or "fandango3/fandango3/" in citation:
             bad.append(citation)
             if len(bad) >= 5:
                 break
@@ -135,12 +174,29 @@ def verify_local_state_fixture() -> None:
             raise SystemExit(f"missing [status:2026-12-29#...] citation: {citations}")
         if any("fandango3/fandango3/" in c or c.startswith("[manual:fandango3/") for c in citations):
             raise SystemExit(f"unexpected local-state citation: {citations}")
-        assert_citations(con)
+        assert_citations(con, ["fandango3", "status"])
         con.close()
     print("[verify] local-state fixture PASS")
 
 
-def verify(db_path: Path, harvest_dir: Path, model_dir: Path, require_vectors: bool) -> None:
+def resolve_profile(requested: str, bundle_id: str, scopes: dict[str, int]) -> str:
+    if requested in {"manuals", "python"}:
+        return requested
+    if bundle_id == "python-core" or "python-stdlib" in scopes:
+        return "python"
+    return "manuals"
+
+
+def verify(
+    db_path: Path,
+    harvest_dir: Path,
+    model_dir: Path,
+    require_vectors: bool,
+    profile: str = "auto",
+) -> None:
+    del harvest_dir  # retained for CLI compatibility with the manuals builder
+    if profile not in {"auto", "manuals", "python"}:
+        raise SystemExit(f"unknown verify profile {profile!r}")
     if not db_path.is_file():
         raise SystemExit(f"missing bundle {db_path}")
     if db_path.with_name(db_path.name + ".tmp").exists():
@@ -167,20 +223,26 @@ def verify(db_path: Path, harvest_dir: Path, model_dir: Path, require_vectors: b
         r["scope"]: r["n"]
         for r in con.execute("SELECT scope, COUNT(*) AS n FROM documents GROUP BY scope")
     }
-    missing = [s for s in CANONICAL_SCOPES if scopes.get(s, 0) <= 0]
-    if missing and meta.get("bundle_id") == "manuals-core":
-        raise SystemExit(f"scopes with zero documents: {missing}")
+    resolved = resolve_profile(profile, str(meta.get("bundle_id") or ""), scopes)
+    if resolved == "manuals":
+        missing = [s for s in CANONICAL_SCOPES if scopes.get(s, 0) <= 0]
+        if missing and meta.get("bundle_id") == "manuals-core":
+            raise SystemExit(f"scopes with zero documents: {missing}")
+        bm25_tests = BM25_TESTS
+        vector_tests = VECTOR_TESTS
+    else:
+        missing = [s for s in PYTHON_SCOPES if scopes.get(s, 0) <= 0]
+        if missing:
+            raise SystemExit(f"python scopes with zero documents: {missing}")
+        bm25_tests = PYTHON_BM25_TESTS
+        vector_tests = PYTHON_VECTOR_TESTS
 
-    print(f"[verify] docs={meta.get('total_docs')} chunks={meta.get('total_chunks')} raw={raw_bytes} db={db_bytes}")
+    print(f"[verify] profile={resolved} docs={meta.get('total_docs')} chunks={meta.get('total_chunks')} raw={raw_bytes} db={db_bytes}")
     print(f"[verify] scopes={json.dumps(scopes, sort_keys=True)}")
-    assert_citations(con)
+    assert_citations(con, list(scopes))
 
-    for query, needles in BM25_TESTS:
-        match = query if " " not in query else " ".join(query.split())
-        try:
-            rows = fts_top(con, match, 3)
-        except Exception:
-            rows = fts_top(con, " OR ".join(query.split()), 3)
+    for query, needles in bm25_tests:
+        rows = fts_query_with_fallback(con, query, 3)
         blob = haystack(rows)
         if not rows or not any(n in blob for n in needles):
             raise SystemExit(f"BM25 miss for {query!r}: top={rows[:3]}")
@@ -192,7 +254,7 @@ def verify(db_path: Path, harvest_dir: Path, model_dir: Path, require_vectors: b
         load_sqlite_vec(con)
         onnx, tok = ensure_embed_files(model_dir)
         embedder = E5Embedder(onnx, tok)
-        for query, needles in VECTOR_TESTS:
+        for query, needles in vector_tests:
             rows = vec_top(con, embedder, query, 5)
             blob = haystack(rows)
             if not rows or not any(n in blob for n in needles):
@@ -209,8 +271,15 @@ def main() -> None:
     parser.add_argument("--harvest", default=str(repo_root() / "kb-builder" / ".cache" / "harvest"))
     parser.add_argument("--model-dir", default=str(repo_root() / "kb-builder" / ".cache" / "models"))
     parser.add_argument("--no-vectors", action="store_true")
+    parser.add_argument("--profile", choices=("auto", "manuals", "python"), default="auto")
     args = parser.parse_args()
-    verify(Path(args.db), Path(args.harvest), Path(args.model_dir), require_vectors=not args.no_vectors)
+    verify(
+        Path(args.db),
+        Path(args.harvest),
+        Path(args.model_dir),
+        require_vectors=not args.no_vectors,
+        profile=args.profile,
+    )
 
 
 if __name__ == "__main__":

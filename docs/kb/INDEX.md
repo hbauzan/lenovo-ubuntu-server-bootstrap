@@ -13,6 +13,7 @@ All files under `docs/kb/` are indexed in `local-state.sqlite` under scope `fand
 | `04-arr-byparr-recyclarr.md` | `arr` | Prowlarr, Sonarr, Radarr, Lidarr, Bazarr, qBittorrent, Byparr, Recyclarr | 429, indexer, hardlink |
 | `05-media-jellyfin-plex-samba.md` | `jellyfin` | Jellyfin QuickSync, optional Plex, Samba `vfs_fruit` | transcode, `/dev/dri`, SMB |
 | `06-cockpit-backups-audit.md` | `cockpit` | Cockpit `:9090`, backups, `murray-info`, `audit.sh` | backup, audit, cockpit |
+| `07-python-and-diagnostics.md` | `python-stdlib`, `python-sysadmin` | Python 3.14 stdlib-first, `/opt/murray-kb-venv`, atomic writes, `shell=False` | python, subprocess, sqlite3, venv |
 | `runbooks/prowlarr-429-byparr.md` | `arr` | Cloudflare/429 backoff | 429, Byparr |
 | `runbooks/jellyfin-password-reset.md` | `jellyfin` | ForgotPassword PIN reset | jellyfin password |
 | `runbooks/wifi-and-mdns-recovery.md` | `ubuntu` | `wlp3s0` / `ideapad_laptop` / Avahi | wifi down, `.local` |
@@ -20,4 +21,4 @@ All files under `docs/kb/` are indexed in `local-state.sqlite` under scope `fand
 
 ## Canonical combinable context scopes
 
-`fandango3`, `status`, `ubuntu`, `docker`, `caddy`, `portainer`, `jellyfin`, `plex`, `qbittorrent`, `arr`, `recyclarr`, `byparr`, `samba`, `cockpit`, `all`
+`fandango3`, `status`, `ubuntu`, `docker`, `caddy`, `portainer`, `jellyfin`, `plex`, `qbittorrent`, `arr`, `recyclarr`, `byparr`, `samba`, `cockpit`, `python-stdlib`, `python-sysadmin`, `all`

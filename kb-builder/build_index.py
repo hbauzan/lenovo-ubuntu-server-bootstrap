@@ -10,7 +10,6 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from kb_common import (
-    CANONICAL_SCOPES,
     EMBED_DIM,
     EMBED_MODEL_ID,
     EMBED_QUANT,
@@ -70,6 +69,15 @@ def manifest_path_for(db_path: Path, bundle_id: str) -> Path:
     if bundle_id == "local-state":
         return db_path.parent / "local-state.manifest.json"
     return db_path.parent / "manifest.json"
+
+
+def indexed_scopes(db_path: Path) -> list[str]:
+    con = connect_sqlite(db_path)
+    try:
+        rows = con.execute("SELECT DISTINCT scope FROM documents ORDER BY scope").fetchall()
+        return [str(row["scope"]) for row in rows]
+    finally:
+        con.close()
 
 
 def build_bundle(
@@ -200,7 +208,7 @@ def build_bundle(
         "db_bytes": db_path.stat().st_size,
         "total_docs": inserted_docs,
         "total_chunks": total_chunks,
-        "scopes": CANONICAL_SCOPES,
+        "scopes": indexed_scopes(db_path),
         "schema_version": SCHEMA_VERSION,
         "embed_model_id": EMBED_MODEL_ID if with_vectors else None,
         "embed_dim": EMBED_DIM if with_vectors else 0,

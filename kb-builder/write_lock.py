@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Deterministically write kb-builder/manuals-lock.json from build artifacts."""
+"""Deterministically write a KB lockfile from build artifacts."""
 from __future__ import annotations
 
 import argparse
@@ -21,6 +21,17 @@ def parse_sha256sums(path: Path) -> dict[str, str]:
         if len(parts) >= 2:
             mapping[parts[-1].lstrip("*")] = parts[0]
     return mapping
+
+
+def fallback_zst_sha256(sums: dict[str, str], zst_arg: str) -> str | None:
+    if zst_arg:
+        named = sums.get(Path(zst_arg).name)
+        if named:
+            return named
+    for name, digest in sums.items():
+        if Path(name).name.endswith(".sqlite.zst"):
+            return digest
+    return sums.get("manuals-bundle.sqlite.zst")
 
 
 def main() -> None:
@@ -49,7 +60,7 @@ def main() -> None:
             zst_bytes = zst_path.stat().st_size
     sums = parse_sha256sums(Path(args.sha256sums)) if args.sha256sums else {}
     if not zst_sha256:
-        zst_sha256 = sums.get("manuals-bundle.sqlite.zst")
+        zst_sha256 = fallback_zst_sha256(sums, args.zst)
 
     sources = {}
     for name, meta in (harvest_meta.get("sources") or {}).items():
