@@ -16,6 +16,7 @@
   var selectedProfile = "normal";
   var selectedScopes = [];
   var contextAll = false;
+  var noRag = false;
   var contextsOpen = false;
   var deep = false;
   var freshSnapshot = false;
@@ -41,12 +42,15 @@
   var abortSave = null;
   var pollTimer = 0;
   var copyTimer = 0;
+  var chatTimer = 0;
+  var chatStartedAt = 0;
   var openSeq = 0;
   var dom = emptyDom();
 
   function emptyDom() {
     return {
       quip: null,
+      status: null,
       transcript: null,
       streamWrap: null,
       streamBody: null,
@@ -128,12 +132,14 @@
   }
 
   function contextsPayload() {
+    if (noRag) return ["none"];
     if (contextAll) return ["all"];
     return selectedScopes.slice();
   }
 
   function contextSummary() {
     var mark = contextsOpen ? "[-]" : "[+]";
+    if (noRag) return "Contextos: Sin KB (charla libre) " + mark;
     if (contextAll) return "Contextos: all " + mark;
     if (!selectedScopes.length) return "Contextos: auto " + mark;
     return "Contextos: " + selectedScopes.join(", ") + " " + mark;
@@ -159,8 +165,37 @@
     }
   }
 
+  function stopChatTimer() {
+    if (chatTimer) {
+      clearInterval(chatTimer);
+      chatTimer = 0;
+    }
+    chatStartedAt = 0;
+  }
+
+  function chatElapsedLabel() {
+    if (!chatStartedAt) return "00:00";
+    return mmss((Date.now() - chatStartedAt) / 1000);
+  }
+
+  function statusLineText() {
+    if (!liveStatus) return "";
+    if (streaming && chatStartedAt) return liveStatus + " · " + chatElapsedLabel();
+    return liveStatus;
+  }
+
+  function startChatTimer() {
+    stopChatTimer();
+    chatStartedAt = Date.now();
+    paintStatus();
+    chatTimer = setInterval(function () {
+      paintStatus();
+    }, 1000);
+  }
+
   function clearTimers() {
     stopPollTimer();
+    stopChatTimer();
     if (copyTimer) {
       clearTimeout(copyTimer);
       copyTimer = 0;
@@ -490,26 +525,40 @@
 
   function renderContextChecks(host, live, locked) {
     clearNode(host);
-    host.appendChild(checkLabel("all", contextAll, function (on) {
+    host.appendChild(checkLabel("Sin KB (charla libre)", noRag, function (on) {
       if (locked) return;
-      contextAll = on;
-      if (on) selectedScopes = [];
+      noRag = !!on;
+      if (noRag) {
+        contextAll = false;
+        selectedScopes = [];
+      }
       renderContextChecks(host, live, locked);
       paintContextToggle();
     }, !!locked));
+    host.appendChild(checkLabel("all", contextAll, function (on) {
+      if (locked) return;
+      contextAll = on;
+      if (on) {
+        noRag = false;
+        selectedScopes = [];
+      }
+      renderContextChecks(host, live, locked);
+      paintContextToggle();
+    }, !!locked || noRag));
     var scopes = (preflight && preflight.scopes) || [];
     scopes.forEach(function (row) {
       var scope = row.scope;
-      var checked = !contextAll && selectedScopes.indexOf(scope) !== -1;
+      var checked = !noRag && !contextAll && selectedScopes.indexOf(scope) !== -1;
       var lab = checkLabel(scope + " (" + (row.chunks || 0) + ")", checked, function (on) {
         if (locked) return;
+        noRag = false;
         contextAll = false;
         var idx = selectedScopes.indexOf(scope);
         if (on && idx === -1) selectedScopes.push(scope);
         if (!on && idx !== -1) selectedScopes.splice(idx, 1);
         renderContextChecks(host, live, locked);
         paintContextToggle();
-      }, contextAll || !!locked);
+      }, contextAll || noRag || !!locked);
       lab.title = scope + ": " + (row.chunks || 0) + " chunks";
       host.appendChild(lab);
     });
@@ -705,11 +754,7 @@
       else body.textContent = msg.text || "";
       wrap.appendChild(body);
       var cites = el("div", "murray-cites");
-      if (msg.citations && msg.citations.length) {
-        msg.citations.forEach(function (c) {
-          cites.appendChild(el("div", "murray-cite", c.citation || ""));
-        });
-      }
+      if (msg.role === "assistant") fillCites(cites, msg);
       wrap.appendChild(cites);
       host.appendChild(wrap);
       if (msg.role === "assistant" && msg.streaming) {
@@ -748,15 +793,50 @@
   }
 
   function paintQuip() {
-    if (dom.quip) dom.quip.textContent = liveQuip || liveStatus || "";
+    if (!dom.quip) return;
+    var text = liveQuip || "";
+    dom.quip.textContent = text;
+    if (text) dom.quip.hidden = false;
+    else dom.quip.hidden = true;
+  }
+
+  function paintStatus() {
+    if (!dom.status) return;
+    var text = statusLineText();
+    dom.status.textContent = text;
+    if (text) dom.status.hidden = false;
+    else dom.status.hidden = true;
+  }
+
+  function citesAreOpen(msg) {
+    var n = (msg && msg.citations && msg.citations.length) || 0;
+    if (!msg || n <= 0) return false;
+    if (msg.citesOpen === true) return true;
+    if (msg.citesOpen === false) return false;
+    return n <= 3;
+  }
+
+  function fillCites(host, msg) {
+    if (!host) return;
+    clearNode(host);
+    var citations = (msg && msg.citations) || [];
+    if (!citations.length) return;
+    var open = citesAreOpen(msg);
+    if (citations.length > 3) {
+      host.appendChild(btn("Fuentes (" + citations.length + ") " + (open ? "[-]" : "[+]"), "", function () {
+        msg.citesOpen = !citesAreOpen(msg);
+        fillCites(host, msg);
+      }));
+    }
+    if (!open) return;
+    citations.forEach(function (c) {
+      host.appendChild(el("div", "murray-cite", c.citation || ""));
+    });
   }
 
   function paintCites(asst) {
     if (!dom.streamCites || !asst) return;
-    clearNode(dom.streamCites);
-    (asst.citations || []).forEach(function (c) {
-      dom.streamCites.appendChild(el("div", "murray-cite", c.citation || ""));
-    });
+    fillCites(dom.streamCites, asst);
   }
 
   function renderReady() {
@@ -795,10 +875,14 @@
 
     if (notice) root.appendChild(el("div", "murray-error", notice));
     if (busyNote) root.appendChild(el("div", "murray-hint", busyNote));
-    var statusLine = liveQuip || liveStatus || "";
-    var quip = el("div", "murray-quip", statusLine);
+    var quip = el("div", "murray-quip", liveQuip || "");
+    if (!liveQuip) quip.hidden = true;
     root.appendChild(quip);
     dom.quip = quip;
+    var statusNode = el("div", "murray-status", statusLineText());
+    if (!statusLineText()) statusNode.hidden = true;
+    root.appendChild(statusNode);
+    dom.status = statusNode;
 
     if (savingHandoff) {
       var saveRow = el("div", "murray-handoff-save");
@@ -946,7 +1030,7 @@
       body: {
         profile: selectedProfile === "solo" ? "solo" : "normal",
         fresh_snapshot: !!freshSnapshot,
-        preload_embedder: true,
+        preload_embedder: !noRag,
         mute_quips: !!muteQuips,
         persona: persona === "concise" ? "concise" : "murray",
         contexts: contextsPayload()
@@ -1157,10 +1241,18 @@
   function stopChat() {
     abortOne(abortChat);
     abortChat = null;
+    stopChatTimer();
     streaming = false;
+    liveQuip = "";
     var msg = currentAssistant();
-    if (msg) msg.streaming = false;
-    liveStatus = "Detenido.";
+    if (msg && !msg.text) {
+      popEmptyTurn();
+      draft = lastQuestion;
+      liveStatus = "Detenido. El borrador se conservo.";
+    } else {
+      if (msg) msg.streaming = false;
+      liveStatus = "Detenido.";
+    }
     renderReady();
   }
 
@@ -1178,9 +1270,13 @@
     if (event === "status" && payload) {
       if (payload.stage === "retrieving") liveStatus = "Recuperando KB...";
       else if (payload.stage === "prefill") {
-        liveStatus = "Evaluando prompt (~" + (payload.prompt_tokens || 0) + " tok, " + (payload.chunks || 0) + " chunks)...";
+        if (payload.no_rag || payload.chunks === 0) {
+          liveStatus = "Evaluando prompt (~" + (payload.prompt_tokens || 0) + " tok, sin KB)...";
+        } else {
+          liveStatus = "Evaluando prompt (~" + (payload.prompt_tokens || 0) + " tok, " + (payload.chunks || 0) + " chunks)...";
+        }
       }
-      paintQuip();
+      paintStatus();
       return;
     }
     if (event === "sources" && asst) {
@@ -1191,6 +1287,8 @@
     }
     if (event === "token" && asst) {
       asst.text += (payload && payload.delta) || "";
+      liveStatus = "Generando respuesta...";
+      paintStatus();
       if (dom.streamBody) dom.streamBody.textContent = asst.text;
       else if (uiState === "ready") renderReady();
       pinIfSticky(stick);
@@ -1201,13 +1299,17 @@
       if (asst) asst.streaming = false;
       completedTurns += 1;
       streaming = false;
+      stopChatTimer();
       liveStatus = "";
+      liveQuip = "";
       if (uiState === "ready") renderReady();
       return;
     }
     if (event === "error") {
       if (asst) asst.streaming = false;
       streaming = false;
+      stopChatTimer();
+      liveStatus = "";
       notice = (payload && payload.error) || "Chat error";
       if (uiState === "ready") renderReady();
     }
@@ -1222,11 +1324,12 @@
     notice = "";
     busyNote = "";
     liveQuip = "";
-    liveStatus = "Recuperando KB...";
+    liveStatus = noRag ? "Preparando charla libre (sin KB)..." : "Recuperando KB...";
     transcript.push({ role: "user", text: text });
-    transcript.push({ role: "assistant", text: "", citations: [], streaming: true });
+    transcript.push({ role: "assistant", text: "", citations: [], streaming: true, citesOpen: null });
     draft = "";
     streaming = true;
+    startChatTimer();
     renderReady();
 
     abortOne(abortChat);
@@ -1238,6 +1341,7 @@
       body: {
         message: text,
         contexts: contextsPayload(),
+        no_rag: !!noRag,
         persona: persona === "concise" ? "concise" : "murray",
         mute_quips: !!muteQuips,
         deep: !!deep,
@@ -1253,6 +1357,8 @@
           if (stale(seq)) return;
           var fail = classifyFailure(resp, body);
           streaming = false;
+          stopChatTimer();
+          liveStatus = "";
           popEmptyTurn();
           draft = text;
           if (fail.kind === "asleep") {
@@ -1261,7 +1367,7 @@
             return;
           }
           if (fail.kind === "busy") {
-            busyNote = "Murray ocupado (busy). El borrador se conservo.";
+            busyNote = "Murray sigue cerrando el turno anterior (busy). Reintenta en unos segundos. El borrador se conservo.";
             renderReady();
             return;
           }
@@ -1280,9 +1386,18 @@
       return readSseStream(resp, parser).then(function () {
         if (stale(seq)) return;
         if (streaming) {
+          stopChatTimer();
           streaming = false;
+          liveStatus = "";
           var asst = currentAssistant();
-          if (asst) asst.streaming = false;
+          if (asst && !asst.text) {
+            popEmptyTurn();
+            draft = text;
+            notice = "Conexion SSE cerrada antes de recibir respuesta. El borrador se conservo.";
+          } else if (asst) {
+            asst.streaming = false;
+            notice = "Conexion SSE interrumpida antes de completar la respuesta.";
+          }
           if (uiState === "ready") renderReady();
         }
       });
@@ -1293,6 +1408,8 @@
         return;
       }
       streaming = false;
+      stopChatTimer();
+      liveStatus = "";
       popEmptyTurn();
       draft = text;
       renderOffline("network");
@@ -1385,6 +1502,7 @@
       splitFences: splitFences,
       classifyFailure: classifyFailure,
       contextsPayload: function (all, scopes) {
+        noRag = false;
         contextAll = !!all;
         selectedScopes = (scopes || []).slice();
         return contextsPayload();
@@ -1402,8 +1520,14 @@
           sleeping: sleeping,
           savingHandoffInFlight: savingHandoffInFlight,
           pollTimer: pollTimer,
+          chatTimer: chatTimer,
           openSeq: openSeq,
-          contextsOpen: contextsOpen
+          contextsOpen: contextsOpen,
+          noRag: noRag,
+          liveStatus: liveStatus,
+          liveQuip: liveQuip,
+          notice: notice,
+          busyNote: busyNote
         };
       },
       render: render

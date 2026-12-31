@@ -7,12 +7,16 @@ import importlib.util
 import io
 import json
 import os
+import select
+import socket
 import sqlite3
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from unittest import mock
 
@@ -1532,6 +1536,162 @@ raise SystemExit(0)
         self.assertEqual(rc, 0, err)
         self.assertIn("samba", out)
         self.assertEqual(inits, [])
+
+    def test_prompt_builder_no_rag_is_compact_and_honest(self) -> None:
+        builder = MA.PromptBuilder(4096)
+        hits = [
+            MA.ChunkHit(
+                bundle="manuals-bundle.sqlite",
+                chunk_id=1,
+                scope="ubuntu",
+                citation="[manual:ubuntu/netplan/cli.md#Netplan CLI]",
+                heading_path="Netplan CLI",
+                content="Use netplan apply after editing 50-wifi.yaml on Ubuntu Server.",
+                score=0.9,
+            )
+        ]
+        history = [{"role": "user", "content": "hola previa"}]
+        for concise in (False, True):
+            packed = builder.build(
+                question="Hola calavera! contate un chiste!",
+                concise=concise,
+                hits=hits,
+                handoff="HANDOFF BODY from earlier turn",
+                history=history,
+                resume_mode="short",
+                no_rag=True,
+            )
+            system = packed["messages"][0]["content"]
+            user = packed["messages"][-1]["content"]
+            self.assertEqual(packed["hits"], [])
+            self.assertEqual(packed["evidence_budget"], 0)
+            self.assertNotIn("EVIDENCE:", user)
+            self.assertIn("HANDOFF CONTEXT:", user)
+            self.assertIn("hola previa", json.dumps(packed["messages"], ensure_ascii=False))
+            self.assertLessEqual(MA.token_est(system), 140)
+            self.assertLessEqual(MA.token_est(system), builder.system_cap)
+            self.assertNotIn("-c <scope>", system)
+            self.assertNotIn("murray-ask con otro -c", system)
+            self.assertIn("KB", system)
+            self.assertIn("fandango3", system)
+            self.assertLessEqual(packed["prompt_tokens"], 350)
+
+    def test_llmclient_stream_chat_cancel_and_errors(self) -> None:
+        hang = threading.Event()
+        disconnected = threading.Event()
+        mode = {"value": "hang"}
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_POST(self):  # noqa: N802
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                if mode["value"] == "http500":
+                    body = b'{"error":"boom"}'
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+                if mode["value"] == "hang":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.end_headers()
+                    try:
+                        self.wfile.flush()
+                    except OSError:
+                        disconnected.set()
+                        return
+                    deadline = time.monotonic() + 6.0
+                    while time.monotonic() < deadline and not hang.is_set():
+                        try:
+                            readable, _, _ = select.select([self.connection], [], [], 0.1)
+                        except (OSError, ValueError):
+                            disconnected.set()
+                            return
+                        if readable:
+                            try:
+                                peek = self.connection.recv(1, socket.MSG_PEEK)
+                            except OSError:
+                                disconnected.set()
+                                return
+                            if peek == b"":
+                                disconnected.set()
+                                return
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                payload = json.dumps({"choices": [{"delta": {"content": "Hola"}}]})
+                self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            cfg = self.fx.cfg()
+            cfg.port = int(httpd.server_address[1])
+            client = MA.LLMClient(cfg)
+            messages = [{"role": "user", "content": "hola"}]
+
+            mode["value"] = "ok"
+            tokens = list(
+                client.stream_chat(
+                    messages, think=False, profile="normal", max_tokens=128
+                )
+            )
+            self.assertEqual(tokens, ["Hola"])
+
+            mode["value"] = "http500"
+            with self.assertRaises(RuntimeError) as raised:
+                list(
+                    client.stream_chat(
+                        messages, think=False, profile="normal", max_tokens=128
+                    )
+                )
+            self.assertIn("HTTP 500", str(raised.exception))
+
+            mode["value"] = "hang"
+            cancel_event = threading.Event()
+            result: dict[str, object] = {}
+
+            def _run_cancel() -> None:
+                t0 = time.monotonic()
+                try:
+                    result["tokens"] = list(
+                        client.stream_chat(
+                            messages,
+                            think=False,
+                            profile="normal",
+                            max_tokens=128,
+                            cancel_event=cancel_event,
+                        )
+                    )
+                    result["raised"] = None
+                except Exception as exc:  # noqa: BLE001
+                    result["raised"] = exc
+                result["elapsed"] = time.monotonic() - t0
+
+            worker = threading.Thread(target=_run_cancel)
+            worker.start()
+            time.sleep(0.15)
+            cancel_event.set()
+            worker.join(timeout=1.5)
+            self.assertFalse(worker.is_alive())
+            self.assertIsNone(result.get("raised"))
+            self.assertEqual(result.get("tokens"), [])
+            self.assertLess(float(result.get("elapsed") or 99), 1.5)
+            self.assertTrue(disconnected.wait(1.5))
+        finally:
+            hang.set()
+            httpd.shutdown()
+            httpd.server_close()
 
 
 if __name__ == "__main__":

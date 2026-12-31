@@ -509,29 +509,33 @@ canvas {
   -webkit-appearance: none;
   border-radius: 0;
   font: inherit;
+}
+.murray-root input,
+.murray-root select,
+.murray-root textarea {
   color: inherit;
 }
-.murray-btn {
+.murray-root .murray-btn {
   background: #FFFFFF;
   color: #0055AA;
   border: var(--u) solid #000000;
   padding: calc(1 * var(--u)) calc(4 * var(--u));
   cursor: inherit;
 }
-.murray-btn:active { background: #FF8800; color: #000000; }
-.murray-btn:disabled {
+.murray-root .murray-btn:active { background: #FF8800; color: #000000; }
+.murray-root .murray-btn:disabled {
   color: #FFFFFF;
   background: #0055AA;
   border-color: #FFFFFF;
   border-style: dashed;
 }
-.murray-btn.accent {
+.murray-root .murray-btn.accent {
   background: #FF8800;
   color: #000000;
   border-color: #000000;
 }
-.murray-btn.accent:active { background: #FFFFFF; color: #0055AA; }
-.murray-btn.accent:disabled {
+.murray-root .murray-btn.accent:active { background: #FFFFFF; color: #0055AA; }
+.murray-root .murray-btn.accent:disabled {
   color: #FFFFFF;
   background: #0055AA;
   border-color: #FFFFFF;

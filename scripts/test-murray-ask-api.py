@@ -6,6 +6,7 @@ import http.client
 import importlib.util
 import json
 import os
+import select
 import socket
 import sqlite3
 import subprocess
@@ -294,6 +295,9 @@ class MockLLM:
         self.hold = threading.Event()
         self.hold.set()
         self.delay_before_tokens = 0.0
+        self.hang_until_disconnect = False
+        self.hang_entered = threading.Event()
+        self.upstream_disconnect = threading.Event()
         self.tokens = ["Hola", " Murray"]
         self.httpd: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
@@ -336,6 +340,32 @@ class MockLLM:
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
+                if outer.hang_until_disconnect:
+                    outer.hang_entered.set()
+                    try:
+                        self.wfile.flush()
+                    except OSError:
+                        outer.upstream_disconnect.set()
+                        return
+                    deadline = time.monotonic() + 8.0
+                    while time.monotonic() < deadline:
+                        try:
+                            readable, _, _ = select.select(
+                                [self.connection], [], [], 0.1
+                            )
+                        except (OSError, ValueError):
+                            outer.upstream_disconnect.set()
+                            return
+                        if readable:
+                            try:
+                                peek = self.connection.recv(1, socket.MSG_PEEK)
+                            except OSError:
+                                outer.upstream_disconnect.set()
+                                return
+                            if peek == b"":
+                                outer.upstream_disconnect.set()
+                                return
+                    return
                 for tok in outer.tokens:
                     payload = json.dumps({"choices": [{"delta": {"content": tok}}]})
                     self.wfile.write(f"data: {payload}\n\n".encode("utf-8"))
@@ -1178,6 +1208,174 @@ class MurrayAskAPITests(unittest.TestCase):
                 saw_done = True
         self.assertTrue(saw_token)
         self.assertTrue(saw_done)
+
+    def test_client_disconnect_cancels_upstream_and_releases_busy(self) -> None:
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/wake",
+            body={"profile": "normal", "preload_embedder": False, "mute_quips": True},
+        )
+        self.fx.wait_ready()
+        self.fx.llm.hang_until_disconnect = True
+        self.fx.llm.hang_entered.clear()
+        self.fx.llm.upstream_disconnect.clear()
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5.0)
+        sock.connect(self.fx.http_sock)
+        payload = json.dumps(
+            {
+                "message": "Hola calavera! contate un chiste!",
+                "contexts": ["fandango3"],
+                "session_id": "sess-cancel",
+                "mute_quips": True,
+            }
+        ).encode("utf-8")
+        request = (
+            "POST /api/ask/chat HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Content-Type: application/json\r\n"
+            f"Content-Length: {len(payload)}\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+        ).encode("ascii") + payload
+        sock.sendall(request)
+        raw = b""
+        deadline = time.monotonic() + 4.0
+        while time.monotonic() < deadline:
+            chunk = sock.recv(4096)
+            if not chunk:
+                break
+            raw += chunk
+            if b"event: sources" in raw and b'"stage": "prefill"' in raw:
+                break
+        self.assertIn(b"event: sources", raw)
+        self.assertIn(b'"stage": "prefill"', raw)
+        self.assertTrue(
+            self.fx.llm.hang_entered.wait(2.0),
+            "upstream stub did not enter prefill hang",
+        )
+        sock.close()
+        self.assertTrue(
+            self.fx.llm.upstream_disconnect.wait(2.0),
+            "upstream llama stub did not observe disconnect",
+        )
+        released = False
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            status, _h, body = http_unix(self.fx.http_sock, "GET", "/api/ask/health")
+            health = json.loads(body.decode("utf-8"))
+            if status == 200 and health.get("chat_in_progress") is False:
+                released = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(released, "chat_in_progress stayed true after client disconnect")
+        session_path = self.fx.sessions_dir / "sess-cancel.json"
+        if session_path.is_file():
+            saved = json.loads(session_path.read_text(encoding="utf-8"))
+            self.assertFalse(saved.get("history"))
+        self.fx.llm.hang_until_disconnect = False
+        code, headers, events, _raw = read_sse_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/chat",
+            body={
+                "message": "segunda chance",
+                "contexts": ["fandango3"],
+                "session_id": "sess-cancel-follow",
+                "mute_quips": True,
+            },
+            timeout=8,
+        )
+        self.assertEqual(code, 200)
+        self.assertIn("text/event-stream", headers.get("content-type", ""))
+        names = [name for name, _p in events]
+        self.assertIn("done", names)
+        self.assertNotIn("error", names)
+
+    def test_no_rag_skips_retrieve_and_keeps_rag_path(self) -> None:
+        http_unix(
+            self.fx.http_sock,
+            "POST",
+            "/api/ask/wake",
+            body={"profile": "normal", "preload_embedder": False, "mute_quips": True},
+        )
+        self.fx.wait_ready()
+        calls: list[int] = []
+        orig = API.MA.retrieve_for_question
+
+        def wrapped(*args, **kwargs):
+            calls.append(1)
+            return orig(*args, **kwargs)
+
+        API.MA.retrieve_for_question = wrapped  # type: ignore[method-assign]
+        try:
+            for body in (
+                {
+                    "message": "contate un chiste",
+                    "no_rag": True,
+                    "contexts": ["all"],
+                    "session_id": "sess-norag-flag",
+                    "mute_quips": True,
+                },
+                {
+                    "message": "otro chiste",
+                    "contexts": ["none"],
+                    "session_id": "sess-norag-none",
+                    "mute_quips": True,
+                },
+            ):
+                before = len(calls)
+                code, headers, events, _raw = read_sse_unix(
+                    self.fx.http_sock,
+                    "POST",
+                    "/api/ask/chat",
+                    body=body,
+                    timeout=8,
+                )
+                self.assertEqual(code, 200)
+                self.assertIn("text/event-stream", headers.get("content-type", ""))
+                self.assertEqual(len(calls), before)
+                sources = [payload for name, payload in events if name == "sources"]
+                self.assertTrue(sources)
+                self.assertEqual(sources[0].get("citations"), [])
+                prefills = [
+                    payload
+                    for name, payload in events
+                    if name == "status" and payload and payload.get("stage") == "prefill"
+                ]
+                self.assertTrue(prefills)
+                self.assertEqual(prefills[0].get("chunks"), 0)
+                self.assertTrue(prefills[0].get("no_rag"))
+                names = [name for name, _p in events]
+                self.assertIn("token", names)
+                self.assertIn("done", names)
+                status, _h, health_raw = http_unix(
+                    self.fx.http_sock, "GET", "/api/ask/health"
+                )
+                self.assertEqual(status, 200)
+                health = json.loads(health_raw.decode("utf-8"))
+                self.assertFalse(health.get("embedder_loaded"))
+            before = len(calls)
+            code, _headers, events, _raw = read_sse_unix(
+                self.fx.http_sock,
+                "POST",
+                "/api/ask/chat",
+                body={
+                    "message": "Prowlarr 429 Byparr",
+                    "contexts": ["fandango3"],
+                    "session_id": "sess-rag-still",
+                    "mute_quips": True,
+                },
+                timeout=8,
+            )
+            self.assertEqual(code, 200)
+            self.assertGreater(len(calls), before)
+            sources = [payload for name, payload in events if name == "sources"]
+            self.assertTrue(sources)
+            self.assertTrue(sources[0].get("citations"))
+        finally:
+            API.MA.retrieve_for_question = orig  # type: ignore[method-assign]
 
 
 class MurrayAskAPIProcessTests(unittest.TestCase):

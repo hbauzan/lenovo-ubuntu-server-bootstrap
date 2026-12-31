@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import inspect
 import json
 import os
+import select
 import socket
 import socketserver
 import sys
@@ -963,6 +965,56 @@ def make_handler(state: AppState):
                 with state.lock:
                     state.chat_in_progress = False
 
+        def _client_watch_sock(self) -> socket.socket | None:
+            sock = getattr(self, "connection", None)
+            if sock is None:
+                return None
+            try:
+                fd = sock.fileno()
+            except (OSError, AttributeError, ValueError):
+                return None
+            if not isinstance(fd, int) or fd < 0:
+                return None
+            return sock
+
+        def _wants_no_rag(self, body: dict[str, Any]) -> bool:
+            if bool(body.get("no_rag")):
+                return True
+            contexts = body.get("contexts")
+            if isinstance(contexts, str) and contexts.strip().lower() == "none":
+                return True
+            if (
+                isinstance(contexts, list)
+                and len(contexts) == 1
+                and str(contexts[0]).strip().lower() == "none"
+            ):
+                return True
+            return False
+
+        def _llm_stream_chat(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            think: bool,
+            profile: str,
+            max_tokens: int,
+            cancel_event: threading.Event,
+        ) -> Iterator[str]:
+            kwargs: dict[str, Any] = {
+                "think": think,
+                "profile": profile,
+                "max_tokens": max_tokens,
+            }
+            try:
+                params = inspect.signature(state.llm.stream_chat).parameters
+            except (TypeError, ValueError):
+                params = {}
+            if "cancel_event" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                kwargs["cancel_event"] = cancel_event
+            return state.llm.stream_chat(messages, **kwargs)
+
         def _stream_chat(self, body: dict[str, Any], message: str) -> None:
             persona = str(body.get("persona") or "murray").strip().lower()
             concise = persona == "concise"
@@ -971,6 +1023,7 @@ def make_handler(state: AppState):
             think = bool(body.get("think"))
             resume = str(body.get("resume") or "none").strip() or "none"
             session_id = str(body.get("session_id") or "").strip() or f"api-{int(time.time())}"
+            no_rag = self._wants_no_rag(body)
             contexts = body.get("contexts")
             context = None
             if isinstance(contexts, list) and contexts:
@@ -1010,70 +1063,156 @@ def make_handler(state: AppState):
             heartbeat = MA.Heartbeat(
                 state.cfg.ctl_bin, interval=60.0, touch_fn=state.wake.touch
             )
-            keepalive_stop = threading.Event()
+            cancel_event = threading.Event()
+            first_token_seen = threading.Event()
+            stream_done = threading.Event()
+            keepalive_active = threading.Event()
 
-            def _keepalive() -> None:
-                while not keepalive_stop.wait(SSE_KEEPALIVE_SEC):
-                    try:
-                        with self._sse_lock:
-                            if keepalive_stop.is_set():
+            def _keepalive_and_watch() -> None:
+                poll_select = True
+                sock = self._client_watch_sock()
+                last_keepalive_at: float | None = None
+                # Poll at most every 0.25s, but never slower than the keepalive
+                # cadence so Phase 5c tests with SSE_KEEPALIVE_SEC=0.05 still fire.
+                wait_s = min(0.25, max(0.01, float(SSE_KEEPALIVE_SEC)))
+                while not stream_done.is_set() and not cancel_event.is_set():
+                    if poll_select and sock is not None:
+                        try:
+                            readable, _, _ = select.select([sock], [], [], wait_s)
+                        except (OSError, ValueError):
+                            cancel_event.set()
+                            return
+                        if readable:
+                            try:
+                                peek = sock.recv(1, socket.MSG_PEEK)
+                            except OSError:
+                                cancel_event.set()
                                 return
-                            self.wfile.write(b": keepalive\n\n")
-                            self.wfile.flush()
-                    except (BrokenPipeError, ConnectionResetError, OSError):
-                        keepalive_stop.set()
-                        return
+                            if peek == b"":
+                                cancel_event.set()
+                                return
+                            if len(peek) > 0:
+                                poll_select = False
+                    else:
+                        stream_done.wait(wait_s)
+                    if (
+                        keepalive_active.is_set()
+                        and not first_token_seen.is_set()
+                        and not stream_done.is_set()
+                        and not cancel_event.is_set()
+                    ):
+                        now = time.monotonic()
+                        if last_keepalive_at is None:
+                            last_keepalive_at = now
+                        elif now - last_keepalive_at >= SSE_KEEPALIVE_SEC:
+                            try:
+                                with self._sse_lock:
+                                    if (
+                                        stream_done.is_set()
+                                        or cancel_event.is_set()
+                                        or first_token_seen.is_set()
+                                    ):
+                                        continue
+                                    self.wfile.write(b": keepalive\n\n")
+                                    self.wfile.flush()
+                                last_keepalive_at = time.monotonic()
+                            except (BrokenPipeError, ConnectionResetError, OSError):
+                                cancel_event.set()
+                                return
 
-            keepalive_thread = threading.Thread(
-                target=_keepalive, name="murray-api-sse-keepalive", daemon=True
+            watch_thread = threading.Thread(
+                target=_keepalive_and_watch,
+                name="murray-api-sse-keepalive",
+                daemon=True,
             )
             t0 = time.monotonic()
+            token_iter: Iterator[str] | None = None
+            watch_thread.start()
             try:
+                if cancel_event.is_set():
+                    return
                 if not mute:
-                    quip = state.quips.next_quip(context or "all")
+                    quip_label = "charla libre" if no_rag else (context or "all")
+                    quip = state.quips.next_quip(quip_label)
                     self._sse_event("quip", {"text": quip})
-                self._sse_event("status", {"stage": "retrieving"})
-                hits, label = MA.retrieve_for_question(
-                    state.cfg, state.retriever, message, context, status_date
-                )
-                session.scopes_label = label
-                packed = builder.build(
-                    question=message,
-                    concise=concise,
-                    hits=hits,
-                    handoff=handoff,
-                    history=session.history,
-                    resume_mode=resume_mode,
-                )
-                citations = [
-                    {
-                        "citation": hit.citation,
-                        "score": hit.score,
-                        "scope": hit.scope,
-                    }
-                    for hit in packed.get("hits") or hits
-                ]
-                self._sse_event("sources", {"citations": citations})
-                self._sse_event(
-                    "status",
-                    {
-                        "stage": "prefill",
-                        "prompt_tokens": packed.get("prompt_tokens"),
-                        "chunks": len(packed.get("hits") or []),
-                    },
-                )
+                if no_rag:
+                    hits, label = [], "none"
+                    session.scopes_label = "none"
+                    packed = builder.build(
+                        question=message,
+                        concise=concise,
+                        hits=[],
+                        handoff=handoff,
+                        history=session.history,
+                        resume_mode=resume_mode,
+                        no_rag=True,
+                    )
+                    citations: list[dict[str, Any]] = []
+                    self._sse_event("sources", {"citations": citations})
+                    self._sse_event(
+                        "status",
+                        {
+                            "stage": "prefill",
+                            "prompt_tokens": packed.get("prompt_tokens"),
+                            "chunks": 0,
+                            "no_rag": True,
+                        },
+                    )
+                else:
+                    self._sse_event("status", {"stage": "retrieving"})
+                    hits, label = MA.retrieve_for_question(
+                        state.cfg, state.retriever, message, context, status_date
+                    )
+                    session.scopes_label = label
+                    packed = builder.build(
+                        question=message,
+                        concise=concise,
+                        hits=hits,
+                        handoff=handoff,
+                        history=session.history,
+                        resume_mode=resume_mode,
+                    )
+                    citations = [
+                        {
+                            "citation": hit.citation,
+                            "score": hit.score,
+                            "scope": hit.scope,
+                        }
+                        for hit in packed.get("hits") or hits
+                    ]
+                    self._sse_event("sources", {"citations": citations})
+                    self._sse_event(
+                        "status",
+                        {
+                            "stage": "prefill",
+                            "prompt_tokens": packed.get("prompt_tokens"),
+                            "chunks": len(packed.get("hits") or []),
+                        },
+                    )
+                if cancel_event.is_set():
+                    return
                 heartbeat.start()
-                keepalive_thread.start()
+                keepalive_active.set()
                 pieces: list[str] = []
-                for delta in state.llm.stream_chat(
+                token_iter = self._llm_stream_chat(
                     packed["messages"],
                     think=think,
                     profile=profile,
                     max_tokens=max(128, int(packed.get("generation_headroom") or 128)),
-                ):
-                    keepalive_stop.set()
+                    cancel_event=cancel_event,
+                )
+                for delta in token_iter:
+                    if cancel_event.is_set():
+                        return
+                    first_token_seen.set()
                     pieces.append(delta)
-                    self._sse_event("token", {"delta": delta})
+                    try:
+                        self._sse_event("token", {"delta": delta})
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        cancel_event.set()
+                        return
+                if cancel_event.is_set():
+                    return
                 answer = "".join(pieces)
                 session.last_hits = list(packed.get("hits") or hits)
                 session.last_answer = answer
@@ -1089,17 +1228,29 @@ def make_handler(state: AppState):
                         "prompt_tokens": packed.get("prompt_tokens"),
                     },
                 )
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                cancel_event.set()
                 return
             except Exception as exc:  # noqa: BLE001
+                if cancel_event.is_set():
+                    return
                 try:
                     self._sse_event("error", {"error": str(exc)})
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    cancel_event.set()
                     return
             finally:
-                keepalive_stop.set()
-                if keepalive_thread.is_alive():
-                    keepalive_thread.join(timeout=1.0)
+                stream_done.set()
+                cancel_event.set()
+                if token_iter is not None:
+                    closer = getattr(token_iter, "close", None)
+                    if callable(closer):
+                        try:
+                            closer()
+                        except Exception:
+                            pass
+                if watch_thread.is_alive():
+                    watch_thread.join(timeout=1.0)
                 heartbeat.stop()
 
         def _handle_handoff_save(self, body: dict[str, Any]) -> None:

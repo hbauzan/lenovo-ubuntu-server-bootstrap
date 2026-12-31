@@ -10,11 +10,13 @@ from __future__ import annotations
 import argparse
 import ctypes
 import gc
+import http.client
 import itertools
 import json
 import os
 import re
 import signal
+import socket
 import sqlite3
 import struct
 import subprocess
@@ -27,7 +29,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 SCHEMA_VERSION = "1"
 EMBED_DIM = 384
@@ -1220,7 +1222,27 @@ class PromptBuilder:
             evidence_max_from_env() if evidence_max is None else clamp_evidence_max(evidence_max)
         )
 
-    def system_prompt(self, concise: bool) -> str:
+    def system_prompt(self, concise: bool, *, no_rag: bool = False) -> str:
+        if no_rag:
+            if concise:
+                text = (
+                    "Sos un sysadmin senior en espanol rioplatense (voseo). "
+                    "Responde seco, directo y denso. Charla libre: podes conversar, "
+                    "contar chistes o responder preguntas generales. "
+                    "KB y telemetria de fandango3 estan apagadas: nunca inventes RAM, "
+                    "paths, config ni secretos; si preguntan por el host, deci que la "
+                    "KB esta off y sugeri elegir un contexto. Cero teatralidad."
+                )
+            else:
+                text = (
+                    "Sos Murray, calavera demoniaca de Monkey Island, Montevideo, "
+                    "espanol rioplatense con voseo. Respuestas cortas y filosas. "
+                    "Podes charlar, contar chistes o contestar preguntas generales. "
+                    "KB y telemetria de fandango3 estan apagadas: nunca inventes RAM, "
+                    "paths, config ni secretos; si preguntan por el host, deci que la "
+                    "KB esta off y sugeri elegir un contexto."
+                )
+            return self._trim_tokens(text, self.system_cap)
         if concise:
             text = (
                 "Sos un sysadmin senior en espanol rioplatense (voseo). "
@@ -1323,8 +1345,9 @@ class PromptBuilder:
         handoff: str = "",
         history: list[dict[str, str]] | None = None,
         resume_mode: str = "short",
+        no_rag: bool = False,
     ) -> dict[str, Any]:
-        system = self.system_prompt(concise)
+        system = self.system_prompt(concise, no_rag=no_rag)
         handoff_cap = self.full_cap if resume_mode == "full" else self.short_cap
         handoff_txt = self._trim_tokens(handoff, handoff_cap) if handoff else ""
         hist_msgs = history or []
@@ -1337,8 +1360,12 @@ class PromptBuilder:
             kept_hist.append(msg)
             hist_txt = piece + "\n" + hist_txt
         kept_hist.reverse()
-        ev_budget = self.evidence_budget(system, handoff_txt, hist_txt, question)
-        evidence, used_hits = self.pack_evidence(hits, ev_budget)
+        if no_rag:
+            ev_budget = 0
+            evidence, used_hits = "", []
+        else:
+            ev_budget = self.evidence_budget(system, handoff_txt, hist_txt, question)
+            evidence, used_hits = self.pack_evidence(hits, ev_budget)
         user = self._assemble_user(handoff_txt, evidence, question)
         messages = [{"role": "system", "content": system}]
         messages.extend(kept_hist)
@@ -1438,7 +1465,10 @@ class LLMClient:
         think: bool,
         profile: str,
         max_tokens: int,
+        cancel_event: threading.Event | None = None,
     ) -> Iterator[str]:
+        if cancel_event is not None and cancel_event.is_set():
+            return
         enable_thinking = bool(think) and profile == "normal"
         payload = {
             "model": "murray-llm",
@@ -1448,14 +1478,82 @@ class LLMClient:
             "chat_template_kwargs": {"enable_thinking": enable_thinking},
         }
         data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            self.cfg.llm_base + "/v1/chat/completions",
-            data=data,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+        parsed = urlparse(self.cfg.llm_base)
+        scheme = (parsed.scheme or "http").lower()
+        host = parsed.hostname or "127.0.0.1"
+        port = parsed.port or (443 if scheme == "https" else 80)
+        path = (parsed.path.rstrip("/") + "/v1/chat/completions")
+        conn_cls = (
+            http.client.HTTPSConnection if scheme == "https" else http.client.HTTPConnection
         )
-        with urllib.request.urlopen(req, timeout=600) as resp:
+        lock = threading.Lock()
+        done_event = threading.Event()
+        conn_box: list[http.client.HTTPConnection | None] = [None]
+        sock_box: list[socket.socket | None] = [None]
+
+        def _shutdown_locked() -> None:
+            # http.client detaches conn.sock after getresponse() when the
+            # server sends Connection: close, so keep the connect-time socket.
+            sock = sock_box[0]
+            conn = conn_box[0]
+            if sock is None and conn is not None:
+                sock = getattr(conn, "sock", None)
+            if sock is not None:
+                try:
+                    sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if conn is not None:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+            sock_box[0] = None
+
+        def _cancel_watch() -> None:
+            while not done_event.wait(0.05):
+                if cancel_event is not None and cancel_event.is_set():
+                    with lock:
+                        _shutdown_locked()
+                    return
+
+        watcher: threading.Thread | None = None
+        if cancel_event is not None:
+            watcher = threading.Thread(
+                target=_cancel_watch, name="murray-llm-cancel", daemon=True
+            )
+            watcher.start()
+        conn: http.client.HTTPConnection | None = None
+        try:
+            conn = conn_cls(host, port, timeout=600)
+            conn.connect()
+            with lock:
+                conn_box[0] = conn
+                sock_box[0] = conn.sock
+                if cancel_event is not None and cancel_event.is_set():
+                    _shutdown_locked()
+                    return
+            conn.request(
+                "POST",
+                path,
+                body=data,
+                headers={"Content-Type": "application/json"},
+            )
+            resp = conn.getresponse()
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            if resp.status >= 400:
+                snippet = resp.read(512).decode("utf-8", errors="replace")
+                raise RuntimeError(
+                    f"llama-server HTTP {resp.status}: {snippet}".strip()
+                )
             while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    return
                 raw = resp.readline()
                 if not raw:
                     break
@@ -1478,6 +1576,17 @@ class LLMClient:
                 text = delta.get("content") or ""
                 if text:
                     yield text
+        except (OSError, http.client.HTTPException):
+            if cancel_event is not None and cancel_event.is_set():
+                return
+            raise
+        finally:
+            done_event.set()
+            if watcher is not None:
+                watcher.join(timeout=1.0)
+            with lock:
+                _shutdown_locked()
+                conn_box[0] = None
 
 
 class QuipRotator:
