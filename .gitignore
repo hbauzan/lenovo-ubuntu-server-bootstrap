@@ -28,3 +28,6 @@ secrets.yml
 
 __pycache__/
 *.pyc
+
+# auto-multi-dev-protocol (ephemeral & potentially sensitive agent handoffs)
+roadmap/handsoff/
