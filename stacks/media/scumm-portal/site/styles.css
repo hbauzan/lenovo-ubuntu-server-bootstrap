@@ -783,6 +783,10 @@ canvas {
 }
 .murray-diag-panel pre { min-height: calc(16 * var(--u)); }
 .murray-tool-title { color: #0055AA; }
+.murray-tool .murray-status,
+.murray-tool .murray-hint {
+  color: #000000;
+}
 .murray-demonioeh-banner {
   display: flex;
   flex-wrap: wrap;
