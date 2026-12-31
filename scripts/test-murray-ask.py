@@ -1987,11 +1987,12 @@ raise SystemExit(0)
                 ]
             )
             buf = io.StringIO()
-            with mock.patch("builtins.input", side_effect=lambda *_a, **_k: next(lines)):
-                with mock.patch("sys.stdout", buf):
-                    rc = MA.run_repl(
-                        cfg, args, retriever, store, builder, client, quips, sessions, state
-                    )
+            with mock.patch("sys.stdin.isatty", return_value=False):
+                with mock.patch("builtins.input", side_effect=lambda *_a, **_k: next(lines)):
+                    with mock.patch("sys.stdout", buf):
+                        rc = MA.run_repl(
+                            cfg, args, retriever, store, builder, client, quips, sessions, state
+                        )
             self.assertEqual(rc, 0)
             out = buf.getvalue()
             self.assertIn('"armed": false', out)

@@ -22,6 +22,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 API_PY = REPO_ROOT / "scripts" / "murray-ask-api.py"
 ENGINE = REPO_ROOT / "scripts" / "murray-ask.py"
 MODULE_07 = REPO_ROOT / "modules" / "07-local-ai.sh"
+DEMONIOEH_BROKER = REPO_ROOT / "scripts" / "murray-demonioeh-exec.sh"
+DEMONIOEH_ENGINE = REPO_ROOT / "scripts" / "murray-demonioeh.py"
 
 
 def load_module(name: str, path: Path):
@@ -748,6 +750,82 @@ class MockDemonioeh:
         if action == "RUNS":
             return {"ok": True, "runs": [], "pending": []}
         return {"ok": False, "error": "forbidden_request"}
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._sock is not None:
+            try:
+                self._sock.close()
+            except OSError:
+                pass
+        if self.thread is not None:
+            self.thread.join(timeout=2)
+        if os.path.exists(self.path):
+            try:
+                os.unlink(self.path)
+            except OSError:
+                pass
+
+
+class BrokerSock:
+    def __init__(self, path: str, extra_env: dict[str, str]) -> None:
+        self.path = path
+        self.extra_env = extra_env
+        self._stop = threading.Event()
+        self._sock: socket.socket | None = None
+        self.thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        if os.path.exists(self.path):
+            os.unlink(self.path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(self.path)
+        sock.listen(8)
+        sock.settimeout(0.2)
+        self._sock = sock
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self) -> None:
+        assert self._sock is not None
+        while not self._stop.is_set():
+            try:
+                conn, _addr = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                raw = b""
+                while b"\n" not in raw:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    raw += chunk
+                env = os.environ.copy()
+                env.update(self.extra_env)
+                proc = subprocess.run(
+                    ["bash", str(DEMONIOEH_BROKER)],
+                    input=raw.decode("utf-8", errors="replace"),
+                    capture_output=True,
+                    text=True,
+                    env=env,
+                    check=False,
+                    timeout=30,
+                )
+                raw_out = (proc.stdout or "").strip() or '{"ok":false,"error":"demonioeh_unavailable"}'
+                try:
+                    parsed = json.loads(raw_out)
+                except json.JSONDecodeError:
+                    parsed = json.loads(raw_out.splitlines()[-1])
+                conn.sendall((json.dumps(parsed, ensure_ascii=True) + "\n").encode("utf-8"))
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
 
     def stop(self) -> None:
         self._stop.set()
@@ -1902,6 +1980,78 @@ class MurrayAskAPITests(unittest.TestCase):
             str(payload.get("delta") or "") for name, payload in events if name == "token"
         )
         self.assertIn("unchained done", tokens)
+
+    def test_approve_nonzero_exit_returns_http_200(self) -> None:
+        self.fx.demonioeh.stop()
+        run_dir = self.fx.root / "dem-run"
+        state_dir = self.fx.root / "dem-state"
+        env_file = self.fx.root / "dem.env"
+        run_dir.mkdir()
+        state_dir.mkdir()
+        env_file.write_text("LLM_DEMONIOEH_ENABLED=1\n", encoding="utf-8")
+        broker = BrokerSock(
+            self.fx.demonioeh_sock,
+            {
+                "MURRAY_DEMONIOEH_RUN_DIR": str(run_dir),
+                "MURRAY_DEMONIOEH_STATE_DIR": str(state_dir),
+                "ENV_FILE": str(env_file),
+                "MURRAY_DEMONIOEH_BIN": str(DEMONIOEH_ENGINE),
+                "MURRAY_DEMONIOEH_PYTHON": sys.executable,
+            },
+        )
+        broker.start()
+        try:
+            http_unix(
+                self.fx.http_sock,
+                "POST",
+                "/api/ask/wake",
+                body={"profile": "normal", "preload_embedder": False, "mute_quips": True},
+            )
+            self.fx.wait_ready()
+            status, _h, body = http_unix(
+                self.fx.http_sock,
+                "POST",
+                "/api/ask/demonioeh/arm",
+                body={"mode": "supervised", "ttl_sec": 1800},
+            )
+            self.assertEqual(status, 200, body)
+            code_src = "import sys\nsys.stderr.write('exit-two\\n')\nsys.exit(2)\n"
+            tool = (
+                '<murray_tool>{"tool":"python_exec","slug":"fail","summary":"nonzero",'
+                '"code":' + json.dumps(code_src) + "}</murray_tool>"
+            )
+            self.fx.llm.response_queue = [[tool]]
+            chat_code, _headers, events, _raw = read_sse_unix(
+                self.fx.http_sock,
+                "POST",
+                "/api/ask/chat",
+                body={
+                    "message": "corre el script que falla",
+                    "session_id": "sess-dem-exit2",
+                    "mute_quips": True,
+                    "allow_demonioeh_tools": True,
+                },
+            )
+            self.assertEqual(chat_code, 200)
+            done = [payload for name, payload in events if name == "done"]
+            self.assertTrue(done)
+            proposal_id = done[0].get("pending_proposal_id")
+            self.assertTrue(proposal_id)
+            status, _h, body = http_unix(
+                self.fx.http_sock,
+                "POST",
+                "/api/ask/demonioeh/approve",
+                body={"proposal_id": proposal_id},
+            )
+            self.assertEqual(status, 200, body)
+            payload = json.loads(body.decode("utf-8"))
+            self.assertEqual(payload.get("status"), "executed")
+            self.assertIs(payload.get("ok"), False)
+            self.assertEqual(payload.get("exit_code"), 2)
+            self.assertTrue(payload.get("stderr"))
+        finally:
+            broker.stop()
+            self.fx.demonioeh.start()
 
     def test_metrics_does_not_touch_demonioeh_sock(self) -> None:
         before = list(self.fx.demonioeh.requests)

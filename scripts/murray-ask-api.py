@@ -1170,7 +1170,7 @@ def make_handler(state: AppState):
             self._send_json(200, payload)
 
         def _demonioeh_http_code(self, payload: dict[str, Any]) -> int:
-            if payload.get("ok"):
+            if payload.get("ok") or payload.get("status") == "executed":
                 return 200
             err = str(payload.get("error") or "")
             if err == "demonioeh_disabled":

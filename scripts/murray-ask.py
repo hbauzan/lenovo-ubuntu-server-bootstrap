@@ -1611,10 +1611,14 @@ class DemonioehClient:
         raw = b"".join(chunks).decode("utf-8", errors="replace").strip()
         if not raw:
             raise RuntimeError("demonioeh_unavailable")
+        parsed: Any = None
         try:
-            parsed = json.loads(raw.splitlines()[-1])
-        except json.JSONDecodeError as exc:
-            raise RuntimeError("demonioeh_unavailable") from exc
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            try:
+                parsed = json.loads(raw.splitlines()[-1])
+            except json.JSONDecodeError as exc:
+                raise RuntimeError("demonioeh_unavailable") from exc
         if not isinstance(parsed, dict):
             raise RuntimeError("demonioeh_unavailable")
         return parsed
@@ -3393,12 +3397,19 @@ def run_repl(
         exec_sock=getattr(args, "demonioeh_sock", None),
     )
     demonioeh_mode = live_demonioeh_mode(demonioeh_client)
-    if getattr(args, "demonioeh", None) in DEMONIOEH_MODES:
-        armed = demonioeh_client.arm(
-            str(args.demonioeh),
-            ttl_sec=int(getattr(args, "demonioeh_ttl", 1800) or 1800),
-            armed_by="cli",
-        )
+    if (
+        getattr(args, "demonioeh", None) in DEMONIOEH_MODES
+        and demonioeh_mode != args.demonioeh
+    ):
+        try:
+            armed = demonioeh_client.arm(
+                str(args.demonioeh),
+                ttl_sec=int(getattr(args, "demonioeh_ttl", 1800) or 1800),
+                armed_by="cli",
+            )
+        except RuntimeError as exc:
+            eprint(f"murray-ask: {exc}")
+            armed = {"ok": False, "error": str(exc)}
         if armed.get("ok"):
             demonioeh_mode = str(args.demonioeh)
             print(f"Demonioeh armed mode={demonioeh_mode} ttl={armed.get('ttl_sec')}")
@@ -3420,6 +3431,10 @@ def run_repl(
                     print(f"saved {path.name}")
             break
         if line == "/sleep":
+            try:
+                demonioeh_client.disarm(reason="sleep")
+            except Exception:
+                pass
             if cfg.ctl_bin.exists():
                 run_ctl(cfg, ["stop"], timeout=120)
             break

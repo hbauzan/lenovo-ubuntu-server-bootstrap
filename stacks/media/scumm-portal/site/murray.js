@@ -1380,7 +1380,7 @@
         codeNode.textContent = String(card.code || "");
         codeWrap.appendChild(codeNode);
         box.appendChild(codeWrap);
-        if (card.status === "pending_approval" && !card.resolved) {
+        if (card.status === "pending_approval" && !card.resolved && !card.busy) {
           box.appendChild(btn("Aprobar y Ejecutar", "accent", function () {
             approveProposal(msg, idx);
           }));
@@ -1388,7 +1388,19 @@
             rejectProposal(msg, idx);
           }));
         }
-        if (card.result) appendPythonResult(box, card.result, card.backup_targets);
+        if (card.result) {
+          if (card.status === "rejected") {
+            box.appendChild(el("div", "murray-tool-title", "RECHAZADO"));
+          } else {
+            var approvedExit = card.result.exit_code;
+            box.appendChild(el(
+              "div",
+              "murray-tool-title",
+              "exit=" + (approvedExit == null ? "?" : String(approvedExit))
+            ));
+          }
+          appendPythonResult(box, card.result, card.backup_targets);
+        }
       } else if (kind === "python_exec" || kind === "python_result") {
         var result = toolResultPayload(card);
         var slug = String(card.slug || result.slug || "script");
@@ -1441,19 +1453,22 @@
 
   function approveProposal(msg, idx) {
     var card = msg && msg.tools && msg.tools[idx];
-    if (!card || !card.proposal_id) return;
+    if (!card || !card.proposal_id || card.busy || card.resolved) return;
+    card.busy = true;
     var seq = openSeq;
     apiJson("/demonioeh/approve", {
       method: "POST",
       body: { proposal_id: card.proposal_id }
     }).then(function (payload) {
       if (stale(seq)) return;
+      card.busy = false;
       card.resolved = true;
       card.status = "executed";
       card.result = payload;
       if (uiState === "ready") renderReady();
     }, function (err) {
       if (stale(seq)) return;
+      card.busy = false;
       notice = (err.fail && err.fail.error) || "Approve failed";
       if (uiState === "ready") renderReady();
     });
@@ -1461,19 +1476,22 @@
 
   function rejectProposal(msg, idx) {
     var card = msg && msg.tools && msg.tools[idx];
-    if (!card || !card.proposal_id) return;
+    if (!card || !card.proposal_id || card.busy || card.resolved) return;
+    card.busy = true;
     var seq = openSeq;
     apiJson("/demonioeh/reject", {
       method: "POST",
       body: { proposal_id: card.proposal_id, reason: "ui-rejected" }
     }).then(function (payload) {
       if (stale(seq)) return;
+      card.busy = false;
       card.resolved = true;
       card.status = "rejected";
       card.result = payload;
       if (uiState === "ready") renderReady();
     }, function (err) {
       if (stale(seq)) return;
+      card.busy = false;
       notice = (err.fail && err.fail.error) || "Reject failed";
       if (uiState === "ready") renderReady();
     });
