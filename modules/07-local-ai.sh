@@ -5,6 +5,7 @@
 # - Instala murray-llm-ctl + murray-llm-wake + models.sha256 + units systemd (watchdog + boot restore + wake socket)
 # - Instala murray-daily-snapshot (timer 04:50, redaccion, latest.md)
 # - Instala murray-ask.py + wrapper y symlink /usr/local/bin/murray-ask
+# - Instala murray-ask-api.py + murray-ask-api.socket (0 MB idle; nunca arranca el service)
 # - No arranca el contenedor LLM ni descarga modelos (eso es murray-llm-ctl)
 # "El kraken duerme en /srv/ai-kb; solo despierta cuando lo llamas por su nombre."
 # ==============================================================================
@@ -51,6 +52,10 @@ readonly AUDIT_SRC="${REPO_ROOT}/scripts/audit.sh"
 readonly AUDIT_DST="${STACK_DIR}/audit.sh"
 readonly WAKE_SOCKET="/etc/systemd/system/murray-llm-wake.socket"
 readonly WAKE_SERVICE="/etc/systemd/system/murray-llm-wake@.service"
+readonly ASK_API_PY_SRC="${REPO_ROOT}/scripts/murray-ask-api.py"
+readonly ASK_API_PY_DST="${STACK_DIR}/murray-ask-api.py"
+readonly ASK_API_SOCKET="/etc/systemd/system/murray-ask-api.socket"
+readonly ASK_API_SERVICE="/etc/systemd/system/murray-ask-api.service"
 
 resolve_owner() {
   local target_user uid gid
@@ -633,6 +638,107 @@ install_murray_ask() {
   log_ok "murray-ask instalado en ${ASK_BIN}."
 }
 
+install_murray_ask_api() {
+  local owner user uid gid group ai_root
+  owner="$(resolve_owner)"
+  user="${owner%%:*}"
+  uid="${owner#*:}"
+  gid="${uid#*:}"
+  uid="${uid%%:*}"
+  group=""
+  if command -v getent >/dev/null 2>&1; then
+    group="$(getent group "${gid}" 2>/dev/null | cut -d: -f1 || true)"
+  fi
+  group="${group:-${user}}"
+  ai_root="/srv/ai-kb"
+  if [[ -f "${STACK_DIR}/.env" ]]; then
+    ai_root="$(read_env_var "${STACK_DIR}/.env" "AI_ROOT" "/srv/ai-kb")"
+  fi
+
+  if [[ ! -f "${ASK_API_PY_SRC}" ]]; then
+    die "Falta ${ASK_API_PY_SRC}."
+  fi
+
+  local tmp_sock tmp_svc
+  tmp_sock="$(mktemp)"
+  tmp_svc="$(mktemp)"
+
+  cat <<EOF > "${tmp_sock}"
+[Unit]
+Description=Murray Ask HTTP/SSE API socket (0 MB idle)
+Before=docker.service
+
+[Socket]
+ListenStream=/run/murray-llm/api/http.sock
+SocketUser=${user}
+SocketGroup=${group}
+SocketMode=0660
+DirectoryMode=0755
+Accept=no
+
+[Install]
+WantedBy=sockets.target
+EOF
+
+  cat <<EOF > "${tmp_svc}"
+[Unit]
+Description=Murray Ask zero-idle HTTP/SSE API (socket-activated)
+Requires=murray-ask-api.socket murray-llm-wake.socket
+After=murray-ask-api.socket murray-llm-wake.socket
+
+[Service]
+Type=simple
+User=${user}
+Group=${group}
+Environment=AI_ROOT=${ai_root}
+Environment=AI_BIND_ADDR=127.0.0.1
+Environment=AI_PORT=11435
+Environment=MURRAY_KB_DIR=/opt/stacks/media/kb
+Environment=MURRAY_WAKE_SOCK=/run/murray-llm/wake/wake.sock
+Environment=QUIP_STATE_FILE=${ai_root}/sessions/.quip-idx
+Environment=API_IDLE_EXIT_SEC=120
+ExecStart=/opt/murray-kb-venv/bin/python -B /opt/stacks/media/murray-ask-api.py
+Restart=no
+MemoryMax=1G
+MemorySwapMax=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=-${ai_root}/db -${ai_root}/models -${ai_root}/status -/opt/stacks/media/kb -/opt/murray-kb-venv -/opt/stacks/media/murray-ask.py -/opt/stacks/media/murray-ask-api.py
+ReadWritePaths=-${ai_root}/sessions -/run/murray-llm/wake
+InaccessiblePaths=-/var/run/docker.sock -/run/docker.sock -/opt/stacks/media/.env -/opt/stacks/media/config -/etc/media-backup.env -/srv/media
+EOF
+
+  if is_dry_run; then
+    rm -f "${tmp_sock}" "${tmp_svc}"
+    log_dry "Instalaria ${ASK_API_PY_DST} (0644)."
+    log_dry "Instalaria murray-ask-api.socket y murray-ask-api.service; habilitaria murray-ask-api.socket (service permanece inactive/0 MB)."
+    return 0
+  fi
+
+  install -d -m 0755 "${STACK_DIR}"
+  install -m 0644 -o "${uid}" -g "${gid}" "${ASK_API_PY_SRC}" "${ASK_API_PY_DST}"
+
+  local reload_needed=0
+  if [[ ! -f "${ASK_API_SOCKET}" ]] || ! cmp -s "${tmp_sock}" "${ASK_API_SOCKET}"; then
+    install -m 0644 "${tmp_sock}" "${ASK_API_SOCKET}"
+    reload_needed=1
+  fi
+  if [[ ! -f "${ASK_API_SERVICE}" ]] || ! cmp -s "${tmp_svc}" "${ASK_API_SERVICE}"; then
+    install -m 0644 "${tmp_svc}" "${ASK_API_SERVICE}"
+    reload_needed=1
+  fi
+  rm -f "${tmp_sock}" "${tmp_svc}"
+
+  if [[ "${reload_needed}" -eq 1 ]]; then
+    systemctl daemon-reload
+  fi
+
+  systemctl enable --now murray-ask-api.socket
+  log_ok "murray-ask-api.py instalado; murray-ask-api.socket habilitado. El service permanece inactive (0 MB) hasta el primer request."
+}
+
 main() {
   if ! is_dry_run; then
     require_root
@@ -648,6 +754,7 @@ main() {
   install_systemd_units
   install_daily_snapshot
   install_murray_ask
+  install_murray_ask_api
 
   log_ok "Modulo 07 (local AI) finalizado. No se arranco murray-llm ni se descargaron modelos."
 }

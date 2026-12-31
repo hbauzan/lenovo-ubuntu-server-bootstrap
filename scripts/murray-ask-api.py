@@ -1,0 +1,1301 @@
+#!/usr/bin/env python3
+# ==============================================================================
+# scripts/murray-ask-api.py — Zero-idle HTTP/SSE API (systemd socket activation)
+# Reuses murray-ask.py core. Never reads secret files. Never talks to the Docker engine socket.
+# "El socket espera en 0 MB; el craneo solo despierta si el usuario lo pide."
+# ==============================================================================
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import socket
+import socketserver
+import sys
+import threading
+import time
+import traceback
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any, Iterator
+from urllib.parse import urlparse
+
+MAX_BODY_BYTES = 16384
+STATUS_FAST_TTL_SEC = 3.0
+ENSURE_UP_TIMEOUT_SEC = 420.0
+SSE_KEEPALIVE_SEC = 15.0
+WAKE_EVENTS_TICK_SEC = 1.0
+DEFAULT_IDLE_EXIT_SEC = 120
+DEFAULT_SLEEP_EXIT_DELAY = 2.0
+DEFAULT_WAKE_SOCK = "/run/murray-llm/wake/wake.sock"
+SD_LISTEN_FD = 3
+
+
+def load_murray_ask():
+    here = Path(__file__).resolve().parent
+    candidates = [here / "murray-ask.py", Path("/opt/stacks/media/murray-ask.py")]
+    for path in candidates:
+        if not path.is_file():
+            continue
+        spec = importlib.util.spec_from_file_location("murray_ask", path)
+        if spec is None or spec.loader is None:
+            continue
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["murray_ask"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    raise RuntimeError("murray-ask.py sibling not found")
+
+
+MA = load_murray_ask()
+
+
+class WakeError(RuntimeError):
+    """Clean wake.sock / ctl failure (including empty stdout, N-01)."""
+
+
+def hostname_from_host_header(host: str) -> str:
+    value = (host or "").strip()
+    if not value:
+        return ""
+    if value.startswith("["):
+        end = value.find("]")
+        if end != -1:
+            return value[1:end].lower()
+    if value.count(":") == 1:
+        return value.rsplit(":", 1)[0].lower()
+    return value.lower()
+
+
+def hostname_from_origin(origin: str) -> str:
+    parsed = urlparse(origin or "")
+    return (parsed.hostname or "").lower()
+
+
+def origin_matches_host(origin: str, host: str) -> bool:
+    origin_host = hostname_from_origin(origin)
+    host_name = hostname_from_host_header(host)
+    return bool(origin_host) and bool(host_name) and origin_host == host_name
+
+
+def content_type_is_json(value: str | None) -> bool:
+    raw = (value or "").split(";", 1)[0].strip().lower()
+    return raw == "application/json"
+
+
+class WakeSocketClient:
+    """AF_UNIX client for the Phase 5a allowlisted wake socket."""
+
+    def __init__(self, path: str, status_ttl: float = STATUS_FAST_TTL_SEC):
+        self.path = path
+        self.status_ttl = max(STATUS_FAST_TTL_SEC, float(status_ttl))
+        self._cache_lock = threading.Lock()
+        self._status_cache: dict[str, Any] | None = None
+        self._status_cache_ts = 0.0
+
+    def invalidate_status(self) -> None:
+        with self._cache_lock:
+            self._status_cache = None
+            self._status_cache_ts = 0.0
+
+    def _connect(self, timeout: float) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(self.path)
+        return sock
+
+    def _read_until_eof(self, sock: socket.socket) -> str:
+        chunks: list[bytes] = []
+        while True:
+            data = sock.recv(65536)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    def request(self, command: str, timeout: float = 30.0) -> str:
+        sock = self._connect(timeout)
+        try:
+            sock.sendall((command + "\n").encode("utf-8"))
+            return self._read_until_eof(sock)
+        except OSError as exc:
+            raise WakeError(f"wake socket {command} failed: {exc}") from exc
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+    def _require_stdout(self, command: str, raw: str) -> str:
+        if not (raw or "").strip():
+            raise WakeError(f"empty {command} stdout")
+        return raw
+
+    def status_fast(self) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._cache_lock:
+            if (
+                self._status_cache is not None
+                and (now - self._status_cache_ts) < self.status_ttl
+            ):
+                return dict(self._status_cache)
+        raw = self._require_stdout("STATUS_FAST", self.request("STATUS_FAST", timeout=15.0))
+        try:
+            parsed = MA.parse_ctl_json_stdout(raw)
+        except json.JSONDecodeError as exc:
+            raise WakeError(f"STATUS_FAST JSON invalid: {exc}") from exc
+        with self._cache_lock:
+            self._status_cache = dict(parsed)
+            self._status_cache_ts = time.monotonic()
+        return dict(parsed)
+
+    def _ok_action(self, command: str) -> dict[str, Any]:
+        raw = self._require_stdout(command, self.request(command, timeout=60.0))
+        try:
+            parsed = MA.parse_ctl_json_stdout(raw)
+        except json.JSONDecodeError as exc:
+            raise WakeError(f"{command} JSON invalid: {exc}") from exc
+        if not parsed.get("ok", False):
+            raise WakeError(str(parsed.get("error") or f"{command} failed"))
+        return parsed
+
+    def touch(self) -> dict[str, Any]:
+        return self._ok_action("TOUCH")
+
+    def stop(self) -> dict[str, Any]:
+        parsed = self._ok_action("STOP")
+        self.invalidate_status()
+        return parsed
+
+    def refresh_snapshot(self) -> dict[str, Any]:
+        raw = self._require_stdout(
+            "REFRESH_SNAPSHOT", self.request("REFRESH_SNAPSHOT", timeout=180.0)
+        )
+        try:
+            parsed = MA.parse_ctl_json_stdout(raw)
+        except json.JSONDecodeError as exc:
+            raise WakeError(f"REFRESH_SNAPSHOT JSON invalid: {exc}") from exc
+        return parsed
+
+    def ensure_up_stream(self, profile: str) -> Iterator[dict[str, Any]]:
+        command = "ENSURE_UP_SOLO" if profile == "solo" else "ENSURE_UP_NORMAL"
+        sock = self._connect(ENSURE_UP_TIMEOUT_SEC)
+        buf = b""
+        saw_payload = False
+        try:
+            sock.sendall((command + "\n").encode("utf-8"))
+            while True:
+                data = sock.recv(65536)
+                if not data:
+                    break
+                buf += data
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    text = line.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        continue
+                    saw_payload = True
+                    try:
+                        obj = json.loads(text)
+                    except json.JSONDecodeError as exc:
+                        raise WakeError(f"{command} NDJSON invalid: {exc}") from exc
+                    if not isinstance(obj, dict):
+                        raise WakeError(f"{command} NDJSON is not an object")
+                    yield obj
+            tail = buf.decode("utf-8", errors="replace").strip()
+            if tail:
+                saw_payload = True
+                try:
+                    obj = json.loads(tail)
+                except json.JSONDecodeError as exc:
+                    raise WakeError(f"{command} NDJSON invalid: {exc}") from exc
+                if isinstance(obj, dict):
+                    yield obj
+            if not saw_payload:
+                raise WakeError(f"empty {command} stdout")
+        except OSError as exc:
+            raise WakeError(f"wake socket {command} failed: {exc}") from exc
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            self.invalidate_status()
+
+
+class AppState:
+    def __init__(
+        self,
+        *,
+        wake_sock: str,
+        idle_exit_sec: int,
+        sleep_exit_delay: float,
+    ):
+        self.cfg = MA.Config.from_env()
+        self.retriever = MA.Retriever(self.cfg, json_mode=True, lazy_embedder=True)
+        self.retriever.discover()
+        self.handoffs = MA.HandoffStore(self.cfg.handoffs_dir)
+        self.sessions = MA.SessionStore(self.cfg.sessions_dir)
+        self.quips = MA.QuipRotator(
+            self.cfg.quip_state,
+            fallback_state_file=self.cfg.sessions_dir / ".quip-idx",
+        )
+        self.builder = MA.PromptBuilder(ctx_size=self.cfg.ctx_size)
+        self.llm = MA.LLMClient(self.cfg)
+        self.wake = WakeSocketClient(wake_sock)
+        self.idle_exit_sec = int(idle_exit_sec)
+        self.sleep_exit_delay = float(sleep_exit_delay)
+        self.lock = threading.RLock()
+        self.wake_in_progress = False
+        self.chat_in_progress = False
+        self.sleep_in_progress = False
+        self.tracker: MA.StartupTracker | None = None
+        self.wake_quip = ""
+        self.active_profile = "stopped"
+        self.active_requests = 0
+        self.last_http_ts = time.monotonic()
+        self.server: socketserver.BaseServer | None = None
+        self.shutting_down = False
+        self._idle_stop = threading.Event()
+
+    def begin_request(self) -> None:
+        with self.lock:
+            self.active_requests += 1
+            self.last_http_ts = time.monotonic()
+
+    def end_request(self) -> None:
+        with self.lock:
+            self.active_requests = max(0, self.active_requests - 1)
+            self.last_http_ts = time.monotonic()
+
+    def llm_health_ok(self) -> bool:
+        return bool(self.llm.health_ok())
+
+    def embedder_loaded(self) -> bool:
+        return self.retriever.embedder is not None
+
+    def safe_status_fast(self) -> dict[str, Any]:
+        payload = dict(MA.DEFAULT_STATUS_FAST)
+        payload["timing_estimates"] = dict(MA.DEFAULT_TIMING_ESTIMATES)
+        try:
+            parsed = self.wake.status_fast()
+        except (WakeError, OSError, json.JSONDecodeError):
+            return payload
+        payload.update(parsed)
+        estimates = parsed.get("timing_estimates")
+        if isinstance(estimates, dict):
+            merged = dict(MA.DEFAULT_TIMING_ESTIMATES)
+            for key in ("normal", "solo"):
+                if isinstance(estimates.get(key), dict):
+                    merged[key] = {**MA.DEFAULT_TIMING_ESTIMATES[key], **estimates[key]}
+            payload["timing_estimates"] = merged
+        return payload
+
+    def llm_state(self) -> str:
+        with self.lock:
+            loading = self.wake_in_progress or (
+                self.tracker is not None and self.tracker.state in {"pending", "running"}
+            )
+        if loading:
+            return "loading"
+        if self.llm_health_ok():
+            return "ready"
+        return "asleep"
+
+    def current_profile(self, status: dict[str, Any] | None = None) -> str:
+        if not self.llm_health_ok():
+            return "stopped"
+        status = status or self.safe_status_fast()
+        profile = str(status.get("profile") or self.active_profile or "normal")
+        if profile in {"normal", "solo"}:
+            return profile
+        return self.active_profile if self.active_profile in {"normal", "solo"} else "normal"
+
+    def bundle_rows(self) -> list[dict[str, Any]]:
+        if not self.retriever.bundles:
+            self.retriever.discover()
+        return [
+            {
+                "file": b.path.name,
+                "bundle_id": b.bundle_id,
+                "scopes": b.scopes,
+                "vectors": b.has_vec,
+            }
+            for b in self.retriever.bundles
+        ]
+
+    def scope_rows(self) -> list[dict[str, Any]]:
+        if not self.retriever.bundles:
+            self.retriever.discover()
+        counts = self.retriever.scope_counts()
+        return [
+            {"scope": scope, "chunks": counts.get(scope, 0)}
+            for scope in self.retriever.available_scopes()
+        ]
+
+    def handoff_items(self) -> list[dict[str, Any]]:
+        last_name = ""
+        last_path = self.handoffs.last_used_path()
+        try:
+            if last_path.is_symlink() or last_path.is_file():
+                last_name = last_path.resolve().name
+        except OSError:
+            last_name = ""
+        items: list[dict[str, Any]] = []
+        for path in reversed(self.handoffs.list_versions()):
+            match = MA.HANDOFF_NAME_RE.fullmatch(path.name)
+            if not match:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                text = ""
+            short, _marked = self.handoffs.extract_short(text)
+            items.append(
+                {
+                    "version": f"v{int(match.group(1)):04d}",
+                    "filename": path.name,
+                    "date": match.group(2),
+                    "slug": match.group(3),
+                    "is_last_used": path.name == last_name,
+                    "short_context": short,
+                }
+            )
+        return items
+
+    def tracker_snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            tracker = self.tracker
+            quip = self.wake_quip
+            wake_in_progress = self.wake_in_progress
+        if tracker is None:
+            ready = self.llm_health_ok()
+            return {
+                "ok": True,
+                "state": "ready" if ready else "asleep",
+                "profile": self.current_profile() if ready else "stopped",
+                "model": "",
+                "tasks": [],
+                "current_task": None,
+                "completed_tasks": 0,
+                "total_tasks": 0,
+                "remaining_tasks": 0,
+                "elapsed_sec": 0,
+                "est_total_sec": 0,
+                "est_remaining_sec": 0,
+                "overtime": False,
+                "error": "",
+                "quip": quip,
+                "wake_in_progress": wake_in_progress,
+            }
+        snap = tracker.snapshot()
+        snap["ok"] = snap.get("state") != "error"
+        snap["quip"] = quip
+        snap["wake_in_progress"] = wake_in_progress
+        return snap
+
+    def request_shutdown(self) -> None:
+        server = self.server
+        if server is None:
+            return
+        with self.lock:
+            if self.shutting_down:
+                return
+            self.shutting_down = True
+        self._idle_stop.set()
+
+        def _shutdown() -> None:
+            try:
+                server.shutdown()
+            except Exception:
+                pass
+
+        threading.Thread(target=_shutdown, name="murray-api-shutdown", daemon=True).start()
+
+    def schedule_shutdown(self, delay: float) -> None:
+        def _later() -> None:
+            time.sleep(max(0.0, float(delay)))
+            self.request_shutdown()
+
+        threading.Thread(target=_later, name="murray-api-sleep-exit", daemon=True).start()
+
+    def idle_watchdog_loop(self) -> None:
+        interval = min(15.0, max(0.2, float(self.idle_exit_sec) / 2.0))
+        while not self._idle_stop.wait(interval):
+            if self.idle_exit_sec <= 0:
+                continue
+            with self.lock:
+                idle_enough = (
+                    self.active_requests == 0
+                    and not self.wake_in_progress
+                    and not self.chat_in_progress
+                    and not self.sleep_in_progress
+                    and (time.monotonic() - self.last_http_ts) >= float(self.idle_exit_sec)
+                    and not self.shutting_down
+                )
+            if not idle_enough:
+                continue
+            if self.llm_health_ok():
+                continue
+            self.request_shutdown()
+            return
+
+    def reset_asleep(self) -> None:
+        with self.lock:
+            self.tracker = None
+            self.wake_quip = ""
+            self.active_profile = "stopped"
+            self.wake_in_progress = False
+
+    def run_wake(self, profile: str, fresh_snapshot: bool, preload: bool) -> None:
+        tracker = self.tracker
+        try:
+            if tracker is None:
+                raise WakeError("startup tracker missing")
+            if fresh_snapshot:
+                tracker.mark_task("refresh_snapshot", "running")
+                try:
+                    self.wake.refresh_snapshot()
+                except WakeError:
+                    pass
+                self.retriever.reload_bundles()
+                tracker.mark_task("refresh_snapshot", "done")
+            saw_done = False
+            for event in self.wake.ensure_up_stream(profile):
+                tracker.apply_ctl_event(event)
+                if event.get("event") == "error":
+                    err = str(event.get("error") or tracker.error or "ensure-up failed")
+                    raise WakeError(err)
+                if event.get("event") == "done":
+                    saw_done = True
+            if tracker.state == "error":
+                raise WakeError(tracker.error or "ensure-up failed")
+            if not saw_done:
+                raise WakeError("ensure-up ended without done")
+            if preload:
+                tracker.mark_task("prepare_kb", "running")
+                self.retriever.discover()
+                self.retriever.preload_embedder()
+                tracker.mark_task("prepare_kb", "done")
+            if tracker.remaining_tasks() == 0 and tracker.state != "error":
+                tracker.state = "ready"
+            with self.lock:
+                self.active_profile = profile
+        except Exception as exc:  # noqa: BLE001 — surface exact wake error
+            if tracker is not None:
+                tracker.state = "error"
+                if not tracker.error:
+                    tracker.error = str(exc)
+        finally:
+            with self.lock:
+                self.wake_in_progress = False
+            self.wake.invalidate_status()
+
+
+def make_handler(state: AppState):
+    class AskAPIHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def setup(self) -> None:
+            super().setup()
+            self._sse_lock = threading.Lock()
+
+        def address_string(self) -> str:
+            addr = self.client_address
+            if not isinstance(addr, tuple):
+                return "unix"
+            return super().address_string()
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            sys.stderr.write("[murray-ask-api] " + (fmt % args) + "\n")
+
+        def _send_json(self, code: int, payload: dict[str, Any]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+            self.wfile.flush()
+
+        def _sse_begin(self) -> None:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.flush()
+
+        def _sse_event(self, event: str, payload: dict[str, Any]) -> None:
+            data = json.dumps(payload, ensure_ascii=False)
+            chunk = f"event: {event}\ndata: {data}\n\n".encode("utf-8")
+            with self._sse_lock:
+                self.wfile.write(chunk)
+                self.wfile.flush()
+
+        def _sse_keepalive(self) -> None:
+            with self._sse_lock:
+                self.wfile.write(b": keepalive\n\n")
+                self.wfile.flush()
+
+        def _read_chunked_body(self) -> bytes | None:
+            decoded = bytearray()
+            while True:
+                line = self.rfile.readline()
+                if not line or not line.endswith(b"\r\n"):
+                    self._send_json(400, {"ok": False, "error": "invalid_chunked_body"})
+                    return None
+                size_token = line[:-2].split(b";", 1)[0].strip()
+                try:
+                    size = int(size_token, 16)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_chunked_body"})
+                    return None
+                if size < 0:
+                    self._send_json(400, {"ok": False, "error": "invalid_chunked_body"})
+                    return None
+                if size == 0:
+                    while True:
+                        trailer = self.rfile.readline()
+                        if not trailer:
+                            self._send_json(
+                                400, {"ok": False, "error": "invalid_chunked_body"}
+                            )
+                            return None
+                        if trailer in {b"\r\n", b"\n"}:
+                            break
+                        if not trailer.endswith(b"\r\n"):
+                            self._send_json(
+                                400, {"ok": False, "error": "invalid_chunked_body"}
+                            )
+                            return None
+                    return bytes(decoded)
+                if len(decoded) + size > MAX_BODY_BYTES:
+                    self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                    return None
+                chunk = self.rfile.read(size)
+                if len(chunk) != size:
+                    self._send_json(400, {"ok": False, "error": "invalid_chunked_body"})
+                    return None
+                crlf = self.rfile.read(2)
+                if crlf != b"\r\n":
+                    self._send_json(400, {"ok": False, "error": "invalid_chunked_body"})
+                    return None
+                decoded.extend(chunk)
+
+        def _read_post_json(self) -> dict[str, Any] | None:
+            if not content_type_is_json(self.headers.get("Content-Type")):
+                self._send_json(
+                    415, {"ok": False, "error": "unsupported_media_type"}
+                )
+                return None
+            origin = self.headers.get("Origin")
+            if origin and not origin_matches_host(origin, self.headers.get("Host") or ""):
+                self._send_json(403, {"ok": False, "error": "origin_mismatch"})
+                return None
+            if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+                raw = self._read_chunked_body()
+                if raw is None:
+                    return None
+                if not raw:
+                    raw = b"{}"
+            else:
+                length_raw = self.headers.get("Content-Length") or "0"
+                try:
+                    length = int(length_raw)
+                except ValueError:
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                    return None
+                if length < 0:
+                    self._send_json(400, {"ok": False, "error": "invalid_content_length"})
+                    return None
+                if length > MAX_BODY_BYTES:
+                    remaining = min(length, MAX_BODY_BYTES + 65536)
+                    while remaining > 0:
+                        chunk = self.rfile.read(min(65536, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                    self._send_json(413, {"ok": False, "error": "payload_too_large"})
+                    return None
+                raw = self.rfile.read(length) if length else b"{}"
+            try:
+                payload = json.loads(raw.decode("utf-8") or "{}")
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return None
+            if not isinstance(payload, dict):
+                self._send_json(400, {"ok": False, "error": "invalid_json"})
+                return None
+            return payload
+
+        def do_GET(self) -> None:  # noqa: N802
+            state.begin_request()
+            try:
+                path = urlparse(self.path).path
+                if path == "/api/ask/preflight":
+                    self._handle_preflight()
+                elif path == "/api/ask/health":
+                    self._handle_health()
+                elif path == "/api/ask/contexts":
+                    self._handle_contexts()
+                elif path == "/api/ask/handoffs":
+                    self._handle_handoffs()
+                elif path == "/api/ask/wake/status":
+                    self._handle_wake_status()
+                elif path == "/api/ask/wake/events":
+                    self._handle_wake_events()
+                else:
+                    self._send_json(404, {"ok": False, "error": "not_found"})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            finally:
+                state.end_request()
+
+        def do_POST(self) -> None:  # noqa: N802
+            state.begin_request()
+            try:
+                path = urlparse(self.path).path
+                body = self._read_post_json()
+                if body is None:
+                    return
+                if path == "/api/ask/wake":
+                    self._handle_wake(body)
+                elif path == "/api/ask/sleep":
+                    self._handle_sleep()
+                elif path == "/api/ask/chat":
+                    self._handle_chat(body)
+                elif path == "/api/ask/handoffs/save":
+                    self._handle_handoff_save(body)
+                else:
+                    self._send_json(404, {"ok": False, "error": "not_found"})
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            finally:
+                state.end_request()
+
+        def _handle_preflight(self) -> None:
+            status = state.safe_status_fast()
+            llm_state = state.llm_state()
+            profile = state.current_profile(status) if llm_state == "ready" else "stopped"
+            model = str(status.get("model") or "")
+            mem = int(status.get("mem_available_mib") or 0)
+            estimates = status.get("timing_estimates") or MA.DEFAULT_TIMING_ESTIMATES
+            keep_portal = status.get("llm_solo_keep_portal", True)
+            solo_enabled = not (
+                keep_portal is False or keep_portal == 0 or keep_portal == "0"
+            )
+            normal_est = 30
+            solo_est = 170
+            if isinstance(estimates, dict):
+                if isinstance(estimates.get("normal"), dict):
+                    normal_est = int(estimates["normal"].get("total_sec") or 30)
+                if isinstance(estimates.get("solo"), dict):
+                    solo_est = int(estimates["solo"].get("total_sec") or 170)
+            items = state.handoff_items()
+            payload = {
+                "ok": True,
+                "llm_state": llm_state,
+                "active_profile": profile,
+                "active_model": model if llm_state == "ready" else "",
+                "mem_available_mib": mem,
+                "evidence_max_default": int(
+                    status.get("llm_evidence_max") or MA.evidence_max_from_env()
+                ),
+                "api_idle_exit_sec": state.idle_exit_sec,
+                "profiles": [
+                    {
+                        "id": "normal",
+                        "label": "Normal (4B)",
+                        "model": str(
+                            status.get("llm_model_normal")
+                            or MA.DEFAULT_STATUS_FAST["llm_model_normal"]
+                        ),
+                        "mem_limit": str(status.get("llm_mem_normal") or "6g"),
+                        "mem_min_mib": int(status.get("normal_mem_min_mib") or 6656),
+                        "est_total_sec": normal_est,
+                        "pauses_media": False,
+                        "enabled": True,
+                        "ram_ok": mem >= int(status.get("normal_mem_min_mib") or 6656),
+                    },
+                    {
+                        "id": "solo",
+                        "label": "Solo (30B-A3B)",
+                        "model": str(
+                            status.get("llm_model_solo")
+                            or MA.DEFAULT_STATUS_FAST["llm_model_solo"]
+                        ),
+                        "mem_limit": str(status.get("llm_mem_solo") or "15872m"),
+                        "mem_min_mib": int(status.get("solo_mem_min_mib") or 15104),
+                        "est_total_sec": solo_est,
+                        "pauses_media": True,
+                        "enabled": solo_enabled,
+                        "ram_ok": mem >= int(status.get("solo_mem_min_mib") or 15104),
+                    },
+                ],
+                "scopes": state.scope_rows(),
+                "handoffs": {"count": len(items), "items": items},
+                "wake_status": state.tracker_snapshot(),
+            }
+            self._send_json(200, payload)
+
+        def _handle_health(self) -> None:
+            status = state.safe_status_fast()
+            llm_state = state.llm_state()
+            payload = {
+                "ok": True,
+                "llm_state": llm_state,
+                "profile": state.current_profile(status) if llm_state == "ready" else "stopped",
+                "model": str(status.get("model") or "") if llm_state == "ready" else "",
+                "wake_in_progress": bool(state.wake_in_progress),
+                "chat_in_progress": bool(state.chat_in_progress),
+                "embedder_loaded": state.embedder_loaded(),
+                "bundles": state.bundle_rows(),
+            }
+            self._send_json(200, payload)
+
+        def _handle_contexts(self) -> None:
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "scopes": state.scope_rows(),
+                    "bundles": [b.path.name for b in state.retriever.bundles]
+                    or [row["file"] for row in state.bundle_rows()],
+                },
+            )
+
+        def _handle_handoffs(self) -> None:
+            items = state.handoff_items()
+            self._send_json(200, {"ok": True, "count": len(items), "handoffs": items})
+
+        def _handle_wake_status(self) -> None:
+            self._send_json(200, state.tracker_snapshot())
+
+        def _handle_wake_events(self) -> None:
+            self._sse_begin()
+            last_blob = ""
+            try:
+                while True:
+                    snap = state.tracker_snapshot()
+                    blob = json.dumps(snap, sort_keys=True, ensure_ascii=False)
+                    event_name = "progress"
+                    if snap.get("state") == "ready":
+                        event_name = "ready"
+                    elif snap.get("state") == "error":
+                        event_name = "error"
+                    if blob != last_blob or event_name != "progress":
+                        self._sse_event(event_name, snap)
+                        last_blob = blob
+                    if event_name in {"ready", "error"}:
+                        return
+                    if not state.wake_in_progress and snap.get("state") in {
+                        "asleep",
+                        "ready",
+                    }:
+                        return
+                    time.sleep(WAKE_EVENTS_TICK_SEC)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+
+        def _busy_payload(self) -> dict[str, Any]:
+            return {
+                "ok": False,
+                "error": "busy",
+                "wake_in_progress": bool(state.wake_in_progress),
+                "chat_in_progress": bool(state.chat_in_progress),
+                "sleep_in_progress": bool(state.sleep_in_progress),
+            }
+
+        def _handle_wake(self, body: dict[str, Any]) -> None:
+            profile = str(body.get("profile") or "normal").strip().lower()
+            if profile not in {"normal", "solo"}:
+                self._send_json(400, {"ok": False, "error": "invalid_profile"})
+                return
+            fresh = bool(body.get("fresh_snapshot"))
+            preload = body.get("preload_embedder", True)
+            preload = True if preload is None else bool(preload)
+            mute = bool(body.get("mute_quips"))
+            persona = str(body.get("persona") or "murray").strip().lower()
+            status = state.safe_status_fast()
+            already_ready_refresh = False
+            with state.lock:
+                if (
+                    state.wake_in_progress
+                    or state.chat_in_progress
+                    or state.sleep_in_progress
+                ):
+                    self._send_json(409, self._busy_payload())
+                    return
+                already_ready = state.llm_health_ok()
+                current = state.current_profile(status) if already_ready else "stopped"
+                if already_ready and current == profile:
+                    need_fresh = fresh
+                    need_preload = preload
+                    already_ready_refresh = bool(need_fresh or need_preload)
+                    if already_ready_refresh:
+                        state.wake_in_progress = True
+                else:
+                    need_fresh = False
+                    need_preload = False
+                    if profile == "solo":
+                        state.retriever.unload_embedder()
+                    state.wake_in_progress = True
+                    model = (
+                        status.get("llm_model_solo")
+                        if profile == "solo"
+                        else status.get("llm_model_normal")
+                    ) or ""
+                    state.tracker = MA.StartupTracker(
+                        profile,
+                        fresh_snapshot=fresh,
+                        preload_embedder=preload,
+                        timing_estimates=status.get("timing_estimates"),
+                        model=str(model),
+                    )
+                    state.tracker.state = "running"
+                    if mute or persona == "concise":
+                        state.wake_quip = ""
+                    else:
+                        scopes = body.get("contexts") or []
+                        label = ",".join(str(s) for s in scopes) if scopes else "all"
+                        state.wake_quip = state.quips.next_quip(label)
+                    thread = threading.Thread(
+                        target=state.run_wake,
+                        args=(profile, fresh, preload),
+                        name="murray-api-wake",
+                        daemon=True,
+                    )
+                    thread.start()
+                    snap = state.tracker_snapshot()
+                    snap["ok"] = True
+                    snap["quip"] = state.wake_quip
+                    self._send_json(202, snap)
+                    return
+            try:
+                if need_fresh:
+                    try:
+                        state.wake.refresh_snapshot()
+                    except WakeError:
+                        pass
+                    state.retriever.reload_bundles()
+                if need_preload:
+                    state.retriever.preload_embedder()
+                snap = state.tracker_snapshot()
+                snap["ok"] = True
+                snap["state"] = "ready"
+                snap["llm_state"] = "ready"
+                snap["profile"] = profile
+                expected_model = (
+                    status.get("llm_model_solo")
+                    if profile == "solo"
+                    else status.get("llm_model_normal")
+                ) or ""
+                snap["model"] = str(status.get("model") or expected_model)
+                self._send_json(200, snap)
+            finally:
+                if already_ready_refresh:
+                    with state.lock:
+                        state.wake_in_progress = False
+
+        def _handle_sleep(self) -> None:
+            with state.lock:
+                if (
+                    state.wake_in_progress
+                    or state.chat_in_progress
+                    or state.sleep_in_progress
+                ):
+                    self._send_json(409, self._busy_payload())
+                    return
+                state.sleep_in_progress = True
+            try:
+                state.retriever.unload_embedder()
+                try:
+                    state.wake.stop()
+                except WakeError as exc:
+                    self._send_json(500, {"ok": False, "error": str(exc)})
+                    return
+                state.reset_asleep()
+                self._send_json(
+                    200, {"ok": True, "llm_state": "asleep", "api_exiting": True}
+                )
+                state.schedule_shutdown(state.sleep_exit_delay)
+            finally:
+                with state.lock:
+                    state.sleep_in_progress = False
+
+        def _handle_chat(self, body: dict[str, Any]) -> None:
+            message = str(body.get("message") or "").strip()
+            if not message:
+                self._send_json(400, {"ok": False, "error": "missing_message"})
+                return
+            if not state.llm_health_ok():
+                self._send_json(
+                    409, {"ok": False, "error": "llm_asleep_requires_wake"}
+                )
+                return
+            with state.lock:
+                if (
+                    state.wake_in_progress
+                    or state.chat_in_progress
+                    or state.sleep_in_progress
+                ):
+                    self._send_json(409, self._busy_payload())
+                    return
+                state.chat_in_progress = True
+            try:
+                self._stream_chat(body, message)
+            finally:
+                with state.lock:
+                    state.chat_in_progress = False
+
+        def _stream_chat(self, body: dict[str, Any], message: str) -> None:
+            persona = str(body.get("persona") or "murray").strip().lower()
+            concise = persona == "concise"
+            mute = bool(body.get("mute_quips")) or concise
+            deep = bool(body.get("deep"))
+            think = bool(body.get("think"))
+            resume = str(body.get("resume") or "none").strip() or "none"
+            session_id = str(body.get("session_id") or "").strip() or f"api-{int(time.time())}"
+            contexts = body.get("contexts")
+            context = None
+            if isinstance(contexts, list) and contexts:
+                context = ",".join(str(item) for item in contexts if str(item).strip())
+            elif isinstance(contexts, str) and contexts.strip():
+                context = contexts.strip()
+            status_date = body.get("status_date")
+            try:
+                if status_date:
+                    status_date = MA.validate_status_date(str(status_date))
+                else:
+                    status_date = None
+                handoff = ""
+                resume_mode = "short"
+                if resume not in {"", "none"}:
+                    handoff = state.handoffs.load(resume)
+                    resume_mode = "full" if resume.endswith("full") or resume == "full" else "short"
+            except (ValueError, FileNotFoundError, OSError) as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+
+            session = state.sessions.load(session_id)
+            status = state.safe_status_fast()
+            profile = state.current_profile(status)
+            session.profile = profile
+            if deep:
+                evidence_max = MA.EVIDENCE_MAX_DEEP
+            else:
+                evidence_max = MA.clamp_evidence_max(
+                    int(status.get("llm_evidence_max") or MA.evidence_max_from_env())
+                )
+            builder = MA.PromptBuilder(ctx_size=state.cfg.ctx_size, evidence_max=evidence_max)
+
+            if not hasattr(self, "_sse_lock"):
+                self._sse_lock = threading.Lock()
+            self._sse_begin()
+            heartbeat = MA.Heartbeat(
+                state.cfg.ctl_bin, interval=60.0, touch_fn=state.wake.touch
+            )
+            keepalive_stop = threading.Event()
+
+            def _keepalive() -> None:
+                while not keepalive_stop.wait(SSE_KEEPALIVE_SEC):
+                    try:
+                        with self._sse_lock:
+                            if keepalive_stop.is_set():
+                                return
+                            self.wfile.write(b": keepalive\n\n")
+                            self.wfile.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        keepalive_stop.set()
+                        return
+
+            keepalive_thread = threading.Thread(
+                target=_keepalive, name="murray-api-sse-keepalive", daemon=True
+            )
+            t0 = time.monotonic()
+            try:
+                if not mute:
+                    quip = state.quips.next_quip(context or "all")
+                    self._sse_event("quip", {"text": quip})
+                self._sse_event("status", {"stage": "retrieving"})
+                hits, label = MA.retrieve_for_question(
+                    state.cfg, state.retriever, message, context, status_date
+                )
+                session.scopes_label = label
+                packed = builder.build(
+                    question=message,
+                    concise=concise,
+                    hits=hits,
+                    handoff=handoff,
+                    history=session.history,
+                    resume_mode=resume_mode,
+                )
+                citations = [
+                    {
+                        "citation": hit.citation,
+                        "score": hit.score,
+                        "scope": hit.scope,
+                    }
+                    for hit in packed.get("hits") or hits
+                ]
+                self._sse_event("sources", {"citations": citations})
+                self._sse_event(
+                    "status",
+                    {
+                        "stage": "prefill",
+                        "prompt_tokens": packed.get("prompt_tokens"),
+                        "chunks": len(packed.get("hits") or []),
+                    },
+                )
+                heartbeat.start()
+                keepalive_thread.start()
+                pieces: list[str] = []
+                for delta in state.llm.stream_chat(
+                    packed["messages"],
+                    think=think,
+                    profile=profile,
+                    max_tokens=max(128, int(packed.get("generation_headroom") or 128)),
+                ):
+                    keepalive_stop.set()
+                    pieces.append(delta)
+                    self._sse_event("token", {"delta": delta})
+                answer = "".join(pieces)
+                session.last_hits = list(packed.get("hits") or hits)
+                session.last_answer = answer
+                session.last_question = message
+                session.history.append({"role": "user", "content": message})
+                session.history.append({"role": "assistant", "content": answer})
+                state.sessions.save(session)
+                self._sse_event(
+                    "done",
+                    {
+                        "session_id": session_id,
+                        "elapsed_s": round(time.monotonic() - t0, 3),
+                        "prompt_tokens": packed.get("prompt_tokens"),
+                    },
+                )
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as exc:  # noqa: BLE001
+                try:
+                    self._sse_event("error", {"error": str(exc)})
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+            finally:
+                keepalive_stop.set()
+                if keepalive_thread.is_alive():
+                    keepalive_thread.join(timeout=1.0)
+                heartbeat.stop()
+
+        def _handle_handoff_save(self, body: dict[str, Any]) -> None:
+            session_id = str(body.get("session_id") or "").strip()
+            slug = str(body.get("slug") or "").strip()
+            if not session_id or not slug:
+                self._send_json(400, {"ok": False, "error": "missing_session_or_slug"})
+                return
+            session_path = state.sessions.path_json(session_id)
+            if not session_path.is_file():
+                self._send_json(404, {"ok": False, "error": "session_not_found"})
+                return
+            session = state.sessions.load(session_id)
+            try:
+                fields = MA.synthesize_handoff_fields(session)
+                path = state.handoffs.save(
+                    slug,
+                    profile=session.profile,
+                    scopes=session.scopes_label,
+                    goal=fields["goal"],
+                    facts=fields["facts"],
+                    blocker=fields["blocker"],
+                    next_step=fields["next_step"],
+                    extended=fields["extended"],
+                    session_id=session.session_id,
+                    status_date="",
+                )
+            except ValueError as exc:
+                self._send_json(400, {"ok": False, "error": str(exc)})
+                return
+            text = path.read_text(encoding="utf-8")
+            short, _marked = state.handoffs.extract_short(text)
+            version = path.name.split("-", 1)[0]
+            self._send_json(
+                200,
+                {
+                    "ok": True,
+                    "version": version,
+                    "filename": path.name,
+                    "short_context": short,
+                    "markdown": text,
+                },
+            )
+
+    return AskAPIHandler
+
+
+class ThreadingUnixHTTPServer(socketserver.ThreadingUnixStreamServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+class ThreadingTCPHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def systemd_listen_fds() -> bool:
+    listen_pid = os.environ.get("LISTEN_PID", "")
+    listen_fds = os.environ.get("LISTEN_FDS", "")
+    if listen_pid != str(os.getpid()):
+        return False
+    try:
+        return int(listen_fds) >= 1
+    except ValueError:
+        return False
+
+
+def attach_systemd_socket() -> socket.socket:
+    sock = socket.fromfd(SD_LISTEN_FD, socket.AF_UNIX, socket.SOCK_STREAM)
+    os.close(SD_LISTEN_FD)
+    sock.setblocking(True)
+    return sock
+
+
+def parse_tcp(value: str) -> tuple[str, int]:
+    if ":" not in value:
+        raise argparse.ArgumentTypeError("expected host:port")
+    host, port_s = value.rsplit(":", 1)
+    return host, int(port_s)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="murray-ask-api",
+        description="Zero-idle socket-activated Murray Ask HTTP/SSE API",
+    )
+    parser.add_argument("--unix-socket", default=None)
+    parser.add_argument("--listen-tcp", default=None)
+    parser.add_argument(
+        "--wake-sock",
+        default=os.environ.get("MURRAY_WAKE_SOCK", DEFAULT_WAKE_SOCK),
+    )
+    parser.add_argument(
+        "--idle-exit-sec",
+        type=int,
+        default=int(os.environ.get("API_IDLE_EXIT_SEC", str(DEFAULT_IDLE_EXIT_SEC))),
+    )
+    parser.add_argument(
+        "--sleep-exit-delay",
+        type=float,
+        default=float(
+            os.environ.get("API_SLEEP_EXIT_DELAY", str(DEFAULT_SLEEP_EXIT_DELAY))
+        ),
+    )
+    return parser
+
+
+def create_server(
+    handler,
+    *,
+    unix_socket: str | None,
+    listen_tcp: str | None,
+    systemd: bool,
+) -> tuple[socketserver.BaseServer, str | None]:
+    owned_unix: str | None = None
+    if unix_socket:
+        path = unix_socket
+        if os.path.exists(path):
+            os.unlink(path)
+        server = ThreadingUnixHTTPServer(path, handler)
+        owned_unix = path
+        try:
+            os.chmod(path, 0o660)
+        except OSError:
+            pass
+        return server, owned_unix
+    if listen_tcp:
+        host, port = parse_tcp(listen_tcp)
+        server = ThreadingTCPHTTPServer((host, port), handler)
+        return server, None
+    if systemd:
+        sock = attach_systemd_socket()
+        server = ThreadingUnixHTTPServer(
+            "/run/murray-llm/api/http.sock", handler, bind_and_activate=False
+        )
+        server.socket = sock
+        server.server_address = sock.getsockname()
+        return server, None
+    raise RuntimeError(
+        "no listen socket: pass --unix-socket or --listen-tcp, or run under systemd socket activation"
+    )
+
+
+def serve_forever(state: AppState, server: socketserver.BaseServer) -> None:
+    state.server = server
+    watchdog = threading.Thread(
+        target=state.idle_watchdog_loop, name="murray-api-idle", daemon=True
+    )
+    watchdog.start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    finally:
+        state._idle_stop.set()
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        try:
+            state.retriever.close()
+        except Exception:
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    systemd = systemd_listen_fds() and not args.unix_socket and not args.listen_tcp
+    state = AppState(
+        wake_sock=args.wake_sock,
+        idle_exit_sec=args.idle_exit_sec,
+        sleep_exit_delay=args.sleep_exit_delay,
+    )
+    handler = make_handler(state)
+    owned_unix = None
+    try:
+        server, owned_unix = create_server(
+            handler,
+            unix_socket=args.unix_socket,
+            listen_tcp=args.listen_tcp,
+            systemd=systemd,
+        )
+        serve_forever(state, server)
+        return 0
+    except Exception as exc:  # noqa: BLE001
+        sys.stderr.write(f"murray-ask-api: {exc}\n")
+        traceback.print_exc(file=sys.stderr)
+        return 1
+    finally:
+        if owned_unix:
+            try:
+                os.unlink(owned_unix)
+            except OSError:
+                pass
+        os.environ.pop("LISTEN_PID", None)
+        os.environ.pop("LISTEN_FDS", None)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
