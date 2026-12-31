@@ -1616,6 +1616,12 @@
     fillCites(dom.streamCites, asst);
   }
 
+  function diagSummaryLine(payload, domain) {
+    var line = "ok=" + (payload.ok === true) + " · domain=" + domain;
+    if (payload.error) return line + " · error=" + String(payload.error);
+    return line + " · issues=" + (Array.isArray(payload.issues) ? payload.issues.length : 0);
+  }
+
   function renderReady() {
     uiState = "ready";
     wipeRoot();
@@ -1676,6 +1682,8 @@
 
     if (diagPanelOpen) {
       var diagPanel = el("div", "murray-diag-panel");
+      var diagHead = el("div", "murray-diag-head");
+      diagPanel.appendChild(diagHead);
       var sel = document.createElement("select");
       ["summary", "os", "net", "storage", "docker", "arr", "media", "portal"].forEach(function (domain) {
         var opt = document.createElement("option");
@@ -1685,7 +1693,7 @@
         sel.appendChild(opt);
       });
       sel.addEventListener("change", function () { diagDomain = sel.value; });
-      diagPanel.appendChild(sel);
+      diagHead.appendChild(sel);
       var runDiag = btn("[Ejecutar Diag]", "accent", function () {
         if (diagBusy) return;
         diagBusy = true;
@@ -1693,7 +1701,8 @@
         abortOne(abortDiag);
         abortDiag = newAbort();
         var ctrl = abortDiag;
-        apiJson("/diag?domain=" + encodeURIComponent(diagDomain), {
+        var domain = diagDomain;
+        apiJson("/diag?domain=" + encodeURIComponent(domain), {
           signal: ctrl ? ctrl.signal : undefined,
           _ctrl: ctrl
         }).then(function (payload) {
@@ -1705,17 +1714,25 @@
         }, function (err) {
           diagBusy = false;
           if (isAbort(err, ctrl) || stale(seq)) return;
-          diagPayload = { ok: false, error: (err.fail && err.fail.error) || "diag_unavailable" };
+          diagPayload = { ok: false, domain: domain, error: (err.fail && err.fail.error) || "diag_unavailable" };
           if (uiState === "ready") renderReady();
         });
       });
       runDiag.disabled = !!diagBusy;
-      diagPanel.appendChild(runDiag);
+      diagHead.appendChild(runDiag);
+      var shownDomain = String((diagPayload && diagPayload.domain) || diagDomain);
       if (diagPayload) {
-        diagPanel.appendChild(btn("DIAG [" + diagDomain + "] " + (diagCardOpen ? "[-]" : "[+]"), "", function () {
+        diagHead.appendChild(btn("DIAG [" + shownDomain + "] " + (diagCardOpen ? "[-]" : "[+]"), "", function () {
           diagCardOpen = !diagCardOpen;
           renderReady();
         }));
+      }
+      diagHead.appendChild(btn("[Cerrar]", "", function () {
+        diagPanelOpen = false;
+        renderReady();
+      }));
+      if (diagPayload) {
+        diagHead.appendChild(el("div", "murray-diag-summary", diagSummaryLine(diagPayload, shownDomain)));
         if (diagCardOpen) {
           var diagPre = document.createElement("pre");
           var diagCode = document.createElement("code");
@@ -1898,7 +1915,7 @@
     root.appendChild(inputbar);
     appendMetricsBar();
     dom.textarea = ta;
-    if (!streaming) ta.focus();
+    if (!streaming) ta.focus({ preventScroll: true });
     startMetricsPoll();
     if (demonioehFetchedSeq !== openSeq) {
       demonioehFetchedSeq = openSeq;

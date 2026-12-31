@@ -490,7 +490,11 @@ canvas {
 .murray-win .layer { display: none; }
 .murray-root {
   flex: 1;
+  min-width: 0;
+  max-width: 100%;
   min-height: 0;
+  overflow: hidden auto;
+  box-sizing: border-box;
   display: flex;
   flex-direction: column;
   gap: calc(2 * var(--u));
@@ -641,9 +645,10 @@ canvas {
   list-style: none;
   color: #FFFFFF;
 }
+/* 80px floor; yields down to 48px only near the window's minimum height */
 .murray-transcript {
   flex: 1;
-  min-height: 0;
+  min-height: clamp(48px, calc(100% - 280px), calc(40 * var(--u)));
   overflow: auto;
   background: #000000;
   color: #FFFFFF;
@@ -738,14 +743,14 @@ canvas {
   overflow-wrap: anywhere;
 }
 .murray-opsbar,
-.murray-diag-panel,
+.murray-diag-head,
 .murray-demonioeh-arm,
 .murray-tools,
 .murray-tool {
   flex: 0 0 auto;
 }
 .murray-opsbar,
-.murray-diag-panel,
+.murray-diag-head,
 .murray-demonioeh-arm {
   display: flex;
   flex-wrap: wrap;
@@ -754,11 +759,29 @@ canvas {
 }
 .murray-diag-panel,
 .murray-tool {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   background: #FFFFFF;
   color: #000000;
   border: var(--u) solid #000000;
   padding: calc(2 * var(--u));
 }
+.murray-diag-panel {
+  display: flex;
+  flex-direction: column;
+  flex: 0 1 auto;
+  min-height: calc(18 * var(--u));
+  max-height: 35%;
+  overflow: auto;
+}
+.murray-diag-summary {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.murray-diag-panel pre { min-height: calc(16 * var(--u)); }
 .murray-tool-title { color: #0055AA; }
 .murray-demonioeh-banner {
   display: flex;
@@ -772,6 +795,12 @@ canvas {
 }
 .murray-tool pre,
 .murray-diag-panel pre {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 180px;
+  overflow: auto;
+  box-sizing: border-box;
   margin: calc(1 * var(--u)) 0 0;
   white-space: pre-wrap;
   word-break: break-word;

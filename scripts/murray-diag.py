@@ -898,17 +898,20 @@ def collect_storage(ctx: DiagContext) -> dict[str, Any]:
             warnings.append(f"{label} unavailable")
     hardlinks: dict[str, Any] = {"same_device": None, "paths": {}}
     torrents = ctx.media_root / "torrents"
-    media = ctx.media_root / "media"
-    for path in (torrents, media, ctx.media_root):
+    library = ctx.media_root / "library"
+    legacy = ctx.media_root / "media"
+    if not os.path.exists(library) and os.path.exists(legacy):
+        library = legacy
+    for path in (torrents, library, ctx.media_root):
         try:
             st = path.stat()
             hardlinks["paths"][str(path)] = {"st_dev": st.st_dev, "exists": True}
         except OSError:
             hardlinks["paths"][str(path)] = {"st_dev": None, "exists": False}
     t_dev = hardlinks["paths"].get(str(torrents), {}).get("st_dev")
-    m_dev = hardlinks["paths"].get(str(media), {}).get("st_dev")
-    if t_dev is not None and m_dev is not None:
-        hardlinks["same_device"] = t_dev == m_dev
+    l_dev = hardlinks["paths"].get(str(library), {}).get("st_dev")
+    if t_dev is not None and l_dev is not None:
+        hardlinks["same_device"] = t_dev == l_dev
     return {
         "df": (df.get("stdout") or "").strip(),
         "lsblk": (lsblk.get("stdout") or "").strip(),
@@ -1049,7 +1052,29 @@ def _queue_stats(payload: Any) -> dict[str, int]:
     return {"total": total, "stuck": stuck}
 
 
-def collect_arr(ctx: DiagContext, service: str | None) -> dict[str, Any]:
+def _internal_container_state(
+    ctx: DiagContext, name: str, containers: dict[str, Any] | None
+) -> dict[str, Any]:
+    """Reachability from Docker health for services not published on the host."""
+    if containers is None:
+        inspected = run_cmd(ctx, ["docker", "inspect", name], redact=False)
+        info = parse_inspect_stdout(str(inspected.get("stdout") or "")) if inspected.get("ok") else None
+    else:
+        info = containers.get(name)
+    info = info or {}
+    status = info.get("status") or "missing"
+    health = info.get("health")
+    return {
+        "reachable": status == "running" and health in {"healthy", None},
+        "internal_only": True,
+        "docker_status": status,
+        "docker_health": health,
+    }
+
+
+def collect_arr(
+    ctx: DiagContext, service: str | None, containers: dict[str, Any] | None = None
+) -> dict[str, Any]:
     host = api_host_from_env(ctx)
     wanted = [service] if service in ARR_SERVICES or service in {"bazarr", "byparr", "qbittorrent"} else None
     out: dict[str, Any] = {}
@@ -1132,6 +1157,8 @@ def collect_arr(ctx: DiagContext, service: str | None) -> dict[str, Any]:
             "status": docs.get("status"),
             "latency_ms": docs.get("latency_ms"),
         }
+        if docs.get("status") is None:
+            out["byparr"].update(_internal_container_state(ctx, "byparr", containers))
 
     if service is None or service == "qbittorrent":
         root = http_get(ctx, f"http://{host}:8080/")
@@ -1288,7 +1315,7 @@ def derive_issues(domains: dict[str, Any]) -> list[dict[str, str]]:
     storage = domains.get("storage") or {}
     hardlinks = storage.get("hardlinks") or {}
     if hardlinks.get("same_device") is False:
-        issues.append(_issue("medium", "hardlink_device_mismatch", "torrents vs media st_dev differ"))
+        issues.append(_issue("medium", "hardlink_device_mismatch", "torrents vs library st_dev differ"))
     severity_rank = {"high": 0, "medium": 1, "low": 2}
     issues.sort(key=lambda item: (severity_rank.get(item["severity"], 9), item["code"]))
     return issues
@@ -1298,7 +1325,7 @@ def collect_summary(ctx: DiagContext, service: str | None, tail: int, include_st
     os_data = collect_os(ctx, service, tail)
     storage = collect_storage(ctx)
     docker = collect_docker(ctx, service, tail, include_stats=include_stats, logs_for_unhealthy=False)
-    arr = collect_arr(ctx, service)
+    arr = collect_arr(ctx, service, docker["containers"])
     media = collect_media(ctx, service)
     portal = collect_portal(ctx)
     domains = {
@@ -1337,6 +1364,7 @@ def collect_summary(ctx: DiagContext, service: str | None, tail: int, include_st
                 "reachable": (arr.get(name) or {}).get("reachable"),
                 "queue": (arr.get(name) or {}).get("queue"),
                 "indexerstatus": (arr.get(name) or {}).get("indexerstatus"),
+                **{k: arr[name][k] for k in ("internal_only", "docker_status", "docker_health") if k in arr[name]},
             }
             for name in ("prowlarr", "sonarr", "radarr", "lidarr", "bazarr", "byparr", "qbittorrent")
             if name in arr
@@ -1401,7 +1429,7 @@ def collect_diagnostics(
     if domain in {"docker", "all"}:
         collected["docker"] = collect_docker(ctx, service, tail, include_stats, logs_for_unhealthy=True)
     if domain in {"arr", "all"}:
-        collected["arr"] = collect_arr(ctx, service)
+        collected["arr"] = collect_arr(ctx, service, (collected.get("docker") or {}).get("containers"))
     if domain in {"media", "all"}:
         collected["media"] = collect_media(ctx, service)
     if domain in {"portal", "all"}:

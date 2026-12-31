@@ -85,6 +85,8 @@ class FakeHost:
         self.timeouts: list[float] = []
         self.max_bytes_seen: list[int] = []
         self.missing_bins: set[str] = set()
+        self.http_down: set[str] = set()
+        self.inspect_overrides: dict[str, dict[str, Any]] = {}
         self.cmd_timeout_on: set[tuple[str, ...]] = set()
         self._write_fixtures()
 
@@ -99,7 +101,7 @@ class FakeHost:
         (self.config / "lidarr").mkdir(parents=True)
         (self.config / "bazarr" / "config").mkdir(parents=True)
         (self.media / "torrents").mkdir(parents=True)
-        (self.media / "media").mkdir(parents=True)
+        (self.media / "library").mkdir(parents=True)
         (self.ai / "status").mkdir(parents=True)
         (self.ai / "db").mkdir(parents=True)
         (self.root / "netplan").mkdir(parents=True)
@@ -272,6 +274,7 @@ class FakeHost:
                 }
             if name == "murray-llm":
                 overrides = {"status": "exited", "health": None}
+            overrides.update(self.inspect_overrides.get(name, {}))
             return json.dumps([inspect_payload(name, **overrides)])
         if argv[:2] == ["docker", "logs"]:
             long_tail = "x" * 20000
@@ -298,6 +301,16 @@ class FakeHost:
         self.http_headers.append(dict(headers or {}))
         if "/api/ask" in url:
             raise AssertionError(f"zero-wake violated: {url}")
+        if any(marker in url for marker in self.http_down):
+            return {
+                "ok": False,
+                "url": url,
+                "status": None,
+                "latency_ms": 1,
+                "body": "",
+                "error": "URLError",
+                "truncated": False,
+            }
         body = "{}"
         status = 200
         if url.endswith("/api/v1/indexerstatus"):
@@ -522,6 +535,86 @@ class MurrayDiagTests(unittest.TestCase):
         self.assertTrue(health_idx)
         headers = self.host.http_headers[health_idx[0]]
         self.assertEqual(headers.get("X-API-KEY"), BAZARR_KEY)
+
+    def _byparr_inspects(self) -> int:
+        return self.host.calls.count(["docker", "inspect", "byparr"])
+
+    def test_storage_hardlinks_use_library_layout(self) -> None:
+        (self.host.media / "media").mkdir()
+        payload = MD.collect_diagnostics(domain="storage", ctx=self.ctx)
+        hardlinks = payload["storage"]["hardlinks"]
+        self.assertIs(hardlinks["same_device"], True)
+        self.assertTrue(hardlinks["paths"][str(self.host.media / "library")]["exists"])
+        self.assertNotIn(str(self.host.media / "media"), hardlinks["paths"])
+        summary = MD.collect_diagnostics(domain="summary", ctx=self.ctx)
+        self.assertIs(summary["summary"]["storage"]["hardlinks"]["same_device"], True)
+
+    def test_storage_hardlinks_fall_back_to_legacy_media(self) -> None:
+        (self.host.media / "library").rmdir()
+        missing = MD.collect_storage(self.ctx)["hardlinks"]
+        self.assertIsNone(missing["same_device"])
+        self.assertFalse(missing["paths"][str(self.host.media / "library")]["exists"])
+        (self.host.media / "media").mkdir()
+        legacy = MD.collect_storage(self.ctx)["hardlinks"]
+        self.assertIs(legacy["same_device"], True)
+        self.assertTrue(legacy["paths"][str(self.host.media / "media")]["exists"])
+
+    def test_hardlink_mismatch_issue_names_library(self) -> None:
+        issues = MD.derive_issues({"storage": {"hardlinks": {"same_device": False}}})
+        self.assertEqual([item["code"] for item in issues], ["hardlink_device_mismatch"])
+        self.assertEqual(issues[0]["detail"], "torrents vs library st_dev differ")
+
+    def test_byparr_internal_healthy_is_reachable_without_duplicate_forks(self) -> None:
+        self.host.http_down.add(":8191")
+        for domain in ("arr", "summary", "all"):
+            self.host.calls.clear()
+            self.host.http_calls.clear()
+            payload = MD.collect_diagnostics(domain=domain, ctx=self.ctx)
+            byparr = (payload["summary"] if domain == "summary" else payload)["arr"]["byparr"]
+            self.assertIs(byparr["reachable"], True, domain)
+            self.assertIs(byparr["internal_only"], True, domain)
+            self.assertEqual(byparr["docker_status"], "running", domain)
+            self.assertEqual(byparr["docker_health"], "healthy", domain)
+            self.assertTrue(any(url.endswith(":8191/docs") for url in self.host.http_calls), domain)
+            self.assertEqual(self._byparr_inspects(), 1, domain)
+            self.assertNotIn("should-never-appear", self._dump(payload))
+
+    def test_byparr_internal_state_matrix(self) -> None:
+        self.host.http_down.add(":8191")
+        cases = (
+            ({"health": None}, True),
+            ({"health": "unhealthy"}, False),
+            ({"health": "starting"}, False),
+            ({"status": "exited", "health": "healthy"}, False),
+            ({"status": "exited", "health": None}, False),
+        )
+        for overrides, expected in cases:
+            self.host.inspect_overrides["byparr"] = overrides
+            for domain in ("arr", "summary"):
+                payload = MD.collect_diagnostics(domain=domain, ctx=self.ctx)
+                byparr = (payload["summary"] if domain == "summary" else payload)["arr"]["byparr"]
+                self.assertIs(byparr["reachable"], expected, (domain, overrides))
+                self.assertIs(byparr["internal_only"], True, (domain, overrides))
+                self.assertEqual(byparr["docker_health"], overrides["health"], (domain, overrides))
+
+    def test_byparr_published_port_keeps_http_result(self) -> None:
+        self.host.inspect_overrides["byparr"] = {"health": "unhealthy"}
+        payload = MD.collect_diagnostics(domain="arr", ctx=self.ctx)
+        self.assertEqual(payload["arr"]["byparr"], {"reachable": True, "status": 200, "latency_ms": 4})
+        self.assertEqual(self._byparr_inspects(), 0)
+        summary = MD.collect_diagnostics(domain="summary", ctx=self.ctx)
+        self.assertNotIn("internal_only", summary["summary"]["arr"]["byparr"])
+
+    def test_byparr_without_docker_is_unreachable(self) -> None:
+        self.host.http_down.add(":8191")
+        self.host.missing_bins.add("docker")
+        for domain, forks in (("arr", 1), ("summary", 0)):
+            self.host.calls.clear()
+            payload = MD.collect_diagnostics(domain=domain, ctx=self.ctx)
+            byparr = (payload["summary"] if domain == "summary" else payload)["arr"]["byparr"]
+            self.assertIs(byparr["reachable"], False, domain)
+            self.assertEqual(byparr["docker_status"], "missing", domain)
+            self.assertEqual(self._byparr_inspects(), forks, domain)
 
 
 if __name__ == "__main__":
