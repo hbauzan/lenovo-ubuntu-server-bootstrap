@@ -135,7 +135,8 @@ Una vez online, `murrayplagaimortal.sh` (Módulo `05`) deja el blacklist permane
 `scumm-portal` entra en el mismo `docker compose up -d` que el resto, sin profile. **[1] Plaga Inmortal** lo instala y refresca `/opt/stacks/media/scumm-portal/` en un host que ya existe. **[2] Caldero Vudú** y **[3] Pollo Diablo** no tienen nada que ver con habilitarlo.
 
 La interfaz emula **Amiga Workbench 1.3 (1988)** en 4 tintas estrictas (`#0055AA`, `#FFFFFF`, `#000000`, `#FF8800`) y puntero `Sprite 0` rojo-coral a `2×`:
-- **Escritorio limpio:** arranca con el disco `fandango3`, que contiene `System` (`Cockpit`, `Portainer`), `Utilities` (`Clock` analógico/digital en vivo), `Media` con calaverita (`Jellyfin`, `Plex`, `Bazarr`, `Samba`), `Pirate` con calaverita (`qBittorrent`, `Prowlarr`, `Sonarr`, `Radarr`, `Lidarr`) y `Trashcan`.
+- **Escritorio limpio:** arranca con el disco `fandango3`, que contiene `System` (`Cockpit`, `Portainer`), `Utilities` (`Clock` analógico/digital en vivo), `Media` con calaverita (`Jellyfin`, `Plex`, `Bazarr`, `Samba`), `Pirate` con calaverita (`qBittorrent`, `Prowlarr`, `Sonarr`, `Radarr`, `Lidarr`), **`Murray`** (calavera Workbench 1.3) y `Trashcan`.
+- **Murray AI:** doble clic en `fandango3 → Murray` abre la ventana 4-pen. El LLM y `murray-ask-api` siguen en **0 MB** hasta que confirmás el arranque. El flujo es Offline / Pre-Flight / progreso de wake con ETA / chat + handoffs + `[Sleep]`. El proxy es el mismo `:443` de `scumm-portal` (`murray-ask-api.socket`); no hay puertos UFW nuevos.
 - **Multi-ventana y persistencia:** el clic enfoca sin alterar el Z-order (`To-Back` / `To-Front` dedicados), y el estado de ventanas, íconos y modo de `Clock` se guarda automáticamente en `localStorage` (`scumm-portal-wb13-v2`).
 - **Menú contextual (clic derecho):** incluye `Special → Restart`, que limpia el snapshot y ejecuta la secuencia **Guru Meditation → mano Kickstart 1.3 → AmigaDOS → escritorio limpio**.
 
@@ -273,7 +274,7 @@ El archivo `stacks/media/docker-compose.yml` no contiene ni una sola referencia 
 
 ## 9. Asistente local Option A (`murray-ask`)
 
-Murray habla solo por SSH, en loopback, sin abrir puertos nuevos. El módulo 07 deja `murray-ask` en `/usr/local/bin`. El LLM (`murray-llm`) sigue en **0 MB** hasta que lo invocás.
+Murray habla por SSH (`murray-ask`) y también desde el portal Workbench 1.3 (`fandango3 → Murray`). El módulo 07 deja `murray-ask` en `/usr/local/bin` y publica `/api/ask/*` en el `:443` ya existente de `scumm-portal`. El LLM (`murray-llm`) y `murray-ask-api.service` siguen en **0 MB** hasta que los invocás: abrir la ventana solo consulta `GET /api/ask/preflight`; `[Levantar Murray]` es explícito. La GUI replica el CLI: perfil `normal` (4B) o `solo` (30B-A3B), contextos combinables, `[Deep]` / `--deep`, persona Murray/Concise, y handoffs versionados compartidos (`murray-ask --list-handoffs`). `[Sleep]` devuelve ambos procesos a 0 MB.
 
 ```bash
 # Ver scopes y chunks de los SQLite instalados

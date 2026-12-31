@@ -1,0 +1,1412 @@
+// scumm-portal — Murray AI Workbench 1.3 window (Offline / Pre-Flight / Boot / Chat)
+(function () {
+  "use strict";
+
+  var MONO = 'ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace';
+  var rec = null;
+  var root = null;
+  var uiState = "offline";
+  var preflight = null;
+  var draft = "";
+  var notice = "";
+  var sessionId = "";
+  var completedTurns = 0;
+  var lastQuestion = "";
+  var transcript = [];
+  var selectedProfile = "normal";
+  var selectedScopes = [];
+  var contextAll = false;
+  var contextsOpen = false;
+  var deep = false;
+  var freshSnapshot = false;
+  var persona = "murray";
+  var muteQuips = false;
+  var resume = "none";
+  var streaming = false;
+  var savingHandoff = false;
+  var savingHandoffInFlight = false;
+  var sleeping = false;
+  var handoffDraft = "";
+  var lastHandoff = null;
+  var wakeSnap = null;
+  var liveStatus = "";
+  var liveQuip = "";
+  var busyNote = "";
+  var lastOfflineDetail = "502";
+  var abortPreflight = null;
+  var abortWake = null;
+  var abortPoll = null;
+  var abortChat = null;
+  var abortSleep = null;
+  var abortSave = null;
+  var pollTimer = 0;
+  var copyTimer = 0;
+  var openSeq = 0;
+  var dom = emptyDom();
+
+  function emptyDom() {
+    return {
+      quip: null,
+      transcript: null,
+      streamWrap: null,
+      streamBody: null,
+      streamCites: null,
+      stopBtn: null,
+      sleepBtn: null,
+      ctxToggle: null,
+      ctxHost: null,
+      handoffSel: null,
+      confirmBtn: null,
+      textarea: null
+    };
+  }
+
+  function clearDom() {
+    dom = emptyDom();
+  }
+
+  function el(tag, cls, text) {
+    var node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text != null) node.textContent = String(text);
+    return node;
+  }
+
+  function clearNode(node) {
+    while (node && node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function wipeRoot() {
+    clearDom();
+    if (root) clearNode(root);
+  }
+
+  function asciiSlug(raw) {
+    var value = String(raw || "").toLowerCase();
+    value = value.replace(/[áàäâ]/g, "a").replace(/[éèëê]/g, "e").replace(/[íìïî]/g, "i")
+      .replace(/[óòöô]/g, "o").replace(/[úùüû]/g, "u").replace(/ñ/g, "n");
+    value = value.replace(/[^a-z0-9]+/g, "-").replace(/-{2,}/g, "-").replace(/^-|-$/g, "");
+    if (value.length > 48) value = value.slice(0, 48).replace(/-$/, "");
+    return value || "handoff";
+  }
+
+  function mmss(sec) {
+    sec = Math.max(0, Math.floor(Number(sec) || 0));
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return (m < 10 ? "0" : "") + m + ":" + (s < 10 ? "0" : "") + s;
+  }
+
+  function shortModelTag(profile, model, label) {
+    var src = String(label || "") + " " + String(model || "");
+    var hit = src.match(/(\d+B(?:-A\d+B)?)/i);
+    if (hit) return hit[1];
+    return profile === "solo" ? "30B-A3B" : "4B";
+  }
+
+  function profileById(id) {
+    var list = (preflight && preflight.profiles) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].id === id) return list[i];
+    }
+    return null;
+  }
+
+  function profileUsable(p) {
+    return !!(p && p.enabled && p.ram_ok);
+  }
+
+  function fallbackSelectedProfile() {
+    if (profileUsable(profileById(selectedProfile))) return;
+    var list = (preflight && preflight.profiles) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (profileUsable(list[i])) {
+        selectedProfile = list[i].id;
+        return;
+      }
+    }
+  }
+
+  function contextsPayload() {
+    if (contextAll) return ["all"];
+    return selectedScopes.slice();
+  }
+
+  function contextSummary() {
+    var mark = contextsOpen ? "[-]" : "[+]";
+    if (contextAll) return "Contextos: all " + mark;
+    if (!selectedScopes.length) return "Contextos: auto " + mark;
+    return "Contextos: " + selectedScopes.join(", ") + " " + mark;
+  }
+
+  function newSessionId() {
+    return "wb-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 8);
+  }
+
+  function abortOne(ctrl) {
+    if (!ctrl) return;
+    try { ctrl.abort(); } catch (err) { /* ignore */ }
+  }
+
+  function newAbort() {
+    return typeof AbortController === "function" ? new AbortController() : null;
+  }
+
+  function stopPollTimer() {
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = 0;
+    }
+  }
+
+  function clearTimers() {
+    stopPollTimer();
+    if (copyTimer) {
+      clearTimeout(copyTimer);
+      copyTimer = 0;
+    }
+  }
+
+  function abortAll() {
+    abortOne(abortPreflight);
+    abortOne(abortWake);
+    abortOne(abortPoll);
+    abortOne(abortChat);
+    abortOne(abortSleep);
+    abortOne(abortSave);
+    abortPreflight = null;
+    abortWake = null;
+    abortPoll = null;
+    abortChat = null;
+    abortSleep = null;
+    abortSave = null;
+    streaming = false;
+    sleeping = false;
+    savingHandoffInFlight = false;
+    clearTimers();
+  }
+
+  function isAbort(err, ctrl) {
+    if (err && (err.name === "AbortError" || err.code === 20)) return true;
+    if (ctrl && ctrl.signal && ctrl.signal.aborted) return true;
+    return false;
+  }
+
+  function stale(seq) {
+    return seq !== openSeq;
+  }
+
+  function contentType(resp) {
+    return String((resp && resp.headers && resp.headers.get("content-type")) || "").toLowerCase();
+  }
+
+  function readJsonSafe(resp) {
+    var ct = contentType(resp);
+    if (ct.indexOf("application/json") === -1) {
+      return Promise.resolve(null);
+    }
+    return resp.json().then(function (body) { return body; }, function () { return null; });
+  }
+
+  function classifyFailure(resp, body) {
+    var status = resp ? resp.status : 0;
+    if (!resp || status === 502 || status === 503 || status === 404 || status === 0) {
+      return { kind: "offline", status: status || 502, error: "offline" };
+    }
+    if (status === 409 && body && body.error === "llm_asleep_requires_wake") {
+      return { kind: "asleep", status: 409, error: "llm_asleep_requires_wake", body: body };
+    }
+    if (status === 409 && body && body.error === "busy") {
+      return { kind: "busy", status: 409, error: "busy", body: body };
+    }
+    return {
+      kind: "error",
+      status: status,
+      error: (body && body.error) || ("http_" + status),
+      body: body
+    };
+  }
+
+  function offlineDetailFromFail(fail) {
+    if (!fail) return lastOfflineDetail || "502";
+    if (fail.error === "network" || fail.status === 0) return "network";
+    return String(fail.status || lastOfflineDetail || "502");
+  }
+
+  function apiFetch(path, opts) {
+    opts = opts || {};
+    var headers = {};
+    if (opts.method === "POST") headers["Content-Type"] = "application/json";
+    return fetch("/api/ask" + path, {
+      method: opts.method || "GET",
+      headers: headers,
+      body: opts.body != null ? JSON.stringify(opts.body) : undefined,
+      signal: opts.signal,
+      credentials: "same-origin"
+    });
+  }
+
+  function apiJson(path, opts) {
+    return apiFetch(path, opts).then(function (resp) {
+      return readJsonSafe(resp).then(function (body) {
+        if (!resp.ok || !body) {
+          var fail = classifyFailure(resp, body);
+          var err = new Error(fail.error);
+          err.fail = fail;
+          err.status = resp.status;
+          throw err;
+        }
+        return body;
+      });
+    }, function (err) {
+      if (isAbort(err, opts && opts._ctrl)) throw err;
+      var wrap = new Error("network");
+      wrap.fail = { kind: "offline", status: 0, error: "network" };
+      throw wrap;
+    });
+  }
+
+  function createSseParser(onEvent) {
+    var buf = "";
+    function parseFrame(frame) {
+      var event = "message";
+      var data = [];
+      var lines = String(frame || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i];
+        if (!line || line.charAt(0) === ":") continue;
+        if (line.indexOf("event:") === 0) event = line.slice(6).trim();
+        else if (line.indexOf("data:") === 0) data.push(line.slice(5).replace(/^ /, ""));
+      }
+      if (!data.length) return;
+      var raw = data.join("\n");
+      var payload = null;
+      try { payload = JSON.parse(raw); } catch (err) { payload = { raw: raw }; }
+      onEvent(event, payload);
+    }
+    return {
+      push: function (chunk) {
+        buf += String(chunk || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+        var idx;
+        while ((idx = buf.indexOf("\n\n")) !== -1) {
+          parseFrame(buf.slice(0, idx));
+          buf = buf.slice(idx + 2);
+        }
+      },
+      flush: function () {
+        if (buf.replace(/\s+/g, "")) parseFrame(buf);
+        buf = "";
+      }
+    };
+  }
+
+  function readSseStream(resp, parser) {
+    if (!resp.body || !resp.body.getReader) {
+      return resp.text().then(function (text) {
+        parser.push(text);
+        parser.flush();
+      });
+    }
+    var reader = resp.body.getReader();
+    var dec = new TextDecoder("utf-8");
+    function pump() {
+      return reader.read().then(function (result) {
+        if (result.done) {
+          parser.flush();
+          return;
+        }
+        parser.push(dec.decode(result.value, { stream: true }));
+        return pump();
+      });
+    }
+    return pump();
+  }
+
+  function splitFences(text) {
+    var src = String(text || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    var parts = [];
+    var re = /```([^\n`]*)\n([\s\S]*?)```/g;
+    var last = 0;
+    var m;
+    while ((m = re.exec(src))) {
+      if (m.index > last) parts.push({ type: "text", text: src.slice(last, m.index) });
+      parts.push({ type: "code", lang: String(m[1] || "").trim(), text: m[2] });
+      last = m.index + m[0].length;
+    }
+    if (last < src.length) parts.push({ type: "text", text: src.slice(last) });
+    if (!parts.length) parts.push({ type: "text", text: src });
+    return parts;
+  }
+
+  function copyText(value) {
+    var text = String(value || "");
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.setAttribute("readonly", "readonly");
+      ta.style.position = "fixed";
+      ta.style.left = "-9999px";
+      document.body.appendChild(ta);
+      ta.select();
+      try {
+        if (document.execCommand("copy")) resolve();
+        else reject(new Error("copy_failed"));
+      } catch (err) {
+        reject(err);
+      }
+      document.body.removeChild(ta);
+    });
+  }
+
+  function downloadText(filename, text) {
+    var blob = new Blob([String(text || "")], { type: "text/markdown;charset=utf-8" });
+    var url = URL.createObjectURL(blob);
+    var a = document.createElement("a");
+    a.href = url;
+    a.download = filename || "handoff.md";
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  }
+
+  function btn(label, cls, onClick) {
+    var b = el("button", "murray-btn" + (cls ? " " + cls : ""), label);
+    b.type = "button";
+    if (onClick) b.addEventListener("click", onClick);
+    return b;
+  }
+
+  function checkLabel(text, checked, onChange, disabled) {
+    var lab = el("label");
+    var inp = document.createElement("input");
+    inp.type = "checkbox";
+    inp.checked = !!checked;
+    inp.disabled = !!disabled;
+    inp.addEventListener("change", function () { onChange(inp.checked); });
+    lab.appendChild(inp);
+    lab.appendChild(document.createTextNode(text));
+    return lab;
+  }
+
+  function radioLabel(name, value, text, checked, disabled, onChange) {
+    var lab = el("label");
+    var inp = document.createElement("input");
+    inp.type = "radio";
+    inp.name = name;
+    inp.value = value;
+    inp.checked = !!checked;
+    inp.disabled = !!disabled;
+    inp.addEventListener("change", function () {
+      if (inp.checked) onChange(value);
+    });
+    lab.appendChild(inp);
+    lab.appendChild(document.createTextNode(text));
+    return lab;
+  }
+
+  function mount(nextRec) {
+    rec = nextRec || rec;
+    if (!rec || !rec.view) return;
+    rec.view.style.display = "flex";
+    rec.view.style.flexDirection = "column";
+    if (rec.layer) rec.layer.hidden = true;
+    root = rec.view.querySelector(".murray-root");
+    if (!root) {
+      root = el("div", "murray-root");
+      root.style.fontFamily = MONO;
+      rec.view.appendChild(root);
+    }
+  }
+
+  function setBanner(text) {
+    var node = root && root.querySelector(".murray-banner");
+    if (node) node.textContent = text;
+  }
+
+  function renderOffline(detail) {
+    lastOfflineDetail = String(detail || lastOfflineDetail || "502");
+    uiState = "offline";
+    wipeRoot();
+    root.appendChild(el("div", "murray-banner", "MURRAY API OFFLINE (" + lastOfflineDetail + ")"));
+    root.appendChild(el("div", "murray-hint", "API socket down or unreachable. Check: systemctl status murray-ask-api.socket"));
+    root.appendChild(el("div", "murray-hint", "Redeploy hint: sudo bash modules/07-local-ai.sh"));
+    var row = el("div", "murray-actions");
+    row.appendChild(btn("Reintentar", "accent", function () { loadPreflight(); }));
+    root.appendChild(row);
+  }
+
+  function disabledReason(p) {
+    if (!p) return "";
+    if (!p.enabled) return "disabled: LLM_SOLO_KEEP_PORTAL=0";
+    if (!p.ram_ok) return "disabled: RAM insuficiente (need " + p.mem_min_mib + " MiB)";
+    return "";
+  }
+
+  function fillHandoffSelect(sel) {
+    clearNode(sel);
+    function add(value, label) {
+      var opt = document.createElement("option");
+      opt.value = value;
+      opt.textContent = label;
+      if (resume === value) opt.selected = true;
+      sel.appendChild(opt);
+    }
+    add("none", "Clean (none)");
+    var items = (preflight && preflight.handoffs && preflight.handoffs.items) || [];
+    var count = (preflight && preflight.handoffs && preflight.handoffs.count) || items.length || 0;
+    if (items.length) {
+      add("short", "last-used: Short");
+      add("full", "last-used: Full");
+      items.forEach(function (item) {
+        var ver = item.version || "";
+        add(ver + ":short", ver + " Short");
+        add(ver + ":full", ver + " Full");
+      });
+    }
+    sel.title = "Handoffs (" + count + ")";
+  }
+
+  function renderHandoffSelect(disabled) {
+    var wrap = el("label");
+    var items = (preflight && preflight.handoffs && preflight.handoffs.items) || [];
+    var count = (preflight && preflight.handoffs && preflight.handoffs.count) || items.length || 0;
+    wrap.appendChild(document.createTextNode("Handoffs (" + count + ")"));
+    var sel = document.createElement("select");
+    fillHandoffSelect(sel);
+    sel.disabled = !!disabled;
+    sel.addEventListener("change", function () { resume = sel.value || "none"; });
+    wrap.appendChild(sel);
+    if (uiState === "ready" || streaming) dom.handoffSel = sel;
+    return wrap;
+  }
+
+  function paintContextToggle() {
+    if (dom.ctxToggle) dom.ctxToggle.textContent = contextSummary();
+  }
+
+  function renderContextChecks(host, live, locked) {
+    clearNode(host);
+    host.appendChild(checkLabel("all", contextAll, function (on) {
+      if (locked) return;
+      contextAll = on;
+      if (on) selectedScopes = [];
+      renderContextChecks(host, live, locked);
+      paintContextToggle();
+    }, !!locked));
+    var scopes = (preflight && preflight.scopes) || [];
+    scopes.forEach(function (row) {
+      var scope = row.scope;
+      var checked = !contextAll && selectedScopes.indexOf(scope) !== -1;
+      var lab = checkLabel(scope + " (" + (row.chunks || 0) + ")", checked, function (on) {
+        if (locked) return;
+        contextAll = false;
+        var idx = selectedScopes.indexOf(scope);
+        if (on && idx === -1) selectedScopes.push(scope);
+        if (!on && idx !== -1) selectedScopes.splice(idx, 1);
+        renderContextChecks(host, live, locked);
+        paintContextToggle();
+      }, contextAll || !!locked);
+      lab.title = scope + ": " + (row.chunks || 0) + " chunks";
+      host.appendChild(lab);
+    });
+  }
+
+  function insertContextsHost() {
+    if (!root || !contextsOpen) return;
+    var existing = root.querySelector(".murray-contexts");
+    if (existing) {
+      dom.ctxHost = existing;
+      renderContextChecks(existing, true, streaming);
+      return;
+    }
+    var ctx = el("div", "murray-contexts");
+    renderContextChecks(ctx, true, streaming);
+    var bar = root.querySelector(".murray-ctxbar");
+    if (bar && bar.nextSibling) root.insertBefore(ctx, bar.nextSibling);
+    else if (bar) root.appendChild(ctx);
+    else root.appendChild(ctx);
+    dom.ctxHost = ctx;
+  }
+
+  function toggleContextsOpen() {
+    contextsOpen = !contextsOpen;
+    paintContextToggle();
+    if (!root || uiState !== "ready") return;
+    if (!streaming) {
+      renderReady();
+      return;
+    }
+    var existing = root.querySelector(".murray-contexts");
+    if (contextsOpen) insertContextsHost();
+    else if (existing && existing.parentNode) {
+      existing.parentNode.removeChild(existing);
+      dom.ctxHost = null;
+    }
+  }
+
+  function renderPreflight() {
+    uiState = "preflight";
+    fallbackSelectedProfile();
+    wipeRoot();
+    var mem = preflight && typeof preflight.mem_available_mib === "number" ? preflight.mem_available_mib : 0;
+    root.appendChild(el("div", "murray-banner", "STATUS: APAGADO (0 MB)"));
+    root.appendChild(el("div", "murray-status", "RAM disponible: " + mem + " MiB"));
+    if (notice) root.appendChild(el("div", "murray-error", notice));
+    if (busyNote) root.appendChild(el("div", "murray-hint", busyNote));
+
+    var scroll = el("div", "murray-scroll");
+    var profiles = (preflight && preflight.profiles) || [];
+    profiles.forEach(function (p) {
+      var box = el("div", "murray-profile" + ((!p.enabled || !p.ram_ok) ? " is-disabled" : ""));
+      var disabled = !p.enabled || !p.ram_ok;
+      var line = (p.label || p.id) + " — " + (p.model || "") + " — " + (p.mem_limit || "") +
+        " — ~" + (p.est_total_sec || 0) + "s";
+      if (p.pauses_media) line += " — pausa media";
+      box.appendChild(radioLabel("murray-profile", p.id, line, selectedProfile === p.id, disabled, function (id) {
+        selectedProfile = id;
+      }));
+      var reason = disabledReason(p);
+      if (reason) box.appendChild(el("div", "murray-hint", reason));
+      scroll.appendChild(box);
+    });
+
+    scroll.appendChild(el("div", "murray-status", "Contextos"));
+    var ctx = el("div", "murray-contexts");
+    renderContextChecks(ctx, false, false);
+    scroll.appendChild(ctx);
+
+    var opts = el("div", "murray-opts");
+    opts.appendChild(checkLabel("Deep (2000 tok)", deep, function (on) { deep = on; }));
+    opts.appendChild(checkLabel("Snapshot fresco", freshSnapshot, function (on) { freshSnapshot = on; }));
+    opts.appendChild(radioLabel("murray-persona", "murray", "Murray", persona === "murray", false, function () { persona = "murray"; }));
+    opts.appendChild(radioLabel("murray-persona", "concise", "Concise", persona === "concise", false, function () { persona = "concise"; }));
+    opts.appendChild(checkLabel("Mute Quips", muteQuips, function (on) { muteQuips = on; }));
+    opts.appendChild(renderHandoffSelect(false));
+    scroll.appendChild(opts);
+    root.appendChild(scroll);
+
+    var actions = el("div", "murray-actions");
+    actions.appendChild(btn("Levantar Murray", "accent", onWakeClick));
+    actions.appendChild(btn("Cancelar", "", function () {
+      if (window.SCUMM.wm && window.SCUMM.wm.closeWindow) window.SCUMM.wm.closeWindow("murray");
+    }));
+    root.appendChild(actions);
+  }
+
+  function progressPct(snap) {
+    if (!snap) return 0;
+    if (snap.state === "ready") return 100;
+    var total = Number(snap.total_tasks) || 0;
+    var done = Number(snap.completed_tasks) || 0;
+    var elapsed = Number(snap.elapsed_sec) || 0;
+    var est = Number(snap.est_total_sec) || 0;
+    var taskPct = total > 0 ? (done / total) * 100 : 0;
+    var timePct = est > 0 ? (elapsed / est) * 100 : 0;
+    var pct = Math.max(taskPct, timePct);
+    if (pct > 95) pct = 95;
+    if (pct < 0) pct = 0;
+    return pct;
+  }
+
+  function taskMark(status) {
+    if (status === "done") return "[OK]";
+    if (status === "running") return "[>>]";
+    if (status === "error") return "[!!]";
+    return "[  ]";
+  }
+
+  function renderLoading() {
+    uiState = "loading";
+    var snap = wakeSnap || {};
+    var profile = snap.profile || selectedProfile;
+    var model = snap.model || ((profileById(profile) || {}).model) || "";
+    var tag = shortModelTag(profile, model, (profileById(profile) || {}).label);
+    wipeRoot();
+    root.appendChild(el("div", "murray-banner", "LEVANTANDO: " + profile + " (" + tag + ")"));
+    if (model) root.appendChild(el("div", "murray-status", model));
+    var bar = el("div", "murray-progress");
+    var fill = document.createElement("i");
+    fill.style.width = progressPct(snap) + "%";
+    bar.appendChild(fill);
+    root.appendChild(bar);
+
+    var total = Number(snap.total_tasks) || 0;
+    var done = Number(snap.completed_tasks) || 0;
+    var remain = Number(snap.remaining_tasks);
+    if (!isFinite(remain)) remain = Math.max(0, total - done);
+    var k = Math.min(total || 0, done + (snap.state === "ready" ? 0 : 1));
+    var counters = "Tarea " + k + " de " + total + " · Quedan " + remain + " tareas · Transcurrido " +
+      mmss(snap.elapsed_sec);
+    if (snap.state === "ready") counters += " · Restante aprox: ~00:00";
+    else if (snap.overtime) counters += " · Tardando más de lo estimado (+" + Math.max(0, (Number(snap.elapsed_sec) || 0) - (Number(snap.est_total_sec) || 0)) + "s)...";
+    else counters += " · Restante aprox: ~" + mmss(snap.est_remaining_sec);
+    root.appendChild(el("div", "murray-status", counters));
+
+    var list = el("ul", "murray-tasks");
+    (snap.tasks || []).forEach(function (task) {
+      list.appendChild(el("li", "", taskMark(task.status) + " " + (task.label || task.id || "")));
+    });
+    root.appendChild(list);
+
+    if (snap.quip && !muteQuips && persona !== "concise") {
+      root.appendChild(el("div", "murray-quip", snap.quip));
+    }
+    if (snap.state === "error") {
+      root.appendChild(el("div", "murray-error", snap.error || "Wake error"));
+      root.appendChild(btn("Volver a Pre-Flight", "", function () {
+        notice = "";
+        loadPreflight();
+      }));
+    }
+  }
+
+  function renderAnswerBody(host, text) {
+    clearNode(host);
+    splitFences(text).forEach(function (part) {
+      if (part.type === "code") {
+        var box = el("div", "murray-code");
+        var head = el("div", "murray-code-head");
+        head.appendChild(el("span", "murray-code-lang", part.lang || "code"));
+        var copy = btn("Copy", "", function () {
+          copyText(part.text).then(function () {
+            copy.textContent = "Copied";
+            if (copyTimer) clearTimeout(copyTimer);
+            copyTimer = setTimeout(function () { copy.textContent = "Copy"; copyTimer = 0; }, 900);
+          }, function () {
+            copy.textContent = "Copy failed";
+          });
+        });
+        head.appendChild(copy);
+        var pre = document.createElement("pre");
+        var code = document.createElement("code");
+        code.textContent = part.text;
+        pre.appendChild(code);
+        box.appendChild(head);
+        box.appendChild(pre);
+        host.appendChild(box);
+      } else if (part.text) {
+        var span = el("div", "murray-msg-body", part.text);
+        host.appendChild(span);
+      }
+    });
+  }
+
+  function renderTranscript(host) {
+    clearNode(host);
+    transcript.forEach(function (msg) {
+      var wrap = el("div", "murray-msg " + msg.role);
+      wrap.appendChild(el("div", "murray-msg-role", msg.role === "user" ? "Tu" : "Murray"));
+      var body = el("div", "murray-msg-body");
+      if (msg.role === "assistant" && !msg.streaming) renderAnswerBody(body, msg.text);
+      else body.textContent = msg.text || "";
+      wrap.appendChild(body);
+      var cites = el("div", "murray-cites");
+      if (msg.citations && msg.citations.length) {
+        msg.citations.forEach(function (c) {
+          cites.appendChild(el("div", "murray-cite", c.citation || ""));
+        });
+      }
+      wrap.appendChild(cites);
+      host.appendChild(wrap);
+      if (msg.role === "assistant" && msg.streaming) {
+        dom.streamWrap = wrap;
+        dom.streamBody = body;
+        dom.streamCites = cites;
+      }
+    });
+    host.scrollTop = host.scrollHeight;
+  }
+
+  function currentAssistant() {
+    for (var i = transcript.length - 1; i >= 0; i--) {
+      if (transcript[i].role === "assistant") return transcript[i];
+    }
+    return null;
+  }
+
+  function popEmptyTurn() {
+    var asst = currentAssistant();
+    if (asst && !asst.text) transcript.pop();
+    if (transcript.length && transcript[transcript.length - 1].role === "user") transcript.pop();
+  }
+
+  function nearBottom(log) {
+    if (!log) return true;
+    var sh = Number(log.scrollHeight);
+    var st = Number(log.scrollTop);
+    var ch = Number(log.clientHeight);
+    if (!isFinite(sh) || !isFinite(st) || !isFinite(ch)) return true;
+    return (sh - st - ch) <= 28;
+  }
+
+  function pinIfSticky(stick) {
+    if (stick && dom.transcript) dom.transcript.scrollTop = dom.transcript.scrollHeight;
+  }
+
+  function paintQuip() {
+    if (dom.quip) dom.quip.textContent = liveQuip || liveStatus || "";
+  }
+
+  function paintCites(asst) {
+    if (!dom.streamCites || !asst) return;
+    clearNode(dom.streamCites);
+    (asst.citations || []).forEach(function (c) {
+      dom.streamCites.appendChild(el("div", "murray-cite", c.citation || ""));
+    });
+  }
+
+  function renderReady() {
+    uiState = "ready";
+    wipeRoot();
+    var profile = (preflight && preflight.active_profile) || selectedProfile || "normal";
+    var model = (preflight && preflight.active_model) || ((profileById(profile) || {}).model) || "";
+    var tag = shortModelTag(profile, model, (profileById(profile) || {}).label);
+    var bar = el("div", "murray-toolbar");
+    bar.appendChild(el("div", "murray-banner", "READY: " + profile + " (" + tag + ")"));
+    var sleepBtn = btn("Sleep", "", onSleepClick);
+    sleepBtn.disabled = !!sleeping;
+    bar.appendChild(sleepBtn);
+    dom.sleepBtn = sleepBtn;
+    bar.appendChild(radioLabel("murray-persona-ready", "murray", "Murray", persona === "murray", streaming, function () { persona = "murray"; }));
+    bar.appendChild(radioLabel("murray-persona-ready", "concise", "Concise", persona === "concise", streaming, function () { persona = "concise"; }));
+    bar.appendChild(checkLabel("Mute Quips", muteQuips, function (on) { muteQuips = on; }, streaming));
+    bar.appendChild(checkLabel("Deep", deep, function (on) { deep = on; }, streaming));
+    bar.appendChild(renderHandoffSelect(streaming));
+    var saveBtn = btn("Save Handoff", "", beginSaveHandoff);
+    saveBtn.disabled = completedTurns < 1 || streaming || savingHandoff || savingHandoffInFlight;
+    bar.appendChild(saveBtn);
+    root.appendChild(bar);
+
+    var ctxBar = el("div", "murray-ctxbar");
+    var ctxToggle = btn(contextSummary(), "", toggleContextsOpen);
+    ctxBar.appendChild(ctxToggle);
+    root.appendChild(ctxBar);
+    dom.ctxToggle = ctxToggle;
+    if (contextsOpen) {
+      var ctx = el("div", "murray-contexts");
+      renderContextChecks(ctx, true, streaming);
+      root.appendChild(ctx);
+      dom.ctxHost = ctx;
+    }
+
+    if (notice) root.appendChild(el("div", "murray-error", notice));
+    if (busyNote) root.appendChild(el("div", "murray-hint", busyNote));
+    var statusLine = liveQuip || liveStatus || "";
+    var quip = el("div", "murray-quip", statusLine);
+    root.appendChild(quip);
+    dom.quip = quip;
+
+    if (savingHandoff) {
+      var saveRow = el("div", "murray-handoff-save");
+      var slugInp = document.createElement("input");
+      slugInp.type = "text";
+      slugInp.value = handoffDraft;
+      slugInp.maxLength = 48;
+      slugInp.disabled = !!savingHandoffInFlight;
+      slugInp.addEventListener("input", function () { handoffDraft = slugInp.value; });
+      saveRow.appendChild(slugInp);
+      var confirmBtn = btn("Confirmar", "accent", confirmSaveHandoff);
+      confirmBtn.disabled = !!savingHandoffInFlight;
+      saveRow.appendChild(confirmBtn);
+      saveRow.appendChild(btn("Cancelar", "", function () {
+        if (savingHandoffInFlight) return;
+        savingHandoff = false;
+        renderReady();
+      }));
+      root.appendChild(saveRow);
+      dom.confirmBtn = confirmBtn;
+    }
+
+    if (lastHandoff) {
+      var doneRow = el("div", "murray-handoff-save");
+      doneRow.appendChild(el("span", "murray-status", lastHandoff.filename || lastHandoff.version || "handoff"));
+      doneRow.appendChild(btn("Copy .md", "", function () { copyText(lastHandoff.markdown || ""); }));
+      doneRow.appendChild(btn("Download .md", "", function () {
+        downloadText(lastHandoff.filename || "handoff.md", lastHandoff.markdown || "");
+      }));
+      root.appendChild(doneRow);
+    }
+
+    var log = el("div", "murray-transcript");
+    renderTranscript(log);
+    root.appendChild(log);
+    dom.transcript = log;
+
+    var inputbar = el("div", "murray-inputbar");
+    var ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.value = draft;
+    ta.disabled = streaming;
+    ta.addEventListener("input", function () { draft = ta.value; });
+    ta.addEventListener("keydown", function (e) {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        sendChat();
+      }
+    });
+    inputbar.appendChild(ta);
+    if (streaming) {
+      var stopBtn = btn("Stop", "", stopChat);
+      inputbar.appendChild(stopBtn);
+      dom.stopBtn = stopBtn;
+    } else inputbar.appendChild(btn("Send", "accent", sendChat));
+    root.appendChild(inputbar);
+    dom.textarea = ta;
+    if (!streaming) ta.focus();
+  }
+
+  function render() {
+    if (!root) return;
+    if (uiState === "offline") renderOffline(lastOfflineDetail);
+    else if (uiState === "loading") renderLoading();
+    else if (uiState === "ready") renderReady();
+    else renderPreflight();
+  }
+
+  function applyPreflight(data) {
+    preflight = data || preflight;
+    if (!preflight) {
+      renderOffline("502");
+      return;
+    }
+    var state = preflight.llm_state;
+    if (state === "loading") {
+      wakeSnap = preflight.wake_status || wakeSnap;
+      renderLoading();
+      watchWake();
+      return;
+    }
+    if (state === "ready") {
+      if (!sessionId) sessionId = newSessionId();
+      selectedProfile = preflight.active_profile === "solo" ? "solo" : (preflight.active_profile || selectedProfile);
+      renderReady();
+      return;
+    }
+    fallbackSelectedProfile();
+    renderPreflight();
+  }
+
+  function loadPreflight() {
+    if (!root) return;
+    abortOne(abortPreflight);
+    abortPreflight = newAbort();
+    var preCtrl = abortPreflight;
+    var seq = ++openSeq;
+    notice = notice || "";
+    apiJson("/preflight", { signal: preCtrl ? preCtrl.signal : undefined, _ctrl: preCtrl }).then(function (data) {
+      if (stale(seq)) return;
+      busyNote = "";
+      applyPreflight(data);
+    }, function (err) {
+      if (isAbort(err, preCtrl) || stale(seq)) return;
+      var fail = err.fail || { kind: "offline", status: err.status || 502 };
+      renderOffline(offlineDetailFromFail(fail));
+    });
+  }
+
+  function onWakeClick() {
+    var p = profileById(selectedProfile) || profileById("normal");
+    if (!p || !p.enabled || !p.ram_ok) {
+      busyNote = disabledReason(p) || "Perfil no disponible";
+      renderPreflight();
+      return;
+    }
+    if (p.id === "solo" || p.pauses_media) {
+      var est = p.est_total_sec || 0;
+      if (window.SCUMM.app && window.SCUMM.app.showConfirmReq) {
+        window.SCUMM.app.showConfirmReq(
+          "Solo Mode (30B-A3B)",
+          ["Pausa Jellyfin, qBit, *arr, Samba y Portainer", "Carga aprox: ~" + est + "s. Continuar?"],
+          startWake
+        );
+        return;
+      }
+    }
+    startWake();
+  }
+
+  function startWake() {
+    var seq = openSeq;
+    notice = "";
+    busyNote = "";
+    stopPollTimer();
+    abortOne(abortPoll);
+    abortPoll = null;
+    abortOne(abortWake);
+    abortWake = newAbort();
+    var wakeCtrl = abortWake;
+    apiJson("/wake", {
+      method: "POST",
+      signal: wakeCtrl ? wakeCtrl.signal : undefined,
+      _ctrl: wakeCtrl,
+      body: {
+        profile: selectedProfile === "solo" ? "solo" : "normal",
+        fresh_snapshot: !!freshSnapshot,
+        preload_embedder: true,
+        mute_quips: !!muteQuips,
+        persona: persona === "concise" ? "concise" : "murray",
+        contexts: contextsPayload()
+      }
+    }).then(function (snap) {
+      if (stale(seq)) return;
+      if (snap && (snap.state === "ready" || snap.llm_state === "ready")) {
+        if (preflight) {
+          preflight.llm_state = "ready";
+          preflight.active_profile = snap.profile || selectedProfile;
+          preflight.active_model = snap.model || preflight.active_model || "";
+        }
+        sessionId = newSessionId();
+        completedTurns = 0;
+        transcript = [];
+        lastHandoff = null;
+        contextsOpen = false;
+        renderReady();
+        return;
+      }
+      wakeSnap = snap;
+      renderLoading();
+      watchWake();
+    }, function (err) {
+      if (isAbort(err, wakeCtrl) || stale(seq)) return;
+      var fail = err.fail || { kind: "offline" };
+      if (fail.kind === "offline") {
+        renderOffline(offlineDetailFromFail(fail));
+        return;
+      }
+      if (fail.kind === "busy") {
+        if (fail.body && fail.body.wake_in_progress) {
+          renderLoading();
+          watchWake();
+          return;
+        }
+        busyNote = "Murray ocupado (busy). Reintenta en unos segundos.";
+        renderPreflight();
+        return;
+      }
+      notice = fail.error || "Wake failed";
+      renderPreflight();
+    });
+  }
+
+  function applyWakeSnap(snap, eventName, seq) {
+    if (seq != null && stale(seq)) return;
+    wakeSnap = snap || wakeSnap;
+    if (!wakeSnap) return;
+    if (eventName === "ready" || wakeSnap.state === "ready") {
+      abortOne(abortWake);
+      abortWake = null;
+      abortOne(abortPoll);
+      abortPoll = null;
+      clearTimers();
+      if (preflight) {
+        preflight.llm_state = "ready";
+        preflight.active_profile = wakeSnap.profile || selectedProfile;
+        preflight.active_model = wakeSnap.model || preflight.active_model || "";
+      }
+      if (!sessionId) sessionId = newSessionId();
+      contextsOpen = false;
+      renderReady();
+      return;
+    }
+    if (eventName === "error" || wakeSnap.state === "error") {
+      abortOne(abortWake);
+      abortWake = null;
+      abortOne(abortPoll);
+      abortPoll = null;
+      clearTimers();
+      renderLoading();
+      return;
+    }
+    if (uiState === "loading") renderLoading();
+  }
+
+  function startWakePoll(seq) {
+    seq = seq == null ? openSeq : seq;
+    if (stale(seq) || uiState !== "loading") {
+      stopPollTimer();
+      abortOne(abortPoll);
+      abortPoll = null;
+      return;
+    }
+    if (pollTimer) return;
+    abortOne(abortPoll);
+    abortPoll = newAbort();
+    var pollCtrl = abortPoll;
+    pollTimer = setInterval(function () {
+      if (stale(seq) || uiState !== "loading") {
+        stopPollTimer();
+        abortOne(pollCtrl);
+        abortPoll = null;
+        return;
+      }
+      apiJson("/wake/status", {
+        signal: pollCtrl ? pollCtrl.signal : undefined,
+        _ctrl: pollCtrl
+      }).then(function (snap) {
+        if (stale(seq) || uiState !== "loading") return;
+        applyWakeSnap(snap, snap.state === "ready" ? "ready" : (snap.state === "error" ? "error" : "progress"), seq);
+      }, function (err) {
+        if (isAbort(err, pollCtrl) || stale(seq)) return;
+        var fail = err.fail || {};
+        if (fail.kind === "offline") {
+          stopPollTimer();
+          abortOne(abortPoll);
+          abortPoll = null;
+          renderOffline(offlineDetailFromFail(fail));
+        }
+      });
+    }, 1000);
+  }
+
+  function watchWake() {
+    var seq = openSeq;
+    abortOne(abortWake);
+    abortWake = newAbort();
+    var wakeCtrl = abortWake;
+    var parser = createSseParser(function (event, payload) {
+      if (stale(seq)) return;
+      applyWakeSnap(payload, event, seq);
+    });
+    apiFetch("/wake/events", { signal: wakeCtrl ? wakeCtrl.signal : undefined }).then(function (resp) {
+      if (stale(seq)) return;
+      var ct = contentType(resp);
+      if (!resp.ok || ct.indexOf("text/event-stream") === -1) {
+        return readJsonSafe(resp).then(function (body) {
+          if (stale(seq)) return;
+          var fail = classifyFailure(resp, body);
+          if (fail.kind === "offline") renderOffline(offlineDetailFromFail(fail));
+          else startWakePoll(seq);
+        });
+      }
+      return readSseStream(resp, parser).then(function () {
+        if (stale(seq)) return;
+        if (uiState === "loading" && (!wakeSnap || (wakeSnap.state !== "ready" && wakeSnap.state !== "error"))) {
+          startWakePoll(seq);
+        }
+      });
+    }).then(null, function (err) {
+      if (stale(seq) || isAbort(err, wakeCtrl)) return;
+      startWakePoll(seq);
+    });
+  }
+
+  function onSleepClick() {
+    if (sleeping) return;
+    if (streaming) {
+      busyNote = "Espera a que termine el turno o pulsa Stop.";
+      renderReady();
+      return;
+    }
+    var seq = openSeq;
+    sleeping = true;
+    busyNote = "";
+    notice = "";
+    if (dom.sleepBtn) dom.sleepBtn.disabled = true;
+    abortOne(abortSleep);
+    abortSleep = newAbort();
+    var sleepCtrl = abortSleep;
+    apiJson("/sleep", {
+      method: "POST",
+      body: {},
+      signal: sleepCtrl ? sleepCtrl.signal : undefined,
+      _ctrl: sleepCtrl
+    }).then(function () {
+      if (stale(seq)) {
+        sleeping = false;
+        return;
+      }
+      abortAll();
+      sessionId = "";
+      completedTurns = 0;
+      transcript = [];
+      lastHandoff = null;
+      savingHandoff = false;
+      liveStatus = "";
+      liveQuip = "";
+      contextsOpen = false;
+      if (preflight) {
+        preflight.llm_state = "asleep";
+        preflight.active_profile = "stopped";
+        preflight.active_model = "";
+      }
+      fallbackSelectedProfile();
+      renderPreflight();
+    }, function (err) {
+      sleeping = false;
+      if (dom.sleepBtn) dom.sleepBtn.disabled = false;
+      if (isAbort(err, sleepCtrl) || stale(seq)) return;
+      var fail = err.fail || { kind: "offline" };
+      if (fail.kind === "offline") {
+        renderOffline(offlineDetailFromFail(fail));
+        return;
+      }
+      if (fail.kind === "busy") {
+        busyNote = "Murray ocupado (busy). No se puede dormir ahora.";
+        renderReady();
+        return;
+      }
+      notice = fail.error || "Sleep failed";
+      renderReady();
+    });
+  }
+
+  function stopChat() {
+    abortOne(abortChat);
+    abortChat = null;
+    streaming = false;
+    var msg = currentAssistant();
+    if (msg) msg.streaming = false;
+    liveStatus = "Detenido.";
+    renderReady();
+  }
+
+  function applyChatEvent(event, payload) {
+    var asst = currentAssistant();
+    if (!streaming && (event === "quip" || event === "status" || event === "sources" || event === "token" || event === "done")) {
+      return;
+    }
+    var stick = nearBottom(dom.transcript);
+    if (event === "quip" && payload && payload.text && !muteQuips && persona !== "concise") {
+      liveQuip = payload.text;
+      paintQuip();
+      return;
+    }
+    if (event === "status" && payload) {
+      if (payload.stage === "retrieving") liveStatus = "Recuperando KB...";
+      else if (payload.stage === "prefill") {
+        liveStatus = "Evaluando prompt (~" + (payload.prompt_tokens || 0) + " tok, " + (payload.chunks || 0) + " chunks)...";
+      }
+      paintQuip();
+      return;
+    }
+    if (event === "sources" && asst) {
+      asst.citations = (payload && payload.citations) || [];
+      paintCites(asst);
+      pinIfSticky(stick);
+      return;
+    }
+    if (event === "token" && asst) {
+      asst.text += (payload && payload.delta) || "";
+      if (dom.streamBody) dom.streamBody.textContent = asst.text;
+      else if (uiState === "ready") renderReady();
+      pinIfSticky(stick);
+      return;
+    }
+    if (event === "done") {
+      if (payload && payload.session_id) sessionId = payload.session_id;
+      if (asst) asst.streaming = false;
+      completedTurns += 1;
+      streaming = false;
+      liveStatus = "";
+      if (uiState === "ready") renderReady();
+      return;
+    }
+    if (event === "error") {
+      if (asst) asst.streaming = false;
+      streaming = false;
+      notice = (payload && payload.error) || "Chat error";
+      if (uiState === "ready") renderReady();
+    }
+  }
+
+  function sendChat() {
+    if (streaming) return;
+    var text = String(draft || "").trim();
+    if (!text) return;
+    var seq = openSeq;
+    lastQuestion = text;
+    notice = "";
+    busyNote = "";
+    liveQuip = "";
+    liveStatus = "Recuperando KB...";
+    transcript.push({ role: "user", text: text });
+    transcript.push({ role: "assistant", text: "", citations: [], streaming: true });
+    draft = "";
+    streaming = true;
+    renderReady();
+
+    abortOne(abortChat);
+    abortChat = newAbort();
+    var chatCtrl = abortChat;
+    apiFetch("/chat", {
+      method: "POST",
+      signal: chatCtrl ? chatCtrl.signal : undefined,
+      body: {
+        message: text,
+        contexts: contextsPayload(),
+        persona: persona === "concise" ? "concise" : "murray",
+        mute_quips: !!muteQuips,
+        deep: !!deep,
+        think: false,
+        resume: resume || "none",
+        session_id: sessionId
+      }
+    }).then(function (resp) {
+      if (stale(seq)) return;
+      var ct = contentType(resp);
+      if (resp.status === 409 || !resp.ok || ct.indexOf("text/event-stream") === -1) {
+        return readJsonSafe(resp).then(function (body) {
+          if (stale(seq)) return;
+          var fail = classifyFailure(resp, body);
+          streaming = false;
+          popEmptyTurn();
+          draft = text;
+          if (fail.kind === "asleep") {
+            notice = "Murray se durmió por inactividad (0 MB)";
+            loadPreflight();
+            return;
+          }
+          if (fail.kind === "busy") {
+            busyNote = "Murray ocupado (busy). El borrador se conservo.";
+            renderReady();
+            return;
+          }
+          if (fail.kind === "offline") {
+            renderOffline(offlineDetailFromFail(fail));
+            return;
+          }
+          notice = fail.error || "Chat failed";
+          renderReady();
+        });
+      }
+      var parser = createSseParser(function (event, payload) {
+        if (stale(seq)) return;
+        applyChatEvent(event, payload);
+      });
+      return readSseStream(resp, parser).then(function () {
+        if (stale(seq)) return;
+        if (streaming) {
+          streaming = false;
+          var asst = currentAssistant();
+          if (asst) asst.streaming = false;
+          if (uiState === "ready") renderReady();
+        }
+      });
+    }).then(null, function (err) {
+      if (stale(seq)) return;
+      if (isAbort(err, chatCtrl)) {
+        streaming = false;
+        return;
+      }
+      streaming = false;
+      popEmptyTurn();
+      draft = text;
+      renderOffline("network");
+    });
+  }
+
+  function beginSaveHandoff() {
+    if (completedTurns < 1 || streaming || savingHandoffInFlight) return;
+    savingHandoff = true;
+    handoffDraft = asciiSlug(lastQuestion);
+    renderReady();
+  }
+
+  function confirmSaveHandoff() {
+    if (savingHandoffInFlight) return;
+    var seq = openSeq;
+    var slug = asciiSlug(handoffDraft);
+    handoffDraft = slug;
+    savingHandoffInFlight = true;
+    if (dom.confirmBtn) dom.confirmBtn.disabled = true;
+    abortOne(abortSave);
+    abortSave = newAbort();
+    var saveCtrl = abortSave;
+    apiJson("/handoffs/save", {
+      method: "POST",
+      body: { session_id: sessionId, slug: slug },
+      signal: saveCtrl ? saveCtrl.signal : undefined,
+      _ctrl: saveCtrl
+    }).then(function (body) {
+      savingHandoffInFlight = false;
+      if (stale(seq)) return;
+      savingHandoff = false;
+      lastHandoff = body;
+      if (preflight) {
+        if (!preflight.handoffs) preflight.handoffs = { count: 0, items: [] };
+        preflight.handoffs.items = preflight.handoffs.items || [];
+        preflight.handoffs.items.unshift({
+          version: body.version,
+          filename: body.filename,
+          slug: slug,
+          is_last_used: true,
+          short_context: body.short_context
+        });
+        preflight.handoffs.count = (preflight.handoffs.count || 0) + 1;
+      }
+      notice = "";
+      renderReady();
+    }, function (err) {
+      savingHandoffInFlight = false;
+      if (dom.confirmBtn) dom.confirmBtn.disabled = false;
+      if (isAbort(err, saveCtrl) || stale(seq)) return;
+      var fail = err.fail || {};
+      notice = fail.error || "Save handoff failed";
+      renderReady();
+    });
+  }
+
+  function open(nextRec) {
+    mount(nextRec);
+    notice = "";
+    busyNote = "";
+    loadPreflight();
+  }
+
+  function close() {
+    openSeq += 1;
+    abortAll();
+    savingHandoff = false;
+    sleeping = false;
+    savingHandoffInFlight = false;
+    contextsOpen = false;
+    clearDom();
+  }
+
+  function resize() {
+    if (uiState === "ready" && root) {
+      var log = root.querySelector(".murray-transcript");
+      if (log) log.scrollTop = log.scrollHeight;
+    }
+  }
+
+  window.SCUMM = window.SCUMM || {};
+  window.SCUMM.murray = {
+    open: open,
+    close: close,
+    resize: resize,
+    _test: {
+      asciiSlug: asciiSlug,
+      createSseParser: createSseParser,
+      splitFences: splitFences,
+      classifyFailure: classifyFailure,
+      contextsPayload: function (all, scopes) {
+        contextAll = !!all;
+        selectedScopes = (scopes || []).slice();
+        return contextsPayload();
+      },
+      shortModelTag: shortModelTag,
+      progressPct: progressPct,
+      snapshot: function () {
+        return {
+          uiState: uiState,
+          draft: draft,
+          transcript: transcript.slice(),
+          selectedProfile: selectedProfile,
+          lastOfflineDetail: lastOfflineDetail,
+          streaming: streaming,
+          sleeping: sleeping,
+          savingHandoffInFlight: savingHandoffInFlight,
+          pollTimer: pollTimer,
+          openSeq: openSeq,
+          contextsOpen: contextsOpen
+        };
+      },
+      render: render
+    }
+  };
+})();

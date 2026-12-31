@@ -15,6 +15,9 @@
   var busyTimer = 0;
   var clockState = { mode: "analog", seconds: true };
   var suppressSave = false;
+  var pendingConfirm = null;
+  var pendingCancel = null;
+  var confirmMode = false;
 
   function dpr() {
     return (window.devicePixelRatio || 1) >= 1.5 ? 2 : 1;
@@ -167,7 +170,26 @@
     return "smb://" + host() + "/media";
   }
 
-  function showReq(title, lines) {
+  function setActionLabel(btn, text) {
+    if (!btn) return;
+    var raw = btn.querySelector(".raw");
+    if (raw) raw.textContent = text;
+    var host = btn.querySelector(".t");
+    if (host && !host.querySelector("canvas.tx")) bake(host);
+    var tc = btn.querySelector("canvas.tx");
+    if (tc) {
+      tc.dataset.text = text;
+      paintText(tc);
+    }
+  }
+
+  function clearPendingReq() {
+    pendingConfirm = null;
+    pendingCancel = null;
+    confirmMode = false;
+  }
+
+  function fillReq(title, lines) {
     var titleEl = document.getElementById("req-title");
     titleEl.querySelector(".raw").textContent = title;
     var tc = titleEl.querySelector("canvas.tx");
@@ -193,6 +215,27 @@
     requestAnimationFrame(placeReq);
   }
 
+  function showReq(title, lines) {
+    clearPendingReq();
+    setActionLabel(document.getElementById("req-ok"), "OK");
+    var cancelBtn = document.getElementById("req-cancel");
+    if (cancelBtn) cancelBtn.hidden = true;
+    fillReq(title, lines);
+  }
+
+  function showConfirmReq(title, lines, onConfirm, onCancel) {
+    pendingConfirm = typeof onConfirm === "function" ? onConfirm : null;
+    pendingCancel = typeof onCancel === "function" ? onCancel : null;
+    confirmMode = true;
+    setActionLabel(document.getElementById("req-ok"), "Confirmar");
+    var cancelBtn = document.getElementById("req-cancel");
+    if (cancelBtn) {
+      setActionLabel(cancelBtn, "Cancelar");
+      cancelBtn.hidden = false;
+    }
+    fillReq(title, lines);
+  }
+
   function placeReq() {
     var req = document.getElementById("req");
     var screen = document.getElementById("screen");
@@ -203,8 +246,25 @@
   }
 
   function hideReq() {
+    clearPendingReq();
     document.getElementById("req").hidden = true;
     document.getElementById("shade").hidden = true;
+    setActionLabel(document.getElementById("req-ok"), "OK");
+    var cancelBtn = document.getElementById("req-cancel");
+    if (cancelBtn) cancelBtn.hidden = true;
+  }
+
+  function runReqConfirm() {
+    var cb = pendingConfirm;
+    hideReq();
+    if (cb) cb();
+  }
+
+  function runReqCancel() {
+    var cb = pendingCancel;
+    var wasConfirm = confirmMode;
+    hideReq();
+    if (wasConfirm && cb) cb();
   }
 
   function saveSnapshot(showError) {
@@ -571,6 +631,25 @@
     });
     clockRec.el.classList.add("clock-win");
 
+    var murrayRec = wm.registerWindow({
+      id: "murray",
+      title: "Murray AI",
+      scrollable: false,
+      minW: 260,
+      minH: 200,
+      defaultGeom: { x: 140, y: 24, w: 360, h: 240 },
+      onOpen: function (rec) {
+        if (window.SCUMM.murray && window.SCUMM.murray.open) window.SCUMM.murray.open(rec);
+      },
+      onClose: function () {
+        if (window.SCUMM.murray && window.SCUMM.murray.close) window.SCUMM.murray.close();
+      },
+      onResize: function (rec) {
+        if (window.SCUMM.murray && window.SCUMM.murray.resize) window.SCUMM.murray.resize(rec);
+      }
+    });
+    murrayRec.el.classList.add("murray-win");
+
     // Desktop icon
     makeIcon({
       id: "fandango",
@@ -589,6 +668,7 @@
       ["utilities", "Utilities", "drawer", "window", "utilities", 8 + COL, 8],
       ["media", "Media", "drawer_skull", "window", "media", 8 + COL * 2, 8],
       ["pirate", "Pirate", "drawer_skull", "window", "pirate", 8, 8 + ROW],
+      ["murray", "Murray", "murray", "window", "murray", 8 + COL, 8 + ROW],
       ["trashcan", "Trashcan", "trashcan", "window", "trashcan", 8 + COL * 2, 16 + ROW]
     ];
     rootItems.forEach(function (r) {
@@ -727,9 +807,15 @@
     document.addEventListener("keydown", function (e) {
       if (e.key !== "Escape") return;
       closeMenus();
-      hideReq();
+      if (confirmMode) runReqCancel();
+      else hideReq();
     });
-    document.getElementById("req-ok").addEventListener("click", hideReq);
+    document.getElementById("req-ok").addEventListener("click", function () {
+      if (confirmMode) runReqConfirm();
+      else hideReq();
+    });
+    var reqCancel = document.getElementById("req-cancel");
+    if (reqCancel) reqCancel.addEventListener("click", runReqCancel);
   }
 
   window.SCUMM = window.SCUMM || {};
@@ -739,6 +825,7 @@
     bake: bake,
     paintText: paintText,
     showReq: showReq,
+    showConfirmReq: showConfirmReq,
     hideReq: hideReq,
     flashBusy: flashBusy,
     saveSnapshot: saveSnapshot,

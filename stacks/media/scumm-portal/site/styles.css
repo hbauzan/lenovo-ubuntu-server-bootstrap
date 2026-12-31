@@ -108,11 +108,13 @@ canvas {
   visibility: hidden;
   pointer-events: none;
 }
-.clock-win .vscroller {
+.clock-win .vscroller,
+.murray-win .vscroller {
   width: calc(2 * var(--u));
   visibility: hidden;
 }
-.clock-win .hscroller {
+.clock-win .hscroller,
+.murray-win .hscroller {
   visibility: hidden;
 }
 .clock-canvas {
@@ -399,6 +401,13 @@ canvas {
   margin-bottom: calc(4 * var(--u));
 }
 .action:active { background: #FF8800; }
+.req-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: calc(8 * var(--u));
+}
+.req-actions .action { margin-bottom: calc(4 * var(--u)); }
 
 .menu-sep {
   border-top: var(--u) solid #0055AA;
@@ -472,4 +481,213 @@ canvas {
   max-width: 100%;
   height: auto !important;
 }
+
+/* Murray AI window — 4-pen Workbench 1.3 chat chrome */
+.murray-win .view {
+  display: flex;
+  flex-direction: column;
+}
+.murray-win .layer { display: none; }
+.murray-root {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--u));
+  padding: calc(2 * var(--u));
+  background: #0055AA;
+  color: #FFFFFF;
+  font-family: ui-monospace, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.murray-root button,
+.murray-root input,
+.murray-root select,
+.murray-root textarea {
+  appearance: none;
+  -webkit-appearance: none;
+  border-radius: 0;
+  font: inherit;
+  color: inherit;
+}
+.murray-btn {
+  background: #FFFFFF;
+  color: #0055AA;
+  border: var(--u) solid #000000;
+  padding: calc(1 * var(--u)) calc(4 * var(--u));
+  cursor: inherit;
+}
+.murray-btn:active { background: #FF8800; color: #000000; }
+.murray-btn:disabled {
+  color: #FFFFFF;
+  background: #0055AA;
+  border-color: #FFFFFF;
+  border-style: dashed;
+}
+.murray-btn.accent {
+  background: #FF8800;
+  color: #000000;
+  border-color: #000000;
+}
+.murray-btn.accent:active { background: #FFFFFF; color: #0055AA; }
+.murray-btn.accent:disabled {
+  color: #FFFFFF;
+  background: #0055AA;
+  border-color: #FFFFFF;
+  border-style: dashed;
+}
+.murray-banner,
+.murray-status,
+.murray-quip,
+.murray-error,
+.murray-hint {
+  color: #FFFFFF;
+  white-space: pre-wrap;
+}
+.murray-banner { color: #FF8800; }
+.murray-error {
+  border: var(--u) solid #FF8800;
+  background: #000000;
+  color: #FFFFFF;
+  padding: calc(2 * var(--u));
+}
+.murray-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: calc(2 * var(--u));
+}
+.murray-row,
+.murray-opts,
+.murray-actions,
+.murray-contexts,
+.murray-toolbar,
+.murray-ctxbar,
+.murray-inputbar,
+.murray-handoff-save,
+.murray-code-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: calc(2 * var(--u));
+}
+.murray-root label {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(1 * var(--u));
+  color: #FFFFFF;
+}
+.murray-root input[type="radio"],
+.murray-root input[type="checkbox"] {
+  width: calc(6 * var(--u));
+  height: calc(6 * var(--u));
+  border: var(--u) solid #FFFFFF;
+  background: #0055AA;
+  margin: 0;
+}
+.murray-root input[type="radio"]:checked,
+.murray-root input[type="checkbox"]:checked {
+  background: #FF8800;
+}
+.murray-root input[type="text"],
+.murray-root select,
+.murray-root textarea {
+  background: #FFFFFF;
+  color: #000000;
+  border: var(--u) solid #000000;
+  padding: calc(1 * var(--u)) calc(2 * var(--u));
+  user-select: text;
+  -webkit-user-select: text;
+}
+.murray-root textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: calc(16 * var(--u));
+  resize: none;
+}
+.murray-root select { max-width: 100%; }
+.murray-profile {
+  border: var(--u) solid #FFFFFF;
+  padding: calc(2 * var(--u));
+  display: flex;
+  flex-direction: column;
+  gap: calc(1 * var(--u));
+}
+.murray-profile.is-disabled { color: #FFFFFF; border-color: #000000; }
+.murray-progress {
+  height: calc(8 * var(--u));
+  border: var(--u) solid #000000;
+  background: #FFFFFF;
+}
+.murray-progress > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: #FF8800;
+}
+.murray-tasks {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  color: #FFFFFF;
+}
+.murray-transcript {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: #000000;
+  color: #FFFFFF;
+  border: var(--u) solid #FFFFFF;
+  padding: calc(2 * var(--u));
+  user-select: text;
+  -webkit-user-select: text;
+}
+.murray-msg { margin: 0 0 calc(3 * var(--u)); }
+.murray-msg.user .murray-msg-role { color: #FF8800; }
+.murray-msg.assistant .murray-msg-role { color: #FFFFFF; }
+.murray-msg-body,
+.murray-cite,
+.murray-transcript pre,
+.murray-transcript code,
+.murray-code code {
+  user-select: text;
+  -webkit-user-select: text;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+.murray-cite { color: #FF8800; }
+.murray-code {
+  margin: calc(2 * var(--u)) 0;
+  border: var(--u) solid #FFFFFF;
+  background: #0055AA;
+  color: #FFFFFF;
+}
+.murray-code-head {
+  justify-content: space-between;
+  padding: calc(1 * var(--u)) calc(2 * var(--u));
+  border-bottom: var(--u) solid #FFFFFF;
+  background: #000000;
+  color: #FF8800;
+  user-select: none;
+  -webkit-user-select: none;
+}
+.murray-code-lang { color: #FF8800; }
+.murray-code-head .murray-btn {
+  user-select: none;
+  -webkit-user-select: none;
+}
+.murray-code pre,
+.murray-transcript pre {
+  margin: 0;
+  padding: calc(2 * var(--u));
+  border: 0;
+  background: #0055AA;
+  color: #FFFFFF;
+}
+.murray-inputbar { flex: 0 0 auto; }
+.murray-toolbar,
+.murray-ctxbar { flex: 0 0 auto; }
 

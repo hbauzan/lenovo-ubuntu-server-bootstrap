@@ -11,6 +11,7 @@
 <script defer src="wm.js"></script>
 <script defer src="clock.js"></script>
 <script defer src="boot.js"></script>
+<script defer src="murray.js"></script>
 <script defer src="app.js"></script>
 </head>
 <body>
@@ -67,7 +68,10 @@
     <div class="req-box">
       <div class="req-title"><span class="t" id="req-title" data-ink="#0055AA"><span class="raw">About</span></span></div>
       <div class="req-body" id="req-body"></div>
-      <button type="button" class="action" id="req-ok"><span class="t" data-ink="#0055AA"><span class="raw">OK</span></span></button>
+      <div class="req-actions">
+        <button type="button" class="action" id="req-ok"><span class="t" data-ink="#0055AA"><span class="raw">OK</span></span></button>
+        <button type="button" class="action" id="req-cancel" hidden><span class="t" data-ink="#0055AA"><span class="raw">Cancel</span></span></button>
+      </div>
     </div>
   </div>
   <div id="boot-overlay" hidden></div>
