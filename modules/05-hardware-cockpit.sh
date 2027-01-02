@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Módulo 05: Hardening bare-metal Lenovo Ideapad 320, Cockpit modular y UFW
-# - Blacklist ideapad_laptop (falso hard-block rfkill) + netplan 0600
+# - Blacklist ideapad_laptop (falso hard-block rfkill) + nouveau/nvidiafb (940MX) + netplan 0600
 # - Servicio systemd wifi-hardening (desbloqueo /sys/class/rfkill + power_save off)
 # - Tapa cerrada sin suspensión (logind drop-in) + Avahi mDNS + anuncio SMB
 # - Cockpit modular (cockpit-ws/bridge/system/storaged + cockpit-files oficial)
@@ -22,6 +22,7 @@ REPO_ROOT="${BOOTSTRAP_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 source "${REPO_ROOT}/lib/murray-ui.sh"
 
 readonly BLACKLIST_FILE="/etc/modprobe.d/blacklist-ideapad.conf"
+readonly NOUVEAU_BLACKLIST_FILE="/etc/modprobe.d/blacklist-nouveau.conf"
 readonly WIFI_HELPER="/usr/local/sbin/murray-wifi-hardening.sh"
 readonly WIFI_SERVICE="/etc/systemd/system/wifi-hardening.service"
 readonly LOGIND_DROPIN="/etc/systemd/logind.conf.d/99-server-lid.conf"
@@ -61,14 +62,50 @@ EOF
     fi
   fi
 
+  # 1b. Blacklist nouveau/nvidiafb (aísla NVIDIA 940MX para evitar cuelgues PCIe/DMAR
+  #     en kernels nuevos, manteniendo Intel HD 620 i915 activa para QuickSync)
+  local tmp_nv
+  tmp_nv="$(mktemp)"
+  cat <<'EOF' > "${tmp_nv}"
+# Ignora la NVIDIA GeForce 940MX (01:00.0) en Lenovo Ideapad 320-15IKB.
+# Evita DMAR faults y hang PCIe (timer: stalled at ffffffffffffffff) de nouveau.
+# Mantiene Intel HD 620 (i915 / /dev/dri) activa para QuickSync.
+blacklist nouveau
+blacklist nvidiafb
+blacklist rivafb
+options nouveau modeset=0
+install nouveau /bin/false
+install nvidiafb /bin/false
+EOF
+
+  if [[ -f "${NOUVEAU_BLACKLIST_FILE}" ]] && cmp -s "${tmp_nv}" "${NOUVEAU_BLACKLIST_FILE}"; then
+    rm -f "${tmp_nv}"
+    log_ok "${NOUVEAU_BLACKLIST_FILE} ya está configurado."
+  else
+    if is_dry_run; then
+      rm -f "${tmp_nv}"
+      log_dry "Escribiría ${NOUVEAU_BLACKLIST_FILE} y ejecutaría update-initramfs -u -k all."
+    else
+      install -d -m 0755 /etc/modprobe.d
+      install -m 0644 "${tmp_nv}" "${NOUVEAU_BLACKLIST_FILE}"
+      rm -f "${tmp_nv}"
+      initramfs_dirty=1
+      log_ok "Blacklist escrito en ${NOUVEAU_BLACKLIST_FILE}."
+    fi
+  fi
+
   if ! is_dry_run; then
-    if lsmod 2>/dev/null | awk '{print $1}' | grep -Fxq "ideapad_laptop"; then
+    if grep -Fxq "ideapad_laptop" <<<"$(lsmod 2>/dev/null | awk '{print $1}')"; then
       log_info "Descargando módulo ideapad_laptop en caliente..."
       modprobe -r ideapad_laptop || log_warn "No se pudo descargar ideapad_laptop en vivo; aplicará tras reinicio."
     fi
+    if grep -Fxq "nouveau" <<<"$(lsmod 2>/dev/null | awk '{print $1}')"; then
+      log_info "Descargando módulo nouveau en caliente..."
+      modprobe -r nouveau || log_warn "No se pudo descargar nouveau en vivo; aplicará tras reinicio."
+    fi
     if [[ "${initramfs_dirty}" -eq 1 ]] && command -v update-initramfs >/dev/null 2>&1; then
-      log_info "Actualizando initramfs para que ideapad_laptop nunca cargue en early boot..."
-      update-initramfs -u
+      log_info "Actualizando initramfs para todos los kernels instalados..."
+      update-initramfs -u -k all
       log_ok "initramfs actualizado."
     fi
   fi

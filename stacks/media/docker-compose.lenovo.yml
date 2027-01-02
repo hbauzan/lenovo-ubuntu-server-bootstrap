@@ -30,3 +30,9 @@ services:
   murray-llm:
     cpu_shares: 512
 
+  # Evita swap thrashing de Camoufox/Firefox en HDD 5400 RPM (memory.swap.max=0)
+  # y cede CPU frente a Jellyfin/SSH durante rafagas de Prowlarr.
+  byparr:
+    mem_limit: 2g
+    memswap_limit: 2g
+    cpu_shares: 256

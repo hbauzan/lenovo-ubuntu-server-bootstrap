@@ -110,6 +110,19 @@ check_hardware_and_os() {
     emit_check "WARN" "ideapad_laptop" "No cargado, pero falta /etc/modprobe.d/blacklist-ideapad.conf"
   fi
 
+  # nouveau / nvidiafb (aisla NVIDIA 940MX para evitar hangs PCIe/DMAR y conservar i915)
+  local loaded_nv
+  loaded_nv="$(lsmod 2>/dev/null | awk '$1=="nouveau" || $1=="nvidiafb" {print $1}' | paste -sd ',' - || true)"
+  if [[ -n "${loaded_nv}" ]]; then
+    emit_check "WARN" "nouveau/nvidiafb" "Cargado en memoria (${loaded_nv}; riesgo de hang PCIe/DMAR en 940MX)"
+  elif [[ -f /etc/modprobe.d/blacklist-nouveau.conf ]]; then
+    emit_check "PASS" "nouveau/nvidiafb" "Blacklisted y no cargado (940MX aislada, Intel i915 activa)"
+  elif grep -qsxi '0x10de' /sys/bus/pci/devices/*/vendor 2>/dev/null; then
+    emit_check "WARN" "nouveau/nvidiafb" "GPU NVIDIA detectada sin /etc/modprobe.d/blacklist-nouveau.conf"
+  else
+    emit_check "PASS" "nouveau/nvidiafb" "No cargado (sin GPU NVIDIA detectada)"
+  fi
+
   # rfkill sysfs
   shopt -s nullglob
   local -a rf_dirs=(/sys/class/rfkill/rfkill*)
@@ -241,6 +254,18 @@ check_docker_and_apis() {
       emit_check "FAIL" "Container ${c}" "state=${state}, health=${health}"
     fi
   done
+
+  # byparr: guardia contra swap thrashing de Camoufox/Firefox en HDD mecanico
+  local byparr_state byparr_mem byparr_memswap
+  byparr_state="$(docker inspect -f '{{.State.Status}}' byparr 2>/dev/null || printf 'missing')"
+  if [[ "${byparr_state}" == "running" ]]; then
+    IFS=' ' read -r byparr_mem byparr_memswap <<<"$(docker inspect -f '{{.HostConfig.Memory}} {{.HostConfig.MemorySwap}}' byparr 2>/dev/null || printf '0 0')"
+    if [[ "${byparr_mem:-0}" =~ ^[0-9]+$ && "${byparr_mem:-0}" -gt 0 && "${byparr_memswap:-0}" == "${byparr_mem}" ]]; then
+      emit_check "PASS" "byparr swap guard" "0 B swap en HDD (mem=memswap=$(( byparr_mem / 1048576 )) MiB)"
+    else
+      emit_check "WARN" "byparr swap guard" "memswap (${byparr_memswap:-?}) != mem (${byparr_mem:-?}); fijar memswap_limit=mem_limit en docker-compose.lenovo.yml"
+    fi
+  fi
 
   # Portal: PASS si corre y publica :80 y :443. FAIL solo si el proyecto está
   # arriba y este servicio falta. Sin curl y sin escribir el disco.
